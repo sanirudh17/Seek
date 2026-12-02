@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.2.1 - 2026-12-02
+
+Seek 1.2.1 adds synchronized audio to inline video playback, makes Quick Look video filmstrips load instantaneously and reliably across short clips and long movies, fixes Glass Soft Blur, Grain, and backdrop transitions, tightens search ranking and edge cases, reduces startup latency and background CPU/disk activity, and refines top toolbar button spacing. Saved data from earlier versions is kept.
+
+#### Video playback and Quick Look
+
+- Added synchronized audio playback for videos in Quick Look and Video Document panes using native Win32 audio output (`waveOut`, 48 kHz stereo PCM via `ffmpeg`) locked to the hardware audio clock for drift-free A/V synchronization during playback, pause, seek, trim, and mute toggling.
+- Added a Quick Look mute toggle button and `M` keyboard shortcut with a 2 ms PCM fade ramp that mutes playback cleanly without modifying Windows Volume Mixer settings, synced with the video editor's mute toggle.
+- Eliminated UI-thread stalls when opening MP4 previews by replacing synchronous header probing during render with a streaming, seek-based ISO BMFF atom walker that parses even multi-megabyte `moov` boxes on long movies in under a millisecond with minimal memory use.
+- Sped up Quick Look filmstrip generation across short clips and high-bitrate/4K/HEVC videos using parallel batched extraction with resilient keyframe fallbacks, zero-poll async channel wakeups, and larger in-memory video caching (up to 24 videos) without dropping cached GPU textures.
+- Fixed race conditions and duplicate worker contention between background video pre-warming and active Quick Look loading, added strict single-neighbor pre-warming at below-normal thread priority, monotonic load-generation tracking, and a bounded failed-path guard.
+
+#### Appearance, glass and toolbar polish
+
+- Decoupled Grain from Glass style presets so changing styles (`Clear`, `Frost`, `Tinted`, `Solid`) no longer clears Grain or hides style controls, rendered the grain overlay consistently across Glass, Solid, and Light themes (automatically disabled only in Windows High Contrast), and fixed preview tiling across wide settings sheets.
+- Fixed Glass Soft Blur to use standard Windows 11 Mica (`DWMSBT_MAINWINDOW`) with lighter surface overlays so the soft blur is clearly visible instead of looking nearly solid, while leaving Strong Blur (Acrylic) unchanged.
+- Eliminated the screen flash when switching between Strong Blur and Soft Blur by skipping unnecessary legacy accent teardown and redundant DWM frame extensions when transitioning directly between Windows 11 DWM backdrops, and synchronizing surface repaint with the backdrop swap.
+- Increased spacing and inner padding between buttons in the top toolbar's View switcher (`List`, `Icons`, `Gallery`, `Columns`) and Options group (`Show hidden`, `Sort`, `Info`, `Settings`, `More`), aligning hover highlights and the sliding view indicator cleanly on a 28 px button height.
+
+#### Search ranking and query edge cases
+
+- Improved dotted-filename matching (such as `start.bat`) with dedicated dotted-segment matching, prevented single-edit prefix matching from confusing `.` with `-`, split plain queries on path separators, and strengthened whole-name and stem match bonuses across exact, prefix, fuzzy, and ranked search paths.
+- Switched active searches automatically to Best Match sorting while preserving and restoring the user's browsing sort order when the search box is cleared.
+- Fixed an 8-token panic and Unicode NFC normalization edge case in `name:` queries, made `scope` matching case-insensitive, ignored empty entries from trailing commas in `ext:` filters, and sorted filter-only live searches newest-first.
+
+#### Startup and background performance
+
+- Removed artificial startup polling delays so the UI receives index readiness immediately, parallelized index structure validation and bounded top-k All Locations queries, moved index memory prefaulting to a cancellable background thread, and restored the initial folder asynchronously without blocking the first frame.
+- Deferred Worktrees pre-warming until the main index is ready, added one-shot 30-second idle search-cache trimming with zero periodic idle wakeups, and coalesced rapid filesystem change bursts over a 3-second settle window to skip redundant folder and Largest rescans.
+
 ## 1.2.0 - 2026-11-27
 
 Seek 1.2.0 brings GPU-accelerated inline picture and video editing, syntax-highlighted and selectable code previews with `.env` secret masking, instant previews and 60-120 FPS video playback, improved multi-word search ranking, smoother sidebar and navigation transitions, dynamic Storage Cleanup and Recycle Bin tracking, and a more reliable in-app updater. Saved data from earlier versions is kept.

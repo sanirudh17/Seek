@@ -99,6 +99,12 @@ impl Shared {
     fn install(&self, index: Index) {
         self.install_live(Live::new(index));
     }
+    fn install_fast(&self, index: Index) -> Arc<Index> {
+        let live = Live::new_without_prefault(index);
+        let base = live.base.clone();
+        self.install_live(live);
+        base
+    }
     fn install_live(&self, next: Live) {
         let previous = self.live.write().unwrap().replace(next);
         // Releasing a large mmap/overlay can be slow on Windows. Readers can
@@ -168,7 +174,6 @@ impl Engine {
         let thread = thread::Builder::new()
             .name("seek-index".into())
             .spawn(move || {
-                crate::qos::utility();
                 if let Err(error) = run(&thread_shared, &options, source, watch_tx, rx) {
                     thread_shared.status.lock().unwrap().error = Some(error);
                     thread_shared.announce();
@@ -213,47 +218,138 @@ impl Engine {
         let opened = self.shared.opened.read().unwrap();
         Ok(search_live(live, q, &opened))
     }
+    /// Release cached search name tables and scratch pools once typing has
+    /// been idle for `idle`, freeing tens of MB without idle polling.
+    pub fn trim_search_cache(&self, idle: Duration) {
+        if let Ok(guard) = self.shared.live.read()
+            && let Some(live) = guard.as_ref()
+        {
+            live.names_cache.trim_if_idle(idle);
+        } else {
+            crate::query::trim_pools();
+        }
+    }
     /// Complete newest-first namespace, materializing paths only for one page.
-    /// The temporary ordinal list is 8 bytes per eligible base entry; it does
-    /// not retain formatted rows or a duplicate full-path list for the drive.
+    /// Uses a parallel bounded top-k scan for ordinary page offsets so opening
+    /// All locations over millions of entries avoids a full-drive allocation.
     pub fn all_locations_page(
         &self,
         q: &Query,
         offset: usize,
         count: usize,
     ) -> Result<(usize, Vec<Found>), String> {
+        use rayon::prelude::*;
         if q.cancelled() {
             return Err("Cancelled".into());
         }
         let guard = self.shared.live.read().unwrap();
         let live = guard.as_ref().ok_or("Building index")?;
         let overlay: Vec<_> = live.over.iter().collect();
-        let mut order = Vec::new();
-        let mut path = Vec::new();
-        for i in 1..live.base.n {
-            if i % 4096 == 0 && q.cancelled() {
-                return Err("Cancelled".into());
+        let need = offset.saturating_add(count);
+        let use_bounded = need <= 10_000 && live.base.n > 8_192;
+        let has_dir_meta = live.has_dir_metadata();
+        let has_exclusions = !q.excluded_paths.is_empty();
+        let base_kind = live.base.kind();
+        let base_mtime = live.base.mtime();
+
+        type PageKey = (std::cmp::Reverse<u32>, u32);
+        let (mut total, mut order): (usize, Vec<PageKey>) = if use_bounded {
+            const CHUNK: usize = 65_536;
+            let chunks = (live.base.n - 1).div_ceil(CHUNK);
+            let parts: Result<Vec<(usize, Vec<PageKey>)>, ()> = (0..chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let lo = 1 + c * CHUNK;
+                    let hi = (lo + CHUNK).min(live.base.n);
+                    let mut chunk_total = 0usize;
+                    let mut top: Vec<(std::cmp::Reverse<u32>, u32)> = Vec::new();
+                    let mut worst: Option<(std::cmp::Reverse<u32>, u32)> = None;
+                    let mut path = Vec::new();
+                    let cut_at = (need * 2).max(1024);
+                    for i in lo..hi {
+                        if i & 4095 == 0 && q.cancelled() {
+                            return Err(());
+                        }
+                        if live.is_dead(i as u32) {
+                            continue;
+                        }
+                        let (kind, mtime) = if has_dir_meta {
+                            let (k, _, m) = live.attributes(i);
+                            (k, m)
+                        } else {
+                            (base_kind[i], base_mtime[i])
+                        };
+                        if kind & FLAG_SYNTH != 0 {
+                            continue;
+                        }
+                        if q.hide_hidden_system
+                            && kind & (walk::FLAG_HIDDEN | walk::FLAG_SYSTEM) != 0
+                        {
+                            continue;
+                        }
+                        if has_exclusions {
+                            live.base.path(i, &mut path);
+                            let size = live.base.size_of(i);
+                            if q.match_path(&path, kind, size, mtime).is_none() {
+                                continue;
+                            }
+                        }
+                        chunk_total += 1;
+                        if need > 0 {
+                            let key = (std::cmp::Reverse(mtime), i as u32);
+                            if worst.is_none_or(|w| key < w) {
+                                top.push(key);
+                                if top.len() >= cut_at {
+                                    top.select_nth_unstable(need - 1);
+                                    top.truncate(need);
+                                    worst = Some(top[need - 1]);
+                                }
+                            }
+                        }
+                    }
+                    if need > 0 && top.len() > need {
+                        top.select_nth_unstable(need - 1);
+                        top.truncate(need);
+                    }
+                    Ok((chunk_total, top))
+                })
+                .collect();
+            let parts = parts.map_err(|()| "Cancelled".to_string())?;
+            let mut sum = 0usize;
+            let mut merged = Vec::with_capacity(parts.iter().map(|(_, v)| v.len()).sum());
+            for (n, v) in parts {
+                sum += n;
+                merged.extend(v);
             }
-            if live.is_dead(i as u32) {
-                continue;
-            }
-            let (kind, size, mtime) = live.attributes(i);
-            if kind & FLAG_SYNTH != 0 {
-                continue;
-            }
-            // match_path handles hidden flags and user exclusions consistently
-            // with filename search, never omitting a class of readable files.
-            if q.hide_hidden_system && kind & (walk::FLAG_HIDDEN | walk::FLAG_SYSTEM) != 0 {
-                continue;
-            }
-            if !q.excluded_paths.is_empty() {
-                live.base.path(i, &mut path);
-                if q.match_path(&path, kind, size, mtime).is_none() {
+            (sum, merged)
+        } else {
+            let mut order = Vec::new();
+            let mut path = Vec::new();
+            for i in 1..live.base.n {
+                if i % 4096 == 0 && q.cancelled() {
+                    return Err("Cancelled".into());
+                }
+                if live.is_dead(i as u32) {
                     continue;
                 }
+                let (kind, size, mtime) = live.attributes(i);
+                if kind & FLAG_SYNTH != 0 {
+                    continue;
+                }
+                if q.hide_hidden_system && kind & (walk::FLAG_HIDDEN | walk::FLAG_SYSTEM) != 0 {
+                    continue;
+                }
+                if has_exclusions {
+                    live.base.path(i, &mut path);
+                    if q.match_path(&path, kind, size, mtime).is_none() {
+                        continue;
+                    }
+                }
+                order.push((std::cmp::Reverse(mtime), i as u32));
             }
-            order.push((std::cmp::Reverse(mtime), i as u32));
-        }
+            (order.len(), order)
+        };
+
         for (i, (path, entry)) in overlay.iter().enumerate() {
             if q.cancelled() {
                 return Err("Cancelled".into());
@@ -262,10 +358,12 @@ impl Engine {
                 && q.match_path(path, entry.kind, entry.size, entry.mtime)
                     .is_some()
             {
-                order.push((std::cmp::Reverse(entry.mtime), (live.base.n + i) as u32));
+                total += 1;
+                if !use_bounded || need > 0 {
+                    order.push((std::cmp::Reverse(entry.mtime), (live.base.n + i) as u32));
+                }
             }
         }
-        let total = order.len();
         let start = offset.min(total);
         let end = start.saturating_add(count).min(total);
         if start == end {
@@ -280,6 +378,7 @@ impl Engine {
             rest.select_nth_unstable(take);
         }
         rest[..take].sort_unstable();
+        let mut path = Vec::new();
         let rows = rest[..take]
             .iter()
             .map(|(_, ordinal)| {
@@ -555,7 +654,7 @@ impl Engine {
 }
 
 fn run(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     options: &Options,
     source: SourceMode,
     tx: mpsc::Sender<Change>,
@@ -604,10 +703,20 @@ fn run(
                 .unwrap()
                 .extend(state.skipped.iter().cloned());
         }
-        shared.install(index);
+        let base = shared.install_fast(index);
         shared.update_status();
         shared.announce();
+        let prefault_shared = Arc::clone(shared);
+        let _ = thread::Builder::new()
+            .name("seek-index-prefault".into())
+            .spawn(move || {
+                crate::qos::utility();
+                base.prefault_until(&prefault_shared.closing);
+            });
     }
+    // Lower priority only after the cached index is published so cold startup
+    // renders at full priority while background catch-up stays polite.
+    crate::qos::utility();
     if let Ok(bytes) = std::fs::read(options.dir.join("opened.json"))
         && let Ok(items) = serde_json::from_slice::<Vec<(Vec<u8>, u32)>>(&bytes)
     {
@@ -1152,9 +1261,19 @@ pub fn search_live(live: &Live, q: &Query, opened: &HashMap<Vec<u8>, u32>) -> Ve
     };
     if !q.tokens.is_empty() {
         let now = crate::query::now_secs();
+        let exact_dotted = (positive.len() == 1 && positive[0].contains('.')).then(|| {
+            positive[0].as_str()
+        });
         hits.sort_by_cached_key(|h| {
+            let exact_whole = exact_dotted.is_some_and(|want| {
+                h.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(want))
+            });
             (
                 std::cmp::Reverse(tier(h)),
+                std::cmp::Reverse(exact_whole),
                 std::cmp::Reverse(
                     h.score
                         + match now.saturating_sub(h.mtime) {
@@ -1403,5 +1522,73 @@ mod tier_tests {
         assert!(both_ordered_joined > both_reversed);
         assert!(both_reversed > single_word);
         assert!(single_word > path_only);
+    }
+
+    #[test]
+    fn large_index_parallel_validation_and_bounded_paging_match_exact_order() {
+        use super::*;
+        const FILES: usize = 9_000;
+        let mut root_listing = Listing {
+            id: 0,
+            names: Vec::new(),
+            ents: Vec::new(),
+        };
+        for i in 0..FILES {
+            let name = format!("entry-{i:05}.bin");
+            root_listing.ents.push(RawEnt {
+                name_off: root_listing.names.len() as u32,
+                name_len: name.len() as u16,
+                kind: 0,
+                size: i as u64,
+                mtime: 1_700_000_000 + (i as u32) * 3,
+                child: NONE,
+            });
+            root_listing.names.extend_from_slice(name.as_bytes());
+        }
+        let idx = Index::build(vec![root_listing], 0, 1_700_100_000, &[]);
+        let temp = tempfile::tempdir().unwrap();
+        let idx_path = temp.path().join("index.bin");
+        idx.save(&idx_path).unwrap();
+
+        // Reload exercises parallel `valid_structure()` (`self.n >= 8192`).
+        let loaded = Index::load(&idx_path).expect("parallel validation must accept valid 9k index");
+        assert!(loaded.n > 8192);
+
+        let shared = Arc::new(Shared {
+            closing: std::sync::atomic::AtomicBool::new(false),
+            roots: vec![b"/".to_vec()],
+            live: RwLock::new(None),
+            status: Mutex::new(Status::default()),
+            ready: Condvar::new(),
+            notify: Mutex::new(None),
+            opened: RwLock::new(HashMap::new()),
+            journal: Mutex::new(None),
+            helper_cancel: Mutex::new(None),
+        });
+        let _base = shared.install_fast(loaded);
+        let (tx, _rx) = mpsc::channel();
+        let engine = Engine {
+            shared: shared.clone(),
+            control: Arc::new(Control {
+                tx,
+                thread: Mutex::new(None),
+                shared,
+            }),
+        };
+
+        let q = Query::parse("", "").unwrap();
+        let (total0, page0) = engine.all_locations_page(&q, 0, 500).unwrap();
+        let (total1, page1) = engine.all_locations_page(&q, 500, 500).unwrap();
+        assert_eq!(total0, FILES);
+        assert_eq!(total1, FILES);
+        assert_eq!(page0.len(), 500);
+        assert_eq!(page1.len(), 500);
+        // Exact newest entry must be entry-08999.bin, descending by 3s per item.
+        assert_eq!(page0[0].path.file_name().unwrap(), "entry-08999.bin");
+        assert_eq!(page0[499].path.file_name().unwrap(), "entry-08500.bin");
+        assert_eq!(page1[0].path.file_name().unwrap(), "entry-08499.bin");
+        assert_eq!(page1[499].path.file_name().unwrap(), "entry-08000.bin");
+        assert!(page0.windows(2).all(|w| w[0].mtime > w[1].mtime));
+        assert!(page1.windows(2).all(|w| w[0].mtime > w[1].mtime));
     }
 }

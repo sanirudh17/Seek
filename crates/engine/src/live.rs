@@ -114,6 +114,13 @@ pub enum Applied {
 impl Live {
     pub fn new(base: Index) -> Live {
         base.prefault();
+        Self::new_without_prefault(base)
+    }
+
+    /// Construct a live index without blocking on synchronous mmap prefaulting.
+    /// Callers can publish the index immediately for cold startup and run
+    /// `base.prefault()` asynchronously on a background thread.
+    pub fn new_without_prefault(base: Index) -> Live {
         let words = base.n.div_ceil(64);
         let event_id = base.event_id;
         let synced_at = base.synced_at;

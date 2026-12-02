@@ -201,6 +201,7 @@ fn scroll_top(handle: &UniformListScrollHandle, row_height: Pixels) -> usize {
 }
 pub struct Startup {
     pub session: Result<Option<crate::pane_layout::Session>, String>,
+    pub initial_rows: Option<(PathBuf, Vec<Row>)>,
     pub backend: Backend,
     pub updates: async_channel::Receiver<Update>,
     pub remembered: crate::window_state::Remembered,
@@ -883,6 +884,15 @@ pub struct Seek {
     video_cache: Vec<video_edit_view::CachedVideo>,
     /// Path currently being prewarmed into `video_cache` in the background.
     video_prewarm_path: Option<PathBuf>,
+    /// Cancel signal for the active background video prewarm, if any.
+    video_prewarm_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// True once the active prewarm has passed its brief debounce and spawned work.
+    video_prewarm_started: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic token distinguishing successive background video prewarms.
+    video_prewarm_gen: u64,
+    /// Bounded list of video paths whose silent prewarm failed, preventing
+    /// repeated `ffprobe`/`ffmpeg` spawns on every render.
+    video_prewarm_failed: Vec<PathBuf>,
     drag_hover: Option<PathBuf>,
     drag_hover_task: Task<()>,
     show_hidden: bool,
@@ -983,6 +993,9 @@ pub struct Seek {
     document: Option<Result<crate::document_preview::Preview, String>>,
     document_images_to_drop: Vec<Arc<RenderImage>>,
     sort_open: bool,
+    /// Browse-mode column sort saved while a search query is active, so search
+    /// results always start in relevance order and clearing restores browsing order.
+    browse_sort: Option<(usize, ColumnSort)>,
     grid_scroll: UniformListScrollHandle,
     grid_columns: usize,
     custom_locations: bool,
@@ -1035,6 +1048,7 @@ impl Seek {
     pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Startup {
             session,
+            initial_rows,
             backend,
             updates,
             remembered,
@@ -1254,15 +1268,30 @@ impl Seek {
                     {
                         return;
                     }
+                    let next_text = this.input.read(cx).value().to_string();
+                    let was_searching = !this.table.read(cx).delegate().query.trim().is_empty();
+                    let now_searching = !next_text.trim().is_empty();
+                    if !was_searching && now_searching {
+                        this.browse_sort = this.table.read(cx).delegate().sort;
+                        if this.browse_sort.is_some() {
+                            this.set_table_sort(None, cx);
+                        }
+                    } else if was_searching && !now_searching
+                        && let Some(prev) = this.browse_sort.take()
+                    {
+                        this.set_table_sort(Some(prev), cx);
+                    }
                     this.all_offset = 0;
                     this.all_total = None;
                     this.pending_tab_restore = None;
-                    if !this.input.read(cx).value().trim().is_empty() {
+                    if now_searching {
                         this.largest = None;
                     }
                     this.table.update(cx, |table, _| {
-                        table.delegate_mut().expanded.clear();
-                        table.delegate_mut().children.clear();
+                        let data = table.delegate_mut();
+                        data.query = next_text;
+                        data.expanded.clear();
+                        data.children.clear();
                     });
                     this.decorate_filters(window, cx);
                     this.refresh_suggestions(window, cx);
@@ -1496,6 +1525,10 @@ impl Seek {
             video_edit: None,
             video_cache: Vec::new(),
             video_prewarm_path: None,
+            video_prewarm_cancel: None,
+            video_prewarm_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            video_prewarm_gen: 0,
+            video_prewarm_failed: Vec::new(),
             drag_hover: None,
             drag_hover_task: Task::ready(()),
             show_hidden: preferences.show_hidden,
@@ -1579,6 +1612,7 @@ impl Seek {
             document: None,
             document_images_to_drop: vec![],
             sort_open: false,
+            browse_sort: None,
             grid_scroll: UniformListScrollHandle::new(),
             grid_columns: 4,
             custom_locations,
@@ -1619,16 +1653,18 @@ impl Seek {
             tree_collapse_task: Task::ready(()),
             app_updates: crate::updater::State::default(),
         };
+        let mut restored_tabs = false;
         match session {
             Ok(saved) => {
                 // With "Reopen windows as they were" off, Seek starts with
                 // one pane; the layout is still remembered for turning it on.
                 let restored = saved
                     .filter(|_| this.preferences.restore_layout)
-                    .map(|saved| this.restore_saved_tabs(saved, window, cx))
+                    .map(|saved| this.restore_saved_tabs(saved, initial_rows, window, cx))
                     .transpose();
                 match restored {
-                    Ok(_) => {
+                    Ok(applied) => {
+                        restored_tabs = applied.is_some();
                         this.session_store = Some(crate::pane_session::Store::new(
                             this.store.directory.as_ref().clone(),
                             cx,
@@ -1638,6 +1674,9 @@ impl Seek {
                 }
             }
             Err(error) => eprintln!("Pane session preserved without replacement: {error}"),
+        }
+        if !restored_tabs {
+            this.submit(cx);
         }
         this.refresh_background(cx);
         this.refresh_places(cx);

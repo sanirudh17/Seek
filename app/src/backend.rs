@@ -14,8 +14,13 @@ use windows_sys::Win32::{
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
-/// The longest a changed index waits before the current view refreshes.
+/// The longest a changed index waits before the current view refreshes during catch-up.
 const REFRESH_COALESCE: std::time::Duration = std::time::Duration::from_millis(750);
+/// Once the index is settled, coalesce unrelated drive-wide background writes
+/// more gently so background OS/browser churn does not spin full-drive views.
+const IDLE_REFRESH_COALESCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Free tens of MB of search scratch pools once searching has been idle.
+const SEARCH_CACHE_IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Row {
@@ -61,6 +66,8 @@ impl Request {
 pub enum Command {
     Search(Request),
     Changed,
+    /// Coalesced notification from the background index watcher.
+    IndexChanged,
     CancelContent(u64),
     ClearDocumentCache(u64),
     BrowseFinished(PathBuf, u64, Result<Vec<Found>, String>),
@@ -112,11 +119,26 @@ pub struct Backend {
 /// (Storage overview). Set once the engine has started.
 pub static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
 
+#[cfg(test)]
 pub fn start(
     root: Option<PathBuf>,
     data: PathBuf,
     source: seek_engine::SourceMode,
     locations: Vec<PathBuf>,
+) -> (
+    Backend,
+    async_channel::Receiver<Update>,
+    thread::JoinHandle<()>,
+) {
+    start_with_initial_scope(root, data, source, locations, None)
+}
+
+pub fn start_with_initial_scope(
+    root: Option<PathBuf>,
+    data: PathBuf,
+    source: seek_engine::SourceMode,
+    locations: Vec<PathBuf>,
+    initial_scope: Option<PathBuf>,
 ) -> (
     Backend,
     async_channel::Receiver<Update>,
@@ -167,23 +189,41 @@ pub fn start(
             let notify=tx.clone();
             let changed = Arc::new(AtomicBool::new(false));
             let notify_changed = changed.clone();
+            let ready_sent = Arc::new(AtomicBool::new(engine.status().ready));
+            let engine_notify = engine.clone();
             // Index changes arrive continuously during a catch-up. Re-running the
             // current view for each one redrew the window ~10 times a second, so
-            // changes are coalesced: one refresh per REFRESH_COALESCE at most.
+            // ongoing changes are coalesced. The first transition to `ready` must
+            // wake the UI immediately instead of waiting behind REFRESH_COALESCE.
             engine.set_notifier(move || {
+                let st = engine_notify.status();
+                if !ready_sent.load(Ordering::Acquire)
+                    && st.ready
+                    && !ready_sent.swap(true, Ordering::AcqRel)
+                {
+                    let _ = notify.send(Command::IndexChanged);
+                    return;
+                }
                 if !notify_changed.swap(true, Ordering::Relaxed) {
                     let notify = notify.clone();
+                    let delay = if st.ready && !st.catching_up {
+                        IDLE_REFRESH_COALESCE
+                    } else {
+                        REFRESH_COALESCE
+                    };
                     let _ = thread::Builder::new()
                         .name("seek-change-coalesce".into())
                         .spawn(move || {
-                            thread::sleep(REFRESH_COALESCE);
-                            let _ = notify.send(Command::Changed);
+                            thread::sleep(delay);
+                            let _ = notify.send(Command::IndexChanged);
                         });
                 }
             });
             let mut helper=HelperState::default();
             let mut request = Request::default();
             let mut first_cached_search = true;
+            let mut needs_cache_trim = false;
+            let mut last_settled = false;
             let mut recent_files = Vec::<Found>::new();
             let mut cache_epoch=0u64;
             let mut content_cache: Option<(Vec<Row>, String)> = None;
@@ -194,15 +234,39 @@ pub fn start(
             // index is asked afresh (which can wait while it writes changes).
             let mut all_cache: Option<AllPage> = None;
             let mut browse = crate::browse::Cache::new(tx.clone());
+            if let Some(folder) = initial_scope.as_ref() {
+                browse.refresh(folder);
+            }
             let mut startup_locations=favorites.iter().filter(|(_,folder)|roots.iter().any(|root|crate::file_changes::under_any(folder,std::slice::from_ref(root)))).cloned().collect::<Vec<_>>();
             startup_locations.extend(roots.iter().map(|root|(root.display().to_string(),root.clone())));
             browse.prime(&startup_locations);
 
-            while let Ok(first) = rx.recv() {
+            loop {
+                let first = if needs_cache_trim {
+                    match rx.recv_timeout(SEARCH_CACHE_IDLE_TRIM) {
+                        Ok(cmd) => cmd,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            engine.trim_search_cache(std::time::Duration::from_secs(25));
+                            needs_cache_trim = false;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(cmd) => cmd,
+                        Err(_) => break,
+                    }
+                };
                 let mut command = Some(first);
                 let mut message = None;
+                let mut only_index_changed = true;
                 loop {
-                    match command.take().unwrap() {
+                    let next_cmd = command.take().unwrap();
+                    if !matches!(next_cmd, Command::IndexChanged) {
+                        only_index_changed = false;
+                    }
+                    match next_cmd {
                         Command::Stop => {
                             return;
                         }
@@ -224,6 +288,7 @@ pub fn start(
                         },
                         Command::BrowseFinished(folder, revision, result) => { browse.finish(folder, revision, result); },
                         Command::Changed => {changed.store(false, Ordering::Relaxed); cache_epoch=cache_epoch.wrapping_add(1);if let Some(folder)=&request.scope{browse.refresh(folder);}},
+                        Command::IndexChanged => {changed.store(false, Ordering::Relaxed); cache_epoch=cache_epoch.wrapping_add(1);},
                         Command::Rebuild => { engine.rebuild(); },
                         Command::FilesRemoved(paths)=>{
                             content_cache=None;
@@ -279,6 +344,22 @@ pub fn start(
                     }
                 }
                 let status = engine.status();
+                let settled = status.ready && !status.catching_up;
+                let was_settled = std::mem::replace(&mut last_settled, settled);
+                // Once settled, unrelated drive-wide OS/browser writes must not
+                // re-scan a folder (LiveFolders already watches it directly) or
+                // re-run a full-drive Largest scan.
+                if only_index_changed
+                    && settled
+                    && was_settled
+                    && !request.content
+                    && ((request.text.trim().is_empty()
+                        && request.largest.is_none()
+                        && request.scope.is_some())
+                        || request.largest.is_some())
+                {
+                    continue;
+                }
                 if status.ready && first_cached_search {
                     crate::metrics::phase("cached_search_started");
                 }
@@ -405,7 +486,10 @@ pub fn start(
                                     Ok(files)
                                 })
                             });
-                            match search.unwrap_or_else(|| engine.search(&query)) {
+                            match search.unwrap_or_else(|| {
+                                needs_cache_trim = true;
+                                engine.search(&query)
+                            }) {
                                 Ok(files) => {
                                     let files = if request.text.trim().is_empty() && request.largest.is_none() {
                                         if request.scope.is_some() {

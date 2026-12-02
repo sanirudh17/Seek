@@ -665,23 +665,20 @@ impl Seek {
         self.refresh_preview(cx);
         cx.notify();
     }
-    pub(super) fn sort_by(
+    pub(super) fn set_table_sort(
         &mut self,
-        column: usize,
-        direction: ColumnSort,
-        window: &mut Window,
+        sort: Option<(usize, ColumnSort)>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.selected(cx).map(|r| r.file.path);
         self.table.update(cx, |table, cx| {
             let rows = table.delegate_mut();
-            rows.sort = Some((column, direction));
+            rows.sort = sort;
             for (i, c) in rows.columns.iter_mut().enumerate() {
-                c.sort = Some(if i == column {
-                    direction
-                } else {
-                    ColumnSort::Default
-                });
+                c.sort = Some(
+                    sort.filter(|(col, _)| *col == i)
+                        .map_or(ColumnSort::Default, |(_, dir)| dir),
+                );
             }
             rows.sorted();
             rows.refresh_media();
@@ -691,6 +688,22 @@ impl Seek {
             }
             table.refresh(cx);
         });
+    }
+    pub(super) fn clear_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_table_sort(None, cx);
+        self.table.read(cx).focus_handle(cx).focus(window, cx);
+        self.sort_open = false;
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+    pub(super) fn sort_by(
+        &mut self,
+        column: usize,
+        direction: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_table_sort(Some((column, direction)), cx);
         self.table.read(cx).focus_handle(cx).focus(window, cx);
         self.sort_open = false;
         self.refresh_preview(cx);
@@ -1528,11 +1541,15 @@ impl Seek {
                 View::Gallery => 2,
                 View::Columns => 3,
             };
+            const VIEW_PAD: f32 = 4.;
+            const VIEW_BTN_W: f32 = 30.;
+            const VIEW_GAP: f32 = 6.;
+            const VIEW_STRIDE: f32 = VIEW_BTN_W + VIEW_GAP;
             let view_pill = div()
                 .absolute()
                 .top(px(2.))
                 .bottom(px(2.))
-                .w(px(30.))
+                .w(px(VIEW_BTN_W))
                 .rounded(px(6.))
                 .bg(p.accent.opacity(0.22))
                 .border_1()
@@ -1544,21 +1561,27 @@ impl Seek {
                 .filter(|(from, _)| self.motion_enabled && *from != selected_view)
             {
                 Some((from, generation)) => view_pill
-                    .left(px(1. + selected_view as f32 * 32.))
+                    .left(px(VIEW_PAD + selected_view as f32 * VIEW_STRIDE))
                     .with_animation(
                         SharedString::from(format!("view-switcher-slide-{generation}")),
                         crate::motion::reversible(),
                         move |d, t| {
-                            let x = 1. + (from as f32 + (selected_view as f32 - from as f32) * t) * 32.;
+                            let x = VIEW_PAD
+                                + (from as f32 + (selected_view as f32 - from as f32) * t)
+                                    * VIEW_STRIDE;
                             d.left(px(x))
                         },
                     )
                     .into_any_element(),
                 None => view_pill
-                    .left(px(1. + selected_view as f32 * 32.))
+                    .left(px(VIEW_PAD + selected_view as f32 * VIEW_STRIDE))
                     .into_any_element(),
             };
-            let mut switcher = toolbar_group(p).relative().child(view_pill_el);
+            let mut switcher = toolbar_group(p)
+                .relative()
+                .px(px(VIEW_PAD))
+                .gap(px(VIEW_GAP))
+                .child(view_pill_el);
             for (id, icon, v, label) in [
                 ("list-view", Glyph::List, View::List, "List · Ctrl+1"),
                 (
@@ -1584,6 +1607,9 @@ impl Seek {
                 switcher = switcher.child(
                     tool(id, icon, label)
                         .relative()
+                        .w(px(VIEW_BTN_W))
+                        .h(px(28.))
+                        .rounded(px(6.))
                         .custom(
                             gpui_component::button::ButtonCustomVariant::new(cx)
                                 .foreground(if active { p.text } else { p.muted })
@@ -1615,6 +1641,8 @@ impl Seek {
                 .into_any_element()
         };
         let tools = toolbar_group(p)
+            .px(px(4.))
+            .gap(px(6.))
             .child(wrap_toggle(
                 "tb-hidden",
                 self.show_hidden,
@@ -1628,7 +1656,9 @@ impl Seek {
                         },
                         "Show hidden and system files",
                     )
-                    .w(px(30.)),
+                    .w(px(30.))
+                    .h(px(28.))
+                    .rounded(px(6.)),
                     self.show_hidden,
                     p,
                     cx,
@@ -1639,13 +1669,25 @@ impl Seek {
             ))
             .child(
                 toolbar_state(
-                    tool("sort", Glyph::ArrowDownUp, "Sort results").w(px(30.)),
+                    tool("sort", Glyph::ArrowDownUp, "Sort results")
+                        .w(px(30.))
+                        .h(px(28.))
+                        .rounded(px(6.)),
                     self.sort_open,
                     p,
                     cx,
                 )
                 .dropdown_menu(move |mut menu, window, _| {
                     menu = super::daily::menu_style(menu, window);
+                    let best_owner = sort_owner.clone();
+                    menu = menu.item(
+                        gpui_component::menu::PopupMenuItem::new("Best match").on_click(
+                            move |_, window, cx| {
+                                let _ = best_owner
+                                    .update(cx, |this, cx| this.clear_sort(window, cx));
+                            },
+                        ),
+                    );
                     for (i, label, direction) in [
                         (0, "Name A–Z", ColumnSort::Ascending),
                         (0, "Name Z–A", ColumnSort::Descending),
@@ -1675,7 +1717,10 @@ impl Seek {
                 "tb-info",
                 panel_visible,
                 toolbar_state(
-                    tool("info", Glyph::Info, "Info panel (Ctrl+I)").w(px(30.)),
+                    tool("info", Glyph::Info, "Info panel (Ctrl+I)")
+                        .w(px(30.))
+                        .h(px(28.))
+                        .rounded(px(6.)),
                     panel_visible,
                     p,
                     cx,
@@ -1688,7 +1733,10 @@ impl Seek {
             ))
             .child(
                 toolbar_state(
-                    tool("settings", Glyph::Settings, "Settings (Ctrl+,)").w(px(30.)),
+                    tool("settings", Glyph::Settings, "Settings (Ctrl+,)")
+                        .w(px(30.))
+                        .h(px(28.))
+                        .rounded(px(6.)),
                     self.settings,
                     p,
                     cx,
@@ -2509,6 +2557,7 @@ impl Seek {
                                     .child(file_image(&row, 200., &self.atlas, &self.cache, true)),
                             )
                         } else {
+                            self.cancel_video_prewarm();
                             panel.child(
                                 div()
                                     .h(px(210.))
@@ -3208,12 +3257,15 @@ impl Render for Seek {
         };
         if self.panel && selected.is_some() {
             results = results.child(self.info_panel(p, window, cx));
-        } else if let Some(row) = &selected
+        } else if self.preferences.automatic_previews
+            && let Some(row) = &selected
             && row.file.kind & 3 == seek_engine::walk::KIND_FILE
             && crate::video_edit::is_video(&row.file.path)
         {
             // Keep Quick Look warm for selected videos even when the Info panel is hidden.
             self.prewarm_video_preview(row.file.path.clone(), window, cx);
+        } else {
+            self.cancel_video_prewarm();
         }
         div()
             .flex_1()
@@ -3289,7 +3341,7 @@ impl Render for Seek {
             main_body
         };
         body = body.child(sidebar).child(main);
-        let glass_layers = self.glass_layers(p, window, cx);
+        let glass_layers = self.glass_layers(p, cx);
         let mut view =
             div()
                 .id("seek")
@@ -3550,6 +3602,9 @@ impl Render for Seek {
                         .child(window_controls(p, window)),
                 )
                 .child(self.settings_sheet(p, cx));
+        }
+        if let Some(grain) = self.grain_overlay(window) {
+            view = view.child(grain);
         }
         if self.preview_enlarged {
             view = view.child(self.enlarged_preview(p, window, cx));

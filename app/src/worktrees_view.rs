@@ -73,7 +73,7 @@ impl Seek {
     /// Pre-warm Git worktrees in the background once the index is ready so
     /// opening the Worktrees tab for the very first time renders instantaneously.
     pub(super) fn prewarm_worktrees(&mut self, cx: &mut Context<Self>) {
-        if self.worktrees_warm_started {
+        if self.worktrees_warm_started || !self.status.ready {
             return;
         }
         if crate::backend::ENGINE.get().is_none() {

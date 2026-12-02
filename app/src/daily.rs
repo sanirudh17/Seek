@@ -1407,9 +1407,9 @@ impl Seek {
         Button::new("file-actions")
             .ghost()
             .w(px(30.))
-            .h(px(30.))
+            .h(px(28.))
             .p_0()
-            .rounded(px(5.))
+            .rounded(px(6.))
             .child(Icon::new(gpui_component::IconName::Ellipsis).size(px(14.)))
             .custom(
                 gpui_component::button::ButtonCustomVariant::new(cx)

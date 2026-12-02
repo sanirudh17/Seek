@@ -373,7 +373,7 @@ impl Query {
             {
                 continue;
             }
-            for piece in word.split('/').filter(|p| !p.is_empty()) {
+            for piece in word.split(['/', '\\']).filter(|p| !p.is_empty()) {
                 q.push_token(piece);
             }
         }
@@ -418,7 +418,8 @@ impl Query {
         match k {
             "ext" => self.exts.extend(
                 v.split(',')
-                    .map(|e| e.trim_start_matches('.').to_ascii_lowercase().into_bytes()),
+                    .map(|e| e.trim_start_matches('.').to_ascii_lowercase().into_bytes())
+                    .filter(|e| !e.is_empty()),
             ),
             "type" => {
                 for t in v.split(',') {
@@ -479,9 +480,11 @@ impl Query {
             "name" => {
                 // A literal filename predicate keeps normal relevance ranking;
                 // regex-only queries intentionally sort by recency instead.
-                if !v.is_empty() {
+                // Respect the 8-positive-token bitset limit so `name:` after
+                // 8 words never overflows `NameHit.bits` or `DirMatch.best`.
+                if !v.is_empty() && self.tokens.iter().filter(|t| !t.negate).count() < 8 {
                     self.tokens
-                        .push(Token::literal(v.to_lowercase().into_bytes()));
+                        .push(Token::literal(nfc(v).to_lowercase().into_bytes()));
                 }
                 self.name_re = Some(
                     regex::bytes::Regex::new(&format!("(?i){}", regex::escape(v)))
@@ -536,7 +539,9 @@ impl Query {
             return None;
         }
         if let Some(s) = &self.scope
-            && !(path.starts_with(s) && path.get(s.len()) == Some(&b'/'))
+            && !(path.len() > s.len()
+                && path[s.len()] == b'/'
+                && crate::paths::cmp_ci(&path[..s.len()], s).is_eq())
         {
             return None;
         }
@@ -831,20 +836,62 @@ fn bonus(prev: Class, cur: Class) -> i32 {
     }
 }
 
+const BONUS_WHOLE: i32 = 180;
+const BONUS_STEM: i32 = 120;
+const BONUS_PREFIX: i32 = 30;
+
 /// fzf-v1 style: leftmost-ending match, shrunk from the right, then scored
 /// with boundary/camel/consecutive bonuses. Returns None when no match.
 pub fn fuzzy_score(name: &[u8], q: &[u8]) -> Option<i32> {
-    fuzzy_score_capped(name, None, q, 100)
+    fuzzy_score_capped(name, None, q, BONUS_WHOLE)
 }
 
 /// A name's 64 bytes in the index from its start, if it is no longer
 /// (`Index::uname_wide`): what follows it is masked off.
 type Wide<'a> = Option<&'a [u8; 64]>;
 
+/// When a fuzzy query contains dot-prefixed segments after a stem (e.g.
+/// `start.bat`, `Cargo.toml`, `foo.test.ts`), require each `.alnum+` segment to
+/// appear contiguously in order in `name` (case-insensitively). This keeps
+/// filename+extension queries from matching unrelated scattered subsequences
+/// while remaining monotonic for incremental typing (`start.` -> `start.b` -> `start.bat`).
+#[inline]
+fn dotted_segments_match(name: &[u8], q: &[u8]) -> bool {
+    let mut i = 1;
+    let mut search_from = 0usize;
+    while i < q.len() {
+        if q[i] == b'.' {
+            let seg_start = i;
+            let mut seg_end = i + 1;
+            while seg_end < q.len() && q[seg_end].is_ascii_alphanumeric() {
+                seg_end += 1;
+            }
+            if seg_end > seg_start + 1 {
+                let seg = &q[seg_start..seg_end];
+                let min_pos = search_from.max(seg_start);
+                if min_pos >= name.len() {
+                    return false;
+                }
+                let Some(pos) = find_ci(&name[min_pos..], seg) else {
+                    return false;
+                };
+                search_from = min_pos + pos + seg.len();
+            }
+            i = seg_end;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 /// `fuzzy_score` with the whole-name/stem/prefix bonus capped at `cap`.
 fn fuzzy_score_capped(name: &[u8], wide: Wide, q: &[u8], cap: i32) -> Option<i32> {
     if let Some(s) = prefix_score(name, q, cap) {
         return Some(s);
+    }
+    if q.len() > 2 && memchr::memchr(b'.', &q[1..]).is_some() && !dotted_segments_match(name, q) {
+        return None;
     }
     // The NEON masked path below is aarch64-only. x86_64 deliberately keeps
     // the memchr-driven scalar path: memchr is AVX2 there, and measured name
@@ -998,11 +1045,11 @@ fn fuzzy_from(
     let placed = if start != off || end + 1 - start != q.len() {
         0
     } else if end + 1 == name.len() {
-        100
+        BONUS_WHOLE
     } else if at_stem() {
-        80
+        BONUS_STEM
     } else {
-        30
+        BONUS_PREFIX
     };
     Some(score + placed.min(cap) - (name.len() as i32).min(80) / 3)
 }
@@ -1032,11 +1079,11 @@ fn prefix_score(name: &[u8], q: &[u8], cap: i32) -> Option<i32> {
         score += SCORE_MATCH + b.max(first).max(BONUS_CONSEC);
     }
     let placed = if end == name.len() {
-        100
+        BONUS_WHOLE
     } else if name[end] == b'.' && !name[end + 1..].contains(&b'.') {
-        80
+        BONUS_STEM
     } else {
-        30
+        BONUS_PREFIX
     };
     Some(score + placed.min(cap) - (name.len() as i32).min(80) / 3)
 }
@@ -1079,11 +1126,11 @@ fn single_score(name: &[u8], i: usize, cap: i32) -> i32 {
             .filter(|&p| p > off)
             .unwrap_or(name.len());
         score += cap.min(if i + 1 == name.len() {
-            100
+            BONUS_WHOLE
         } else if i + 1 == stem {
-            80
+            BONUS_STEM
         } else {
-            30
+            BONUS_PREFIX
         });
     }
     score - (name.len() as i32).min(80) / 3
@@ -1123,7 +1170,10 @@ fn one_edit_prefix(w: &[u8], q: &[u8]) -> Option<usize> {
         |w: &[u8], q: &[u8]| w.len() >= q.len() && w.iter().zip(q).all(|(&a, &b)| fold(a) == b);
     // The first difference; none means `q` is a clean prefix, not a typo.
     let i = (0..q.len()).find(|&i| i >= w.len() || fold(w[i]) != q[i])?;
-    if q[i].is_ascii_digit() || w.get(i).is_some_and(u8::is_ascii_digit) {
+    if q[i].is_ascii_digit()
+        || q[i] == b'.'
+        || w.get(i).is_some_and(|&b| b.is_ascii_digit() || b == b'.')
+    {
         return None;
     }
     let rest = &q[i + 1..];
@@ -1170,7 +1220,7 @@ fn token_score_folded(name: &[u8], wide: Wide, m: u64, t: &Token) -> Option<i32>
     match t.mode {
         Mode::Fuzzy if takes_typos(&t.text, t.mode) => {
             let clean = if t.mask & !m == 0 {
-                fuzzy_score_capped(name, wide, &t.text, 100)
+                fuzzy_score_capped(name, wide, &t.text, BONUS_WHOLE)
             } else {
                 None
             };
@@ -1180,12 +1230,34 @@ fn token_score_folded(name: &[u8], wide: Wide, m: u64, t: &Token) -> Option<i32>
                 None
             })
         }
-        Mode::Fuzzy => fuzzy_score_capped(name, wide, &t.text, 100),
-        Mode::Exact => find_ci(name, &t.text)
-            .map(|p| 40 + if p == 0 { 30 } else { 0 } - (name.len() as i32).min(80) / 3),
+        Mode::Fuzzy => fuzzy_score_capped(name, wide, &t.text, BONUS_WHOLE),
+        Mode::Exact => find_ci(name, &t.text).map(|p| {
+            let off = (name.len() > 1 && name[0] == b'.') as usize;
+            let end = p + t.text.len();
+            let placed = if p != off {
+                0
+            } else if end == name.len() {
+                BONUS_WHOLE
+            } else if name[end] == b'.' && !name[end + 1..].contains(&b'.') {
+                BONUS_STEM
+            } else {
+                BONUS_PREFIX
+            };
+            40 + placed - (name.len() as i32).min(80) / 3
+        }),
         Mode::Prefix => (name.len() >= t.text.len()
             && name.iter().zip(&t.text).all(|(&a, &b)| fold(a) == b))
-        .then(|| 60 - (name.len() as i32).min(80) / 3),
+        .then(|| {
+            let end = t.text.len();
+            let placed = if end == name.len() {
+                BONUS_WHOLE
+            } else if name[end] == b'.' && !name[end + 1..].contains(&b'.') {
+                BONUS_STEM
+            } else {
+                0
+            };
+            60 + placed - (name.len() as i32).min(80) / 3
+        }),
         Mode::Suffix => (name.len() >= t.text.len()
             && name[name.len() - t.text.len()..]
                 .iter()
@@ -1413,7 +1485,7 @@ const BORDERLINE: f64 = 1_000.0;
 const DRIVEN_NAMES: f64 = 20_000.0;
 const DRIVEN_TRIES: usize = 2;
 /// Cheap bounds `ranked` tells apart: BINS of them from -BIN0.
-const BINS: usize = 1024;
+const BINS: usize = 1536;
 const BIN0: i32 = 256;
 /// `ranked` scores the names best bound first in batches, the first about
 /// this many names, then four times as many each time up to LAST_BATCH;
@@ -1644,9 +1716,9 @@ impl Searcher<'_> {
             base + x.key as i32
                 + match x.head == t0 {
                     false => 0,
-                    true if x.len as i32 == m => 100,
-                    true if x.stem as i32 == m => 80,
-                    true => 30,
+                    true if x.len as i32 == m => BONUS_WHOLE,
+                    true if x.stem as i32 == m => BONUS_STEM,
+                    true => BONUS_PREFIX,
                 }
         };
         let scan = Scan {

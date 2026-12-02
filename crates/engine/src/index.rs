@@ -759,6 +759,12 @@ impl Index {
     /// Fault in the arrays every query scans so the first one is fast; the
     /// rest (sizes, mtimes, dir tables) page in on demand.
     pub fn prefault(&self) {
+        self.prefault_until(&std::sync::atomic::AtomicBool::new(false));
+    }
+
+    /// Like `prefault`, stopping early if `stop` becomes true (e.g. shutdown).
+    pub fn prefault_until(&self, stop: &std::sync::atomic::AtomicBool) {
+        use std::sync::atomic::Ordering;
         let mut sum = 0u8;
         for s in [
             Sec::NameBits,
@@ -768,13 +774,19 @@ impl Index {
             Sec::Kind,
             Sec::Parent,
         ] {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let start = self.off[s as usize];
             let end = self
                 .off
                 .get(s as usize + 1)
                 .copied()
                 .unwrap_or(self.map.len());
-            for i in (start..end).step_by(16 * 1024) {
+            for (step, i) in (start..end).step_by(16 * 1024).enumerate() {
+                if step & 255 == 0 && stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 sum =
                     sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
             }
@@ -782,9 +794,21 @@ impl Index {
         std::hint::black_box(sum);
         // Built here rather than by the first search that needs them (~5
         // ms each), which after a compaction would be the next keystroke.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         self.class_counts();
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         self.top_prior();
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         self.by_key();
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         self.memo_plan();
     }
 }

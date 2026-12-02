@@ -13,6 +13,7 @@ pub(super) struct Tab {
     pub(super) largest: Option<bool>,
     pub(super) normal: Option<NormalResults>,
     pub(super) sort: Option<(usize, ColumnSort)>,
+    pub(super) browse_sort: Option<(usize, ColumnSort)>,
     pub(super) expanded: std::collections::HashSet<PathBuf>,
     pub(super) history: Vec<(String, Option<PathBuf>)>,
     pub(super) history_position: usize,
@@ -147,6 +148,7 @@ impl Tab {
             largest: None,
             normal: None,
             sort: None,
+            browse_sort: None,
             expanded: Default::default(),
             history: vec![(String::new(), None)],
             history_position: 0,
@@ -356,6 +358,7 @@ impl Seek {
     pub(super) fn restore_saved_tabs(
         &mut self,
         session: crate::pane_layout::Session,
+        initial_rows: Option<(PathBuf, Vec<Row>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -386,11 +389,43 @@ impl Seek {
             .iter()
             .position(|tab| tab.id == pane.active_tab)
             .unwrap();
-        let tabs = pane
+        let mut tabs = pane
             .tabs
             .into_iter()
             .map(Tab::from_saved)
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some((folder, base_rows)) = initial_rows
+            && let Some(tab) = tabs.get_mut(active)
+            && tab.text.trim().is_empty()
+            && !tab.content
+            && tab.largest.is_none()
+            && tab.scope.as_ref() == Some(&folder)
+        {
+            let mut empty_children = std::collections::HashMap::new();
+            let (rows, depths) =
+                crate::tree::flatten(&base_rows, &mut empty_children, &tab.expanded, tab.sort);
+            let empty_message = if base_rows.is_empty() {
+                "This folder has no visible items.".to_string()
+            } else {
+                "Folder contents".to_string()
+            };
+            tab.snapshot = Some(Arc::new(Snapshot {
+                all_total: None,
+                rows: Arc::new(rows),
+                base_rows: Arc::new(base_rows),
+                children: empty_children,
+                depths,
+                selected_many: Default::default(),
+                empty_message: empty_message.clone(),
+                message: Some(empty_message),
+                show_hidden: self.show_hidden,
+                exclusions: self.preferences.exclusions.clone(),
+                captured: std::time::Instant::now(),
+                content_locations: self.preferences.content_locations.clone(),
+                remember_document_text: self.preferences.remember_document_text,
+                selection_anchor: None,
+            }));
+        }
         let next_id = usize::try_from(session.next_id).map_err(|error| error.to_string())?;
         self.pane_identity = pane.id;
         self.tabs = tabs;
@@ -474,6 +509,7 @@ impl Seek {
             largest: self.largest,
             normal: self.normal_results.clone(),
             sort: table.delegate().sort,
+            browse_sort: self.browse_sort,
             expanded: table.delegate().expanded.clone(),
             history: self.history.clone(),
             history_position: self.history_position,
@@ -540,6 +576,7 @@ impl Seek {
         self.content_mode = tab.content;
         self.largest = tab.largest;
         self.normal_results = tab.normal.clone();
+        self.browse_sort = tab.browse_sort;
         self.history = tab.history.clone();
         self.history_position = tab.history_position;
         self.column_widths = tab.column_widths.clone();

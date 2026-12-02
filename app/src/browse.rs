@@ -482,7 +482,11 @@ pub fn live_search(folders: &[PathBuf], query: &Query) -> (Vec<Found>, bool) {
             }
         }
     }
-    found.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    if query.tokens.is_empty() {
+        found.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
+    } else {
+        found.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    }
     found.truncate(query.limit.max(1));
     (found, stopped)
 }

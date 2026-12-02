@@ -199,11 +199,11 @@ pub fn grain_tile() -> Arc<RenderImage> {
         state ^= state >> 17;
         state ^= state << 5;
         let v = (state >> 24) as u8;
-        // Half the pixels lighten, half darken; at most ~4% either way.
+        // Half the pixels lighten, half darken; tactile frosted-glass grain (~4% avg, ~8% peak).
         if v & 1 == 0 {
-            image::Rgba([255, 255, 255, v % 11])
+            image::Rgba([255, 255, 255, v % 22])
         } else {
-            image::Rgba([0, 0, 0, v % 11])
+            image::Rgba([0, 0, 0, v % 22])
         }
     });
     Arc::new(RenderImage::new(vec![image::Frame::new(tile)]))

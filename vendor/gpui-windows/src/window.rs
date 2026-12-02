@@ -51,6 +51,7 @@ pub struct WindowsWindowState {
     pub appearance: Cell<WindowAppearance>,
     pub background_appearance: Cell<WindowBackgroundAppearance>,
     requested_background: Cell<Option<WindowBackgroundAppearance>>,
+    used_legacy_accent: Cell<bool>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -177,6 +178,7 @@ impl WindowsWindowState {
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             requested_background: Cell::new(None),
+            used_legacy_accent: Cell::new(false),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -963,43 +965,59 @@ impl PlatformWindow for WindowsWindow {
         {
             return;
         }
+        let prev = self.state.background_appearance.get();
+        let prev_glass = matches!(
+            prev,
+            WindowBackgroundAppearance::Blurred
+                | WindowBackgroundAppearance::MicaBackdrop
+                | WindowBackgroundAppearance::MicaAltBackdrop
+        );
         let hwnd = self.0.hwnd;
+        let clear_legacy = || {
+            if self.state.used_legacy_accent.replace(false) {
+                set_window_composition_attribute(hwnd, None, 0);
+            }
+        };
         let actual = match background_appearance {
             WindowBackgroundAppearance::Opaque => {
-                set_window_composition_attribute(hwnd, None, 0);
-                dwm_set_window_composition_attribute(hwnd, 1);
+                clear_legacy();
+                dwm_set_window_composition_attribute(hwnd, 1, false);
                 WindowBackgroundAppearance::Opaque
             }
             WindowBackgroundAppearance::Transparent => {
-                set_window_composition_attribute(hwnd, None, 2);
+                if set_window_composition_attribute(hwnd, None, 2) {
+                    self.state.used_legacy_accent.set(true);
+                }
                 WindowBackgroundAppearance::Transparent
             }
             WindowBackgroundAppearance::Blurred => {
                 // Retain one compositor-owned material across window states.
-                // Stable blur takes priority over eliminating mild native
-                // resampling during Windows animation (the user's preference).
-                set_window_composition_attribute(hwnd, None, 0);
-                if dwm_set_window_composition_attribute(hwnd, 3)
-                    || set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4)
-                {
+                // On Windows 11 (>= 22621), avoid tearing down DWM with
+                // ACCENT_DISABLED or re-extending the frame when switching
+                // directly between glass materials (eliminates transition flash).
+                clear_legacy();
+                if dwm_set_window_composition_attribute(hwnd, 3, prev_glass) {
                     WindowBackgroundAppearance::Blurred
-                } else if dwm_set_window_composition_attribute(hwnd, 2) {
+                } else if set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4) {
+                    self.state.used_legacy_accent.set(true);
+                    WindowBackgroundAppearance::Blurred
+                } else if dwm_set_window_composition_attribute(hwnd, 2, prev_glass) {
                     WindowBackgroundAppearance::MicaBackdrop
                 } else {
                     WindowBackgroundAppearance::Opaque
                 }
             }
             WindowBackgroundAppearance::MicaBackdrop => {
-                set_window_composition_attribute(hwnd, None, 0);
-                if dwm_set_window_composition_attribute(hwnd, 2) {
+                clear_legacy();
+                if dwm_set_window_composition_attribute(hwnd, 2, prev_glass) {
                     WindowBackgroundAppearance::MicaBackdrop
                 } else {
                     WindowBackgroundAppearance::Opaque
                 }
             }
             WindowBackgroundAppearance::MicaAltBackdrop => {
-                set_window_composition_attribute(hwnd, None, 0);
-                if dwm_set_window_composition_attribute(hwnd, 4) {
+                clear_legacy();
+                if dwm_set_window_composition_attribute(hwnd, 4, prev_glass) {
                     WindowBackgroundAppearance::MicaAltBackdrop
                 } else {
                     WindowBackgroundAppearance::Opaque
@@ -1007,6 +1025,10 @@ impl PlatformWindow for WindowsWindow {
             }
         };
         self.state.background_appearance.set(actual);
+        self.0.frame_demand.request();
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         // Match native caption behavior (also used by Monocode): let Windows
         // animate maximize/minimize/restore according to the user's OS setting.
         let disable_transition = 0i32;
@@ -1773,7 +1795,11 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) -> bool {
+fn dwm_set_window_composition_attribute(
+    hwnd: HWND,
+    backdrop_type: u32,
+    already_glass: bool,
+) -> bool {
     let mut version = windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
     version.dwOSVersionInfoSize = std::mem::size_of_val(&version) as u32;
     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
@@ -1794,6 +1820,12 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) -> bool 
 
         if result.is_err() {
             return false;
+        }
+        // When switching directly between two glass backdrops (e.g. Acrylic <-> Mica),
+        // the full-client glass frame is already extended; skipping a redundant
+        // DwmExtendFrameIntoClientArea avoids a compositor flash.
+        if backdrop_type != 1 && already_glass {
+            return true;
         }
         // Match Glint's full-client material contract. Setting only the
         // material attribute leaves the default non-client frame boundaries,

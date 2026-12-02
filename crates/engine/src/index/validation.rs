@@ -35,80 +35,136 @@ pub(super) fn checked_sections(
 
 impl Index {
     pub(super) fn valid_structure(&self) -> bool {
+        use rayon::prelude::*;
+        let parallel = self.n >= 8192;
         let monotonic = |values: &[u32], last: usize| {
             values.first() == Some(&0)
                 && values.last().copied().map(|v| v as usize) == Some(last)
-                && values.windows(2).all(|w| w[0] <= w[1])
+                && if parallel {
+                    values.par_windows(2).all(|w| w[0] <= w[1])
+                } else {
+                    values.windows(2).all(|w| w[0] <= w[1])
+                }
         };
-        if !monotonic(self.name_off(), self.names_len)
-            || !monotonic(self.name_ents_off(), self.n)
-            || self.ent_name().iter().any(|&v| v as usize >= self.u)
-            || self.parent().iter().any(|&v| v as usize >= self.d)
-            || self.dir_entry().first() != Some(&0)
-            || self
-                .dir_entry()
-                .last()
-                .is_none_or(|&v| v as usize >= self.n)
-            || !self.dir_entry().windows(2).all(|w| w[0] < w[1])
-            || self.dir_parent()[0] != 0
-            || self.parent()[0] != 0
-            || self.ext_table().iter().any(|ext| ext[0] > 15)
-        {
+        let ent_name = self.ent_name();
+        let parent = self.parent();
+        let dir_entry = self.dir_entry();
+        let dir_start = self.dir_start();
+        let dir_len = self.dir_len();
+        let dir_end = self.dir_end();
+        let dir_parent = self.dir_parent();
+        let kind = self.kind();
+        let dir_prior = self.dir_prior();
+        let name_ents_off = self.name_ents_off();
+        let name_ents = self.name_ents();
+
+        let basic_ok = monotonic(self.name_off(), self.names_len)
+            && monotonic(name_ents_off, self.n)
+            && dir_entry.first() == Some(&0)
+            && dir_entry.last().is_some_and(|&v| (v as usize) < self.n)
+            && dir_parent[0] == 0
+            && parent[0] == 0
+            && dir_end[0] as usize == self.n
+            && self.ext_table().iter().all(|ext| ext[0] <= 15)
+            && if parallel {
+                ent_name.par_iter().all(|&v| (v as usize) < self.u)
+                    && parent.par_iter().all(|&v| (v as usize) < self.d)
+                    && dir_entry.par_windows(2).all(|w| w[0] < w[1])
+            } else {
+                ent_name.iter().all(|&v| (v as usize) < self.u)
+                    && parent.iter().all(|&v| (v as usize) < self.d)
+                    && dir_entry.windows(2).all(|w| w[0] < w[1])
+            };
+        if !basic_ok {
             return false;
         }
-        let mut children = 0usize;
-        for d in 0..self.d {
-            let e = self.dir_entry()[d] as usize;
-            let start = self.dir_start()[d] as usize;
-            let len = self.dir_len()[d] as usize;
-            let end = self.dir_end()[d] as usize;
-            if self.kind()[e] & 3 != KIND_DIR
-                || self.parent()[e] != self.dir_parent()[d]
-                || (d != 0 && self.dir_parent()[d] as usize >= d)
+
+        let check_dir = |d: usize| -> Option<usize> {
+            let e = dir_entry[d] as usize;
+            let start = dir_start[d] as usize;
+            let len = dir_len[d] as usize;
+            let end = dir_end[d] as usize;
+            if kind[e] & 3 != KIND_DIR
+                || parent[e] != dir_parent[d]
+                || (d != 0 && dir_parent[d] as usize >= d)
                 || start <= e
                 || start > self.n
                 || len > self.n - start
                 || end < start + len
                 || end > self.n
             {
-                return false;
+                return None;
             }
-            if len > self.n - 1 - children {
-                return false;
+            Some(len)
+        };
+        let total_children = if parallel {
+            (0..self.d)
+                .into_par_iter()
+                .try_fold(
+                    || 0usize,
+                    |acc, d| {
+                        let len = check_dir(d)?;
+                        acc.checked_add(len).filter(|&sum| sum < self.n)
+                    },
+                )
+                .try_reduce(
+                    || 0usize,
+                    |a, b| a.checked_add(b).filter(|&sum| sum < self.n),
+                )
+        } else {
+            let mut sum = 0usize;
+            let mut ok = true;
+            for d in 0..self.d {
+                let Some(len) = check_dir(d) else {
+                    ok = false;
+                    break;
+                };
+                if len > self.n - 1 - sum {
+                    ok = false;
+                    break;
+                }
+                sum += len;
             }
-            children += len;
-        }
-        if children != self.n - 1 || self.dir_end()[0] as usize != self.n {
+            ok.then_some(sum)
+        };
+        if total_children != Some(self.n - 1) {
             return false;
         }
-        for (entry, &parent) in self.parent().iter().enumerate().skip(1) {
-            let d = parent as usize;
-            let start = self.dir_start()[d] as usize;
-            if entry < start || entry - start >= self.dir_len()[d] as usize {
-                return false;
-            }
+
+        let check_parent_range = |entry: usize| -> bool {
+            let d = parent[entry] as usize;
+            let start = dir_start[d] as usize;
+            entry >= start && entry - start < dir_len[d] as usize
+        };
+        let parents_ok = if parallel {
+            (1..self.n).into_par_iter().all(check_parent_range)
+        } else {
+            (1..self.n).all(check_parent_range)
+        };
+        if !parents_ok {
+            return false;
         }
-        for (name, range) in self.name_ents_off().windows(2).enumerate() {
-            let entries = &self.name_ents()[range[0] as usize..range[1] as usize];
+
+        let check_name = |name: usize| -> bool {
+            let entries = &name_ents[name_ents_off[name] as usize..name_ents_off[name + 1] as usize];
             if entries
                 .iter()
-                .any(|&e| e as usize >= self.n || self.ent_name()[e as usize] as usize != name)
-                || !entries.windows(2).all(|w| {
-                    // The portable core orders a name's entries by descending
-                    // directory prior, then entry ordinal within that prior.
-                    let key = |e: u32| {
-                        (
-                            std::cmp::Reverse(self.dir_prior()[self.parent()[e as usize] as usize]),
-                            e,
-                        )
-                    };
-                    key(w[0]) < key(w[1])
-                })
+                .any(|&e| e as usize >= self.n || ent_name[e as usize] as usize != name)
             {
                 return false;
             }
+            entries.windows(2).all(|w| {
+                // The portable core orders a name's entries by descending
+                // directory prior, then entry ordinal within that prior.
+                let key = |e: u32| (std::cmp::Reverse(dir_prior[parent[e as usize] as usize]), e);
+                key(w[0]) < key(w[1])
+            })
+        };
+        if parallel {
+            (0..self.u).into_par_iter().all(check_name)
+        } else {
+            (0..self.u).all(check_name)
         }
-        true
     }
 }
 

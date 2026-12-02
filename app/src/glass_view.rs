@@ -9,9 +9,9 @@ use gpui_component::switch::Switch;
 
 impl Seek {
     /// What sits between the desktop and the content on dark glass: the
-    /// picture (by its scope), its edge fade, a soft lift at the top and the
-    /// grain. Nothing on light themes or with glass off.
-    pub(super) fn glass_layers(&self, p: Palette, window: &Window, cx: &App) -> Vec<AnyElement> {
+    /// picture (by its scope), its edge fade, and a soft lift at the top.
+    /// Nothing on light themes or with glass off.
+    pub(super) fn glass_layers(&self, p: Palette, cx: &App) -> Vec<AnyElement> {
         let prefs = &self.preferences;
         if !crate::appearance::glass_enabled(prefs, p.text.l > 0.5) {
             return Vec::new();
@@ -84,28 +84,36 @@ impl Seek {
                 ))
                 .into_any_element(),
         );
-        if prefs.grain {
-            let side = crate::background::GRAIN_SIDE as f32;
-            let size = window.viewport_size();
-            let (cols, rows) = (
-                (size.width.as_f32() / side).ceil() as usize,
-                (size.height.as_f32() / side).ceil() as usize,
-            );
-            for row in 0..rows.min(16) {
-                for col in 0..cols.min(16) {
-                    layers.push(
-                        img(self.grain.clone())
-                            .absolute()
-                            .left(px(col as f32 * side))
-                            .top(px(row as f32 * side))
-                            .w(px(side))
-                            .h(px(side))
-                            .into_any_element(),
-                    );
-                }
+        layers
+    }
+
+    /// Subtle tactile grain drawn above the window surfaces (sidebar, chrome,
+    /// file pane, settings sheet) so tinted or solid panes do not wash it out.
+    /// Uses plain non-interactive `img` tiles so pointer events pass through.
+    pub(super) fn grain_overlay(&self, window: &Window) -> Option<AnyElement> {
+        if !crate::appearance::grain_enabled(&self.preferences) {
+            return None;
+        }
+        let side = crate::background::GRAIN_SIDE as f32;
+        let size = window.viewport_size();
+        let (cols, rows) = (
+            (size.width.as_f32() / side).ceil() as usize,
+            (size.height.as_f32() / side).ceil() as usize,
+        );
+        let mut container = div().absolute().inset_0().overflow_hidden();
+        for row in 0..rows.min(16) {
+            for col in 0..cols.min(16) {
+                container = container.child(
+                    img(self.grain.clone())
+                        .absolute()
+                        .left(px(col as f32 * side))
+                        .top(px(row as f32 * side))
+                        .w(px(side))
+                        .h(px(side)),
+                );
             }
         }
-        layers
+        Some(container.into_any_element())
     }
 
     /// Put the sliders back in step with the settings after a preset or a
@@ -217,15 +225,19 @@ impl Seek {
                                     .child(row(0.5, false)),
                             ),
                     )
-                    .when(glass && self.preferences.grain, |d| {
-                        d.child(
-                            img(self.grain.clone())
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w(px(crate::background::GRAIN_SIDE as f32))
-                                .h(px(crate::background::GRAIN_SIDE as f32)),
-                        )
+                    .when(crate::appearance::grain_enabled(&self.preferences), |mut d| {
+                        let side = crate::background::GRAIN_SIDE as f32;
+                        for col in 0..2 {
+                            d = d.child(
+                                img(self.grain.clone())
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(col as f32 * side))
+                                    .w(px(side))
+                                    .h(px(side)),
+                            );
+                        }
+                        d
                     }),
             )
             .into_any_element()
@@ -430,7 +442,7 @@ impl Seek {
                 blur,
                 p,
             ))
-            .child(card("Grain", "A fine noise over the glass.", grain, p))
+            .child(card("Grain", "A fine noise over the window.", grain, p))
             .child(subheading("Background"))
             .child(card(
                 "Picture",

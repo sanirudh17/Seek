@@ -167,6 +167,8 @@ fn main() {
     let (startup_tx, startup_rx) = async_channel::bounded(1);
     let (atlas_tx, atlas_rx) = async_channel::bounded(1);
     let (shell_atlas_tx, shell_atlas_rx) = async_channel::bounded(1);
+    let (initial_rows_tx, initial_rows_rx) =
+        async_channel::bounded::<(PathBuf, Vec<backend::Row>)>(1);
     let startup_data = data.clone();
     let startup_root = root;
     std::thread::Builder::new()
@@ -174,11 +176,47 @@ fn main() {
         .spawn(move || {
             let settings = settings::read(&startup_data);
             let session = pane_session::load(&startup_data);
-            let (backend, updates, _worker) = backend::start(
+            let initial_scope = settings
+                .restore_layout
+                .then(|| {
+                    session
+                        .as_ref()
+                        .ok()
+                        .and_then(|s| s.as_ref())
+                        .and_then(|s| {
+                            let pane = s.panes.iter().find(|p| p.id == s.active)?;
+                            let tab = pane.tabs.iter().find(|t| t.id == pane.active_tab)?;
+                            (tab.query.trim().is_empty()
+                                && !tab.content
+                                && tab.largest.is_none())
+                            .then(|| tab.scope.clone())
+                            .flatten()
+                        })
+                })
+                .flatten();
+            if let Some(folder) = initial_scope.clone() {
+                let show_hidden = settings.show_hidden;
+                let exclusions = settings.exclusions.clone();
+                let tx = initial_rows_tx;
+                let _ = std::thread::Builder::new()
+                    .name("seek-initial-folder".into())
+                    .spawn(move || {
+                        if let Ok(files) = browse::listing(&folder, show_hidden, &exclusions) {
+                            let mut dates = std::collections::HashMap::new();
+                            let rows = files
+                                .into_iter()
+                                .map(|file| backend::Row::with_dates(file, &mut dates))
+                                .collect();
+                            let _ = tx.try_send((folder, rows));
+                        }
+                    });
+            }
+            let (backend, updates, _worker) = backend::start_with_initial_scope(
                 startup_root,
                 startup_data,
                 source,
                 settings.indexed_locations.clone(),
+                initial_scope,
             );
             metrics::phase("backend_spawned");
             let _ = startup_tx.send_blocking((settings, backend, updates, session));
@@ -358,7 +396,9 @@ fn main() {
                                 gpui_component::Theme::global(cx).mode.is_dark(),
                             ) {
                                 WindowBackgroundAppearance::Opaque
-                            } else if std::env::args().any(|a| a == "--mica") {
+                            } else if std::env::args().any(|a| a == "--mica")
+                                || settings.blur == settings::Blur::Soft
+                            {
                                 WindowBackgroundAppearance::MicaBackdrop
                             } else {
                                 WindowBackgroundAppearance::Blurred
@@ -390,6 +430,7 @@ fn main() {
                                     media,
                                     media_updates,
                                     session,
+                                    initial_rows: initial_rows_rx.try_recv().ok(),
                                     open_requests: open_rx.clone(),
                                 },
                                 window,

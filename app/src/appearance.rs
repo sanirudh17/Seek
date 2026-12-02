@@ -2,6 +2,7 @@ use crate::settings::{Appearance, Settings};
 use gpui::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 static SYSTEM_GLASS: AtomicBool = AtomicBool::new(false);
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 
 fn sidebar_tint_strength(value: u8) -> f32 {
     (value.min(100) as f32 / 100.).powi(3)
@@ -82,6 +83,21 @@ mod tests {
                 preset.apply(&mut settings);
                 assert_eq!(super::Preset::current(&settings), Some(preset));
             }
+            // Grain is an independent toggle: enabling it must not clear the
+            // active Style preset, changing styles must not turn grain off,
+            // and grain remains active on Solid as well as Glass presets.
+            settings.grain = true;
+            for preset in super::Preset::ALL {
+                preset.apply(&mut settings);
+                assert!(settings.grain, "switching style must preserve grain");
+                assert!(
+                    super::grain_enabled(&settings),
+                    "grain must stay active on {preset:?}"
+                );
+                assert_eq!(super::Preset::current(&settings), Some(preset));
+            }
+            settings.grain = false;
+            assert!(!super::grain_enabled(&settings));
         }
         assert_eq!(
             super::Preset::current(&crate::settings::Settings::default()),
@@ -195,12 +211,19 @@ pub fn refresh_system_glass() -> bool {
             (&mut enabled as *mut u32).cast(),
             &mut bytes,
         );
-        let allowed = contrast_read && contrast.flags & 1 == 0 && enabled != 0;
+        let high_contrast = !contrast_read || contrast.flags & 1 != 0;
+        HIGH_CONTRAST.store(high_contrast, Ordering::Relaxed);
+        let allowed = !high_contrast && enabled != 0;
         SYSTEM_GLASS.swap(allowed, Ordering::Relaxed) != allowed
     }
 }
 pub fn glass_enabled(settings: &Settings, dark: bool) -> bool {
     settings.glass && dark && SYSTEM_GLASS.load(Ordering::Relaxed)
+}
+/// Tactile surface grain works over both Glass and Solid styles (and light
+/// themes), staying off only when Windows High Contrast is active.
+pub fn grain_enabled(settings: &Settings) -> bool {
+    settings.grain && !HIGH_CONTRAST.load(Ordering::Relaxed)
 }
 
 fn shell_tint(settings: &Settings, opacity: f32) -> Hsla {
@@ -428,23 +451,23 @@ impl Preset {
             Preset::Solid => "Solid",
         }
     }
-    /// (window opacity, sidebar opacity, grain). The tint's colour belongs
-    /// to the palette, so presets never change it.
-    fn values(self) -> (u8, u8, bool) {
+    /// (window opacity, sidebar opacity). The tint's colour belongs to the
+    /// palette and grain is an independent surface toggle, so presets never
+    /// overwrite either.
+    fn values(self) -> (u8, u8) {
         match self {
-            Preset::Clear => (40, 25, false),
-            Preset::Frost => (62, 40, false),
-            Preset::Tinted => (74, 60, false),
-            Preset::Solid => (100, 0, false),
+            Preset::Clear => (40, 25),
+            Preset::Frost => (62, 40),
+            Preset::Tinted => (74, 60),
+            Preset::Solid => (100, 0),
         }
     }
     pub fn apply(self, settings: &mut Settings) {
         settings.glass = self != Preset::Solid;
         if self != Preset::Solid {
-            let (opacity, sidebar, grain) = self.values();
+            let (opacity, sidebar) = self.values();
             settings.glass_opacity = opacity;
             settings.sidebar_opacity = sidebar;
-            settings.grain = grain;
         }
     }
     /// The preset the settings match, if any.
@@ -452,11 +475,7 @@ impl Preset {
         if !settings.glass {
             return Some(Preset::Solid);
         }
-        let now = (
-            settings.glass_opacity,
-            settings.sidebar_opacity,
-            settings.grain,
-        );
+        let now = (settings.glass_opacity, settings.sidebar_opacity);
         Preset::ALL
             .into_iter()
             .find(|p| *p != Preset::Solid && p.values() == now)
@@ -521,9 +540,19 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             l: (tint.l + 0.06 * k).min(0.2),
             ..tint
         };
-        let window = (settings.glass_opacity.min(100) as f32 / 100.).min(0.85);
+        let soft = glass && settings.blur == crate::settings::Blur::Soft;
+        let raw_window = (settings.glass_opacity.min(100) as f32 / 100.).min(0.85);
+        // Windows 11 Dark Mica already applies its own atmospheric dark tint
+        // over the desktop wallpaper. At Clear (<=40%) leave the canvas fully
+        // unobstructed (0.0 alpha) so Mica stays as translucent and soft as
+        // possible, then ramp palette tint gently up for Frost/Tinted/custom.
+        let window = if soft {
+            ((raw_window - 0.40).max(0.) / 0.45) * 0.22
+        } else {
+            raw_window
+        };
         let side = (sidebar_tint_strength(settings.sidebar_opacity) * 0.6)
-            .min((GLASS_CAP - window) / (1. - window))
+            .min((GLASS_CAP - raw_window) / (1. - raw_window))
             .max(0.);
         Palette {
             text,
@@ -541,7 +570,7 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             // than the frame, so the file list stays the calm surface.
             pane: if glass && settings.main_pane_glass {
                 Hsla {
-                    a: 0.16 * k,
+                    a: if soft { 0. } else { 0.16 * k },
                     ..frame
                 }
             } else if glass {
@@ -559,7 +588,7 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             // hue reads; the file list stays clear.
             chrome: if glass {
                 Hsla {
-                    a: 0.28 * k,
+                    a: if soft { 0.04 * k } else { 0.28 * k },
                     ..frame
                 }
             } else {
@@ -569,7 +598,11 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
                 Hsla {
                     s: (tint.s * 1.4).min(0.65),
                     l: (tint.l + 0.08 * k).min(0.22),
-                    a: side.max(0.42 * k),
+                    a: if soft {
+                        (side * 0.25).max(0.06 * k)
+                    } else {
+                        side.max(0.42 * k)
+                    },
                     ..tint
                 }
             } else {
@@ -587,7 +620,10 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             // Settings is glass like the window: the blurred desktop shows
             // through a light tint, enough to keep text easy to read.
             sheet: if glass {
-                Hsla { a: 0.3, ..tint }
+                Hsla {
+                    a: if soft { 0.02 } else { 0.3 },
+                    ..tint
+                }
             } else {
                 solid(0.07)
             },
@@ -784,15 +820,22 @@ pub fn apply(settings: &Settings, window: Option<&mut Window>, cx: &mut App) {
         );
     if let Some(w) = window {
         let glass = glass_enabled(settings, mode.is_dark());
-        w.set_background_appearance(if glass {
+        let target = if glass {
             match settings.blur {
                 crate::settings::Blur::Strong => WindowBackgroundAppearance::Blurred,
-                crate::settings::Blur::Soft => WindowBackgroundAppearance::MicaAltBackdrop,
+                crate::settings::Blur::Soft => WindowBackgroundAppearance::MicaBackdrop,
             }
         } else {
             WindowBackgroundAppearance::Opaque
-        });
+        };
         crate::instance::apply_backdrop(w, glass, mode.is_dark());
+        // Apply the DWM backdrop change at the start of the next frame so it
+        // commits in the same vsync as the updated Palette alpha (preventing
+        // a 1-frame bright/dark flash when toggling Strong <-> Soft).
+        w.on_next_frame(move |w, _| {
+            w.set_background_appearance(target);
+        });
+        w.refresh();
     }
 }
 

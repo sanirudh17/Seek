@@ -6,9 +6,10 @@ use crate::picture_edit::{
     to_render_image,
 };
 use crate::video_edit::{
-    HighResPacer, PlaybackStream, VideoEdit, VideoExportRequest, VideoInfo, export_video,
+    AvSync, HighResPacer, PlaybackStream, VideoEdit, VideoExportRequest, VideoInfo, export_video,
     extract_filmstrip, extract_frame, extract_frame_bgra, extract_poster_frame,
-    format_precise_time, format_timecode, probe_fast, probe_mp4_header, save_frame_png,
+    format_precise_time, format_timecode, probe_fast, run_audio_playback,
+    save_frame_png,
 };
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component_assets::IconName as Glyph;
@@ -19,7 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +46,16 @@ enum VideoCropDrag {
 
 struct PlaybackJob {
     stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    sync: Arc<AvSync>,
     _task: Task<()>,
+}
+
+impl Drop for PlaybackJob {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.sync.notify_stop();
+    }
 }
 
 struct VideoExportJob {
@@ -118,6 +128,7 @@ pub(super) struct State {
     filmstrip: Vec<Arc<RenderImage>>,
     current_secs: f64,
     editing: bool,
+    preview_muted: bool,
     edit: VideoEdit,
     cropping: bool,
     crop_draft: Option<RectF>,
@@ -175,9 +186,20 @@ impl State {
         self.cropping = true;
     }
 
+    fn effective_muted(&self) -> bool {
+        self.edit.muted || self.preview_muted
+    }
+
+    fn sync_playback_mute(&self) {
+        if let Some(job) = &self.playback {
+            job.muted.store(self.effective_muted(), Ordering::Relaxed);
+        }
+    }
+
     fn stop_playback(&mut self) {
         if let Some(job) = self.playback.take() {
             job.stop.store(true, Ordering::Relaxed);
+            job.sync.notify_stop();
         }
     }
 }
@@ -191,9 +213,68 @@ pub(super) struct CachedVideo {
     pub filmstrip: Vec<Arc<RenderImage>>,
 }
 
-const VIDEO_CACHE_CAP: usize = 8;
+const VIDEO_CACHE_CAP: usize = 24;
+static NEXT_VIDEO_LOAD_GEN: AtomicU64 = AtomicU64::new(1);
 
 impl Seek {
+    fn spawn_video_filmstrip(
+        &mut self,
+        path: PathBuf,
+        duration: f64,
+        load_gen: u64,
+        load_cancel: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = async_channel::unbounded::<Vec<Arc<RenderImage>>>();
+        let path_bg = path.clone();
+        std::thread::Builder::new()
+            .name("seek-video-strip".into())
+            .spawn(move || {
+                let strip = extract_filmstrip(&path_bg, duration, 6, 0, &load_cancel);
+                if !load_cancel.load(Ordering::Relaxed) && !strip.is_empty() {
+                    let _ = tx.send_blocking(strip);
+                }
+            })
+            .ok();
+
+        let target = path;
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(strip) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(v) = this.video_edit.as_mut()
+                        && v.load_gen == load_gen
+                    {
+                        let path = v.path.clone();
+                        let cached_ptrs: Vec<*const RenderImage> = this
+                            .video_cache
+                            .iter()
+                            .flat_map(|c| c.filmstrip.iter().map(Arc::as_ptr))
+                            .collect();
+                        for old in v.filmstrip.drain(..) {
+                            if !cached_ptrs.contains(&Arc::as_ptr(&old)) {
+                                let _ = window.drop_image(old);
+                            }
+                        }
+                        v.filmstrip = strip.clone();
+                        this.remember_video_cache(&path, None, None, Some(strip), window);
+                        cx.notify();
+                    } else if this
+                        .video_cache
+                        .iter()
+                        .any(|c| c.path == target && c.filmstrip.is_empty())
+                    {
+                        this.remember_video_cache(&target, None, None, Some(strip), window);
+                    } else {
+                        for thumb in strip {
+                            let _ = window.drop_image(thumb);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     fn remember_video_cache(
         &mut self,
         path: &std::path::Path,
@@ -269,12 +350,63 @@ impl Seek {
         });
     }
 
+    /// Cancel any pending or in-flight silent video prewarm.
+    pub(super) fn cancel_video_prewarm(&mut self) {
+        if let Some(cancel) = self.video_prewarm_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.video_prewarm_started.store(false, Ordering::Release);
+        self.video_prewarm_path = None;
+    }
+
+    /// Find one immediate neighboring video row (`index + 1`, then `index - 1`)
+    /// that is not yet cached so stepping to the next video in a folder or
+    /// Quick Look opens instantaneously (0 ms).
+    fn next_unwarmed_video_neighbor(&self, current: &std::path::Path, cx: &App) -> Option<PathBuf> {
+        if !self.preferences.automatic_previews {
+            return None;
+        }
+        let rows = &self.table.read(cx).delegate().rows;
+        let idx = rows.iter().position(|r| r.file.path == current)?;
+        let candidates = [idx.checked_add(1), idx.checked_sub(1)];
+        for cand in candidates.into_iter().flatten() {
+            let Some(row) = rows.get(cand) else { continue };
+            if row.file.kind & 3 != seek_engine::walk::KIND_FILE
+                || !crate::video_edit::is_video(&row.file.path)
+            {
+                continue;
+            }
+            let path = &row.file.path;
+            let cached = self
+                .video_cache
+                .iter()
+                .any(|c| c.path == *path && !c.filmstrip.is_empty());
+            let failed = self.video_prewarm_failed.iter().any(|p| p == path);
+            if !cached && !failed {
+                return Some(path.clone());
+            }
+        }
+        None
+    }
+
     /// Pre-decode a selected video's metadata, Frame 0, and filmstrip in the
     /// background so Quick Look opens instantaneously without swapping the
-    /// stable Info panel thumbnail.
+    /// stable Info panel thumbnail. Debounced and cancellable so arrowing
+    /// through a folder of videos never spawns a storm of `ffmpeg` processes,
+    /// and failed paths are remembered so corrupt files never respawn on render.
     pub(super) fn prewarm_video_preview(
         &mut self,
         path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_video_prewarm(path, true, window, cx);
+    }
+
+    fn start_video_prewarm(
+        &mut self,
+        path: PathBuf,
+        allow_neighbor: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -282,107 +414,255 @@ impl Seek {
             .video_cache
             .iter()
             .any(|c| c.path == path && !c.filmstrip.is_empty())
+            || self.video_edit.as_ref().is_some_and(|v| v.path == path)
             || self.video_prewarm_path.as_ref() == Some(&path)
+            || self.video_prewarm_failed.iter().any(|p| p == &path)
         {
             return;
         }
+        let cached_duration = self
+            .video_cache
+            .iter()
+            .find(|c| c.path == path)
+            .map(|c| c.info.duration);
+        self.cancel_video_prewarm();
+        self.video_prewarm_gen = self.video_prewarm_gen.wrapping_add(1);
+        let prewarm_gen = self.video_prewarm_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
         self.video_prewarm_path = Some(path.clone());
+        self.video_prewarm_cancel = Some(cancel.clone());
+        self.video_prewarm_started = started.clone();
         enum PrewarmMsg {
             Ready(VideoInfo, Arc<RenderImage>),
             Filmstrip(Vec<Arc<RenderImage>>),
+            Failed(String),
         }
-        let (tx, rx) = std::sync::mpsc::channel::<PrewarmMsg>();
-        let path_bg = path.clone();
-        std::thread::Builder::new()
-            .name("seek-video-prewarm".into())
-            .spawn(move || {
-                let Ok(info) = probe_fast(&path_bg) else {
-                    return;
-                };
-                let Ok(first) = extract_poster_frame(&path_bg, &info, 800, 0) else {
-                    return;
-                };
-                let duration = info.duration;
-                // Deliver metadata + consistent poster frame immediately before filmstrip finishes!
-                if tx.send(PrewarmMsg::Ready(info, first)).is_err() {
-                    return;
-                }
-                let cancel = AtomicBool::new(false);
-                let strip = extract_filmstrip(&path_bg, duration, 6, 0, &cancel);
-                if !strip.is_empty() {
-                    let _ = tx.send(PrewarmMsg::Filmstrip(strip));
-                }
-            })
-            .ok();
-
         let target = path;
         cx.spawn_in(window, async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(PrewarmMsg::Ready(info, first)) => {
+            // Brief settle window filters out rapid keyboard scrolling across a
+            // folder of videos while prewarming single clicks quickly enough
+            // that both poster and filmstrip are ready before Quick Look opens.
+            let settle_ms = if allow_neighbor { 25 } else { 80 };
+            cx.background_executor()
+                .timer(Duration::from_millis(settle_ms))
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            started.store(true, Ordering::Release);
+            let (tx, rx) = async_channel::unbounded::<PrewarmMsg>();
+            let path_bg = target.clone();
+            let cancel_bg = cancel.clone();
+            let low_priority = !allow_neighbor;
+            if std::thread::Builder::new()
+                .name("seek-video-prewarm".into())
+                .spawn(move || {
+                    if low_priority {
+                        unsafe {
+                            windows_sys::Win32::System::Threading::SetThreadPriority(
+                                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                            );
+                        }
+                    }
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(duration) = cached_duration {
+                        let strip = extract_filmstrip(&path_bg, duration, 6, 0, &cancel_bg);
+                        if !cancel_bg.load(Ordering::Relaxed) && !strip.is_empty() {
+                            let _ = tx.send_blocking(PrewarmMsg::Filmstrip(strip));
+                        }
+                        return;
+                    }
+                    let info = match probe_fast(&path_bg) {
+                        Ok(info) => info,
+                        Err(err) => {
+                            if !cancel_bg.load(Ordering::Relaxed) {
+                                let _ = tx.send_blocking(PrewarmMsg::Failed(err));
+                            }
+                            return;
+                        }
+                    };
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let duration = info.duration;
+                    let tx_strip = tx.clone();
+                    let path_ref = &path_bg;
+                    let cancel_ref = &cancel_bg;
+                    // Run poster frame and timeline filmstrip concurrently so
+                    // thumbnails arrive right alongside the first frame.
+                    std::thread::scope(|s| {
+                        s.spawn(move || {
+                            let strip = extract_filmstrip(path_ref, duration, 6, 0, cancel_ref);
+                            if !cancel_ref.load(Ordering::Relaxed) && !strip.is_empty() {
+                                let _ = tx_strip.send_blocking(PrewarmMsg::Filmstrip(strip));
+                            }
+                        });
+                        match extract_poster_frame(path_ref, &info, 800, 0) {
+                            Ok(first) => {
+                                if !cancel_ref.load(Ordering::Relaxed) {
+                                    let _ = tx.send_blocking(PrewarmMsg::Ready(info, first));
+                                }
+                            }
+                            Err(err) => {
+                                if !cancel_ref.load(Ordering::Relaxed) {
+                                    let _ = tx.send_blocking(PrewarmMsg::Failed(err));
+                                }
+                            }
+                        }
+                    });
+                })
+                .is_err()
+            {
+                let _ = this.update_in(cx, |this, _, _| {
+                    if this.video_prewarm_gen == prewarm_gen {
+                        this.video_prewarm_path = None;
+                        this.video_prewarm_cancel = None;
+                        this.video_prewarm_started.store(false, Ordering::Release);
+                    }
+                });
+                return;
+            }
+
+            let mut ready_seen = cached_duration.is_some();
+            let mut pending_strip: Option<Vec<Arc<RenderImage>>> = None;
+            let mut failed = false;
+            while let Ok(msg) = rx.recv().await {
+                match msg {
+                    PrewarmMsg::Ready(info, first) => {
+                        ready_seen = true;
+                        let strip_ready = pending_strip.take();
                         let _ = this.update_in(cx, |this, window, cx| {
                             this.remember_video_cache(
                                 &target,
                                 Some(info.clone()),
                                 Some(first.clone()),
-                                None,
+                                strip_ready.clone(),
                                 window,
                             );
                             if let Some(v) = this.video_edit.as_mut()
                                 && v.path == target
-                                && v.playback.is_none()
-                                && v.current_secs <= 0.01
                             {
                                 v.loading = false;
                                 if v.info.is_none() {
                                     v.edit = VideoEdit::identity(info.duration);
                                     v.info = Some(info);
                                 }
-                                if let Some(old) = v.frame.replace(first)
+                                if v.playback.is_none()
+                                    && v.current_secs <= 0.01
+                                    && let Some(old) = v.frame.replace(first)
                                     && Arc::strong_count(&old) == 1
                                 {
                                     let _ = window.drop_image(old);
+                                }
+                                if v.filmstrip.is_empty()
+                                    && let Some(strip) = strip_ready
+                                {
+                                    v.filmstrip = strip;
                                 }
                                 cx.notify();
                             }
                         });
                     }
-                    Ok(PrewarmMsg::Filmstrip(strip)) => {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if this.video_prewarm_path.as_ref() == Some(&target) {
+                    PrewarmMsg::Filmstrip(strip) => {
+                        if !ready_seen {
+                            // Apply immediately to any open Quick Look view and
+                            // hold a clone until `Ready` creates the cache entry.
+                            let for_ui = strip.clone();
+                            pending_strip = Some(strip);
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                if let Some(v) = this.video_edit.as_mut()
+                                    && v.path == target
+                                    && v.filmstrip.is_empty()
+                                {
+                                    v.filmstrip = for_ui;
+                                    cx.notify();
+                                }
+                            });
+                        } else {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                this.remember_video_cache(
+                                    &target,
+                                    None,
+                                    None,
+                                    Some(strip.clone()),
+                                    window,
+                                );
+                                if let Some(v) = this.video_edit.as_mut()
+                                    && v.path == target
+                                    && v.filmstrip.is_empty()
+                                {
+                                    v.filmstrip = strip;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                    PrewarmMsg::Failed(err) => {
+                        failed = true;
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            if this.video_prewarm_gen == prewarm_gen {
                                 this.video_prewarm_path = None;
+                                this.video_prewarm_cancel = None;
+                                this.video_prewarm_started.store(false, Ordering::Release);
                             }
-                            this.remember_video_cache(
-                                &target,
-                                None,
-                                None,
-                                Some(strip.clone()),
-                                window,
-                            );
+                            if !this.video_prewarm_failed.iter().any(|p| p == &target) {
+                                if this.video_prewarm_failed.len() >= 32 {
+                                    this.video_prewarm_failed.remove(0);
+                                }
+                                this.video_prewarm_failed.push(target.clone());
+                            }
                             if let Some(v) = this.video_edit.as_mut()
                                 && v.path == target
-                                && v.filmstrip.is_empty()
+                                && v.loading
                             {
-                                v.filmstrip = strip;
+                                v.loading = false;
+                                v.error = Some(err);
                                 cx.notify();
                             }
                         });
                         break;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |this, _| {
-                            if this.video_prewarm_path.as_ref() == Some(&target) {
-                                this.video_prewarm_path = None;
-                            }
-                        });
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(20))
-                            .await;
-                    }
                 }
+            }
+            if !failed {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.video_prewarm_gen == prewarm_gen {
+                        this.video_prewarm_path = None;
+                        this.video_prewarm_cancel = None;
+                        this.video_prewarm_started.store(false, Ordering::Release);
+                    }
+                    // If Quick Look / editor is currently open on this video and
+                    // still has no filmstrip (e.g. prewarm exited early), fetch it now.
+                    if let Some(v) = this.video_edit.as_ref()
+                        && v.path == target
+                        && v.filmstrip.is_empty()
+                        && let Some(info) = v.info.as_ref()
+                    {
+                        let duration = info.duration;
+                        let load_gen = v.load_gen;
+                        let load_cancel = v.load_cancel.clone();
+                        this.spawn_video_filmstrip(
+                            target.clone(),
+                            duration,
+                            load_gen,
+                            load_cancel,
+                            window,
+                            cx,
+                        );
+                    } else if allow_neighbor
+                        && !cancel.load(Ordering::Relaxed)
+                        && this.video_prewarm_path.is_none()
+                        && let Some(next) = this.next_unwarmed_video_neighbor(&target, cx)
+                    {
+                        // Quietly warm 1 adjacent video so stepping with Down/Up
+                        // in Quick Look or clicking the next clip is 0 ms instant.
+                        this.start_video_prewarm(next, false, window, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -436,10 +716,7 @@ impl Seek {
                 }
             }
         }
-        let load_gen = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
+        let load_gen = NEXT_VIDEO_LOAD_GEN.fetch_add(1, Ordering::Relaxed);
         let load_cancel = Arc::new(AtomicBool::new(false));
         let focus = cx.focus_handle();
 
@@ -449,17 +726,19 @@ impl Seek {
             let frame = cached.frame.clone();
             let filmstrip = cached.filmstrip.clone();
             let needs_strip = filmstrip.is_empty();
+            let duration = info.duration;
             self.video_edit = Some(State {
                 host,
                 path: path.clone(),
-                info: Some(info.clone()),
+                info: Some(info),
                 loading: false,
                 error: None,
                 frame: Some(frame),
                 filmstrip,
                 current_secs: 0.0,
                 editing: false,
-                edit: VideoEdit::identity(info.duration),
+                preview_muted: false,
+                edit: VideoEdit::identity(duration),
                 cropping: false,
                 crop_draft: None,
                 crop_aspect: AspectPreset::Free,
@@ -477,13 +756,22 @@ impl Seek {
                 seek_running: Arc::new(AtomicBool::new(false)),
                 focus,
             });
-            if !needs_strip {
-                return;
+            if needs_strip {
+                let prewarm_running = self.video_prewarm_path.as_ref() == Some(&path)
+                    && self.video_prewarm_started.load(Ordering::Acquire);
+                if !prewarm_running {
+                    self.cancel_video_prewarm();
+                    self.spawn_video_filmstrip(path, duration, load_gen, load_cancel, window, cx);
+                }
+            } else if self.video_prewarm_path.is_none()
+                && let Some(next) = self.next_unwarmed_video_neighbor(&path, cx)
+            {
+                self.start_video_prewarm(next, false, window, cx);
             }
+            return;
         } else {
-            // Instant 0ms seed: combine any already-cached Windows Shell thumbnail
-            // with our 0.1ms in-process MP4 header parser so Quick Look opens with
-            // full controls, duration, and preview frame on Frame 0 (zero wait!).
+            // Instant 0ms seed: reuse any already-cached Windows Shell thumbnail
+            // without doing any synchronous disk I/O on the UI thread.
             let seed_frame = self
                 .quick_look_row
                 .as_ref()
@@ -497,19 +785,18 @@ impl Seek {
                         }
                     })
                 });
-            let instant_info = probe_mp4_header(&path);
-            let instant_dur = instant_info.as_ref().map(|i| i.duration).unwrap_or(0.0);
             self.video_edit = Some(State {
                 host,
                 path: path.clone(),
-                info: instant_info,
+                info: None,
                 loading: seed_frame.is_none(),
                 error: None,
                 frame: seed_frame,
                 filmstrip: Vec::new(),
                 current_secs: 0.0,
                 editing: false,
-                edit: VideoEdit::identity(instant_dur),
+                preview_muted: false,
+                edit: VideoEdit::identity(0.0),
                 cropping: false,
                 crop_draft: None,
                 crop_aspect: AspectPreset::Free,
@@ -527,11 +814,15 @@ impl Seek {
                 seek_running: Arc::new(AtomicBool::new(false)),
                 focus,
             });
-            // If background prewarm is already decoding this exact video, let it
-            // populate `self.video_edit` directly instead of spawning duplicate ffmpeg work.
-            if self.video_prewarm_path.as_ref() == Some(&path) {
+            // If background prewarm has already passed debounce and is actively
+            // decoding this exact video, reuse it instead of restarting from 0.
+            // Otherwise cancel the pending debounce and decode immediately.
+            if self.video_prewarm_path.as_ref() == Some(&path)
+                && self.video_prewarm_started.load(Ordering::Acquire)
+            {
                 return;
             }
+            self.cancel_video_prewarm();
         }
 
         enum LoadMsg {
@@ -540,7 +831,7 @@ impl Seek {
             Failed(String),
         }
 
-        let (tx, rx) = std::sync::mpsc::channel::<LoadMsg>();
+        let (tx, rx) = async_channel::unbounded::<LoadMsg>();
         let path_bg = path.clone();
         let cancel_bg = load_cancel.clone();
         std::thread::Builder::new()
@@ -549,88 +840,150 @@ impl Seek {
                 let info = match probe_fast(&path_bg) {
                     Ok(info) => info,
                     Err(err) => {
-                        let _ = tx.send(LoadMsg::Failed(err));
+                        let _ = tx.send_blocking(LoadMsg::Failed(err));
                         return;
                     }
                 };
                 if cancel_bg.load(Ordering::Relaxed) {
                     return;
                 }
-                let first = match extract_poster_frame(&path_bg, &info, 800, 0) {
-                    Ok(img) => img,
-                    Err(err) => {
-                        let _ = tx.send(LoadMsg::Failed(err));
-                        return;
-                    }
-                };
-                // Deliver frame 0 immediately so the video opens without waiting for thumbnails!
                 let duration = info.duration;
-                if tx.send(LoadMsg::Ready(info, first)).is_err() {
-                    return;
-                }
-                if cancel_bg.load(Ordering::Relaxed) {
-                    return;
-                }
-                let strip = extract_filmstrip(&path_bg, duration, 6, 0, &cancel_bg);
-                if !cancel_bg.load(Ordering::Relaxed) && !strip.is_empty() {
-                    let _ = tx.send(LoadMsg::Filmstrip(strip));
-                }
+                let tx_strip = tx.clone();
+                let path_ref = &path_bg;
+                let cancel_ref = &cancel_bg;
+                // Decode poster frame and timeline filmstrip concurrently so
+                // Quick Look thumbnails appear right alongside frame 0.
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        let strip = extract_filmstrip(path_ref, duration, 6, 0, cancel_ref);
+                        if !cancel_ref.load(Ordering::Relaxed) && !strip.is_empty() {
+                            let _ = tx_strip.send_blocking(LoadMsg::Filmstrip(strip));
+                        }
+                    });
+                    match extract_poster_frame(path_ref, &info, 800, 0) {
+                        Ok(first) => {
+                            if !cancel_ref.load(Ordering::Relaxed) {
+                                let _ = tx.send_blocking(LoadMsg::Ready(info, first));
+                            }
+                        }
+                        Err(err) => {
+                            if !cancel_ref.load(Ordering::Relaxed) {
+                                let _ = tx.send_blocking(LoadMsg::Failed(err));
+                            }
+                        }
+                    }
+                });
             })
             .ok();
 
+        let target = path;
         cx.spawn_in(window, async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(LoadMsg::Ready(info, first)) => {
+            let mut ready_seen = false;
+            let mut pending_strip: Option<Vec<Arc<RenderImage>>> = None;
+            while let Ok(msg) = rx.recv().await {
+                match msg {
+                    LoadMsg::Ready(info, first) => {
+                        ready_seen = true;
+                        let strip_ready = pending_strip.take();
                         let _ = this.update_in(cx, |this, window, cx| {
+                            this.remember_video_cache(
+                                &target,
+                                Some(info.clone()),
+                                Some(first.clone()),
+                                strip_ready.clone(),
+                                window,
+                            );
                             if let Some(v) = this.video_edit.as_mut()
                                 && v.load_gen == load_gen
                             {
-                                let path = v.path.clone();
                                 v.loading = false;
                                 if v.info.is_none() {
                                     v.edit = VideoEdit::identity(info.duration);
-                                    v.info = Some(info.clone());
+                                    v.info = Some(info);
                                 }
                                 if v.playback.is_none()
                                     && v.current_secs <= 0.01
-                                    && let Some(old) = v.frame.replace(first.clone())
+                                    && let Some(old) = v.frame.replace(first)
                                     && Arc::strong_count(&old) == 1
                                 {
                                     let _ = window.drop_image(old);
                                 }
-                                this.remember_video_cache(
-                                    &path,
-                                    Some(info),
-                                    Some(first),
-                                    None,
-                                    window,
-                                );
+                                if v.filmstrip.is_empty()
+                                    && let Some(strip) = strip_ready
+                                {
+                                    v.filmstrip = strip;
+                                }
                                 cx.notify();
                             }
                         });
                     }
-                    Ok(LoadMsg::Filmstrip(strip)) => {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if let Some(v) = this.video_edit.as_mut()
-                                && v.load_gen == load_gen
-                            {
-                                let path = v.path.clone();
-                                for old in v.filmstrip.drain(..) {
-                                    let _ = window.drop_image(old);
+                    LoadMsg::Filmstrip(strip) => {
+                        if !ready_seen {
+                            let for_ui = strip.clone();
+                            pending_strip = Some(strip);
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if let Some(v) = this.video_edit.as_mut()
+                                    && v.load_gen == load_gen
+                                {
+                                    let cached_ptrs: Vec<*const RenderImage> = this
+                                        .video_cache
+                                        .iter()
+                                        .flat_map(|c| c.filmstrip.iter().map(Arc::as_ptr))
+                                        .collect();
+                                    for old in v.filmstrip.drain(..) {
+                                        if !cached_ptrs.contains(&Arc::as_ptr(&old)) {
+                                            let _ = window.drop_image(old);
+                                        }
+                                    }
+                                    v.filmstrip = for_ui;
+                                    cx.notify();
                                 }
-                                v.filmstrip = strip.clone();
-                                this.remember_video_cache(&path, None, None, Some(strip), window);
-                                cx.notify();
-                            } else {
-                                for thumb in strip {
-                                    let _ = window.drop_image(thumb);
+                            });
+                        } else {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if let Some(v) = this.video_edit.as_mut()
+                                    && v.load_gen == load_gen
+                                {
+                                    let cached_ptrs: Vec<*const RenderImage> = this
+                                        .video_cache
+                                        .iter()
+                                        .flat_map(|c| c.filmstrip.iter().map(Arc::as_ptr))
+                                        .collect();
+                                    for old in v.filmstrip.drain(..) {
+                                        if !cached_ptrs.contains(&Arc::as_ptr(&old)) {
+                                            let _ = window.drop_image(old);
+                                        }
+                                    }
+                                    v.filmstrip = strip.clone();
+                                    this.remember_video_cache(
+                                        &target,
+                                        None,
+                                        None,
+                                        Some(strip),
+                                        window,
+                                    );
+                                    cx.notify();
+                                } else if this
+                                    .video_cache
+                                    .iter()
+                                    .any(|c| c.path == target && c.filmstrip.is_empty())
+                                {
+                                    this.remember_video_cache(
+                                        &target,
+                                        None,
+                                        None,
+                                        Some(strip),
+                                        window,
+                                    );
+                                } else {
+                                    for thumb in strip {
+                                        let _ = window.drop_image(thumb);
+                                    }
                                 }
-                            }
-                        });
-                        break;
+                            });
+                        }
                     }
-                    Ok(LoadMsg::Failed(err)) => {
+                    LoadMsg::Failed(err) => {
                         let _ = this.update_in(cx, |this, _, cx| {
                             if let Some(v) = this.video_edit.as_mut()
                                 && v.load_gen == load_gen
@@ -642,13 +995,17 @@ impl Seek {
                         });
                         break;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(20))
-                            .await;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
+            }
+            if !load_cancel.load(Ordering::Relaxed) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.video_prewarm_path.is_none()
+                        && this.video_edit.as_ref().is_some_and(|v| v.path == target)
+                        && let Some(next) = this.next_unwarmed_video_neighbor(&target, cx)
+                    {
+                        this.start_video_prewarm(next, false, window, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -739,11 +1096,34 @@ impl Seek {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let muted = Arc::new(AtomicBool::new(v.effective_muted()));
+        let sync = Arc::new(AvSync::new(info.has_audio));
         let stop_bg = stop.clone();
+        let sync_vid = sync.clone();
         let path_bg = v.path.clone();
         let turns = v.edit.quarter_turns;
         let load_gen = v.load_gen;
         let (tx, rx) = async_channel::bounded::<(f64, Arc<RenderImage>)>(4);
+
+        if info.has_audio {
+            let audio_path = v.path.clone();
+            let stop_audio = stop.clone();
+            let muted_audio = muted.clone();
+            let sync_audio = sync.clone();
+            std::thread::Builder::new()
+                .name("seek-video-audio".into())
+                .spawn(move || {
+                    run_audio_playback(
+                        &audio_path,
+                        start,
+                        range_end,
+                        &stop_audio,
+                        &muted_audio,
+                        &sync_audio,
+                    );
+                })
+                .ok();
+        }
 
         std::thread::Builder::new()
             .name("seek-video-play".into())
@@ -751,22 +1131,44 @@ impl Seek {
                 let Ok(mut stream) =
                     PlaybackStream::spawn(&path_bg, start, range_end, &info, turns, 720)
                 else {
+                    stop_bg.store(true, Ordering::Relaxed);
+                    sync_vid.notify_stop();
                     return;
                 };
+                let Some(first_frame) = stream.next_frame() else {
+                    stop_bg.store(true, Ordering::Relaxed);
+                    sync_vid.notify_stop();
+                    return;
+                };
+                let origin = sync_vid.video_ready(&stop_bg);
+                if stop_bg.load(Ordering::Relaxed)
+                    || tx.send_blocking((start.min(range_end), first_frame)).is_err()
+                {
+                    return;
+                }
                 let pacer = HighResPacer::new();
                 let frame_dt = Duration::from_secs_f64(1.0 / stream.fps.max(1.0));
-                let origin = Instant::now();
-                let mut frame_idx: u64 = 0;
+                let mut frame_idx: u64 = 1;
                 while !stop_bg.load(Ordering::Relaxed) {
                     let Some(frame) = stream.next_frame() else {
                         break;
                     };
                     let ts = (start + frame_idx as f64 / stream.fps).min(range_end);
+                    let target_elapsed = frame_dt.saturating_mul(frame_idx as u32);
                     frame_idx += 1;
-                    let target = origin + frame_dt.saturating_mul(frame_idx as u32);
-                    let now = Instant::now();
-                    if target > now {
-                        pacer.sleep(target - now);
+                    let wall_elapsed = origin.elapsed();
+                    let master_elapsed = match sync_vid.audio_elapsed() {
+                        Some(audio) => {
+                            let lo = wall_elapsed.saturating_sub(Duration::from_millis(200));
+                            let hi = wall_elapsed + Duration::from_millis(200);
+                            audio.clamp(lo, hi)
+                        }
+                        None => wall_elapsed,
+                    };
+                    if let Some(wait) = target_elapsed.checked_sub(master_elapsed)
+                        && !wait.is_zero()
+                    {
+                        pacer.sleep(wait);
                     }
                     if stop_bg.load(Ordering::Relaxed) || tx.send_blocking((ts, frame)).is_err() {
                         break;
@@ -829,7 +1231,12 @@ impl Seek {
                 });
             }
         });
-        v.playback = Some(PlaybackJob { stop, _task: task });
+        v.playback = Some(PlaybackJob {
+            stop,
+            muted,
+            sync,
+            _task: task,
+        });
         cx.notify();
     }
 
@@ -1101,6 +1508,25 @@ impl Seek {
                 self.video_toggle_play(window, cx);
                 cx.stop_propagation();
                 true
+            }
+            "m" if !mods.shift => {
+                if let Some(v) = self.video_edit.as_mut()
+                    && v.info.as_ref().is_some_and(|i| i.has_audio)
+                {
+                    if v.editing {
+                        v.edit.muted = !v.edit.muted;
+                        if !v.edit.muted {
+                            v.preview_muted = false;
+                        }
+                    } else {
+                        v.preview_muted = !v.preview_muted;
+                    }
+                    v.sync_playback_mute();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                false
             }
             "left" => {
                 let step = if mods.shift { 0.2 } else { 1.0 };
@@ -1489,6 +1915,7 @@ impl Seek {
         let duration = info.as_ref().map(|i| i.duration).unwrap_or(0.0);
         let has_audio = info.as_ref().is_some_and(|i| i.has_audio);
         let muted = v.edit.muted;
+        let playback_muted = v.effective_muted();
         let has_crop = v.edit.crop.is_some();
         let file_name = v
             .path
@@ -1726,6 +2153,10 @@ impl Seek {
                                     d.on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(v) = this.video_edit.as_mut() {
                                             v.edit.muted = !v.edit.muted;
+                                            if !v.edit.muted {
+                                                v.preview_muted = false;
+                                            }
+                                            v.sync_playback_mute();
                                         }
                                         cx.notify();
                                     }))
@@ -2440,7 +2871,7 @@ impl Seek {
                     i.codec,
                     if !i.has_audio {
                         " · No audio"
-                    } else if muted {
+                    } else if playback_muted {
                         " · Muted"
                     } else {
                         ""
@@ -2517,6 +2948,34 @@ impl Seek {
                     .child(timeline)
                     .when(!editing, |d| {
                         d.child(
+                            icon_btn(
+                                "vid-quick-mute",
+                                if playback_muted {
+                                    "seek/video-mute.svg"
+                                } else {
+                                    "seek/video-volume.svg"
+                                },
+                                if !has_audio {
+                                    "No audio track"
+                                } else if playback_muted {
+                                    "Unmute audio (M)"
+                                } else {
+                                    "Mute audio (M)"
+                                },
+                                playback_muted,
+                            )
+                            .when(!has_audio, |b| b.opacity(0.4).cursor_default())
+                            .when(has_audio, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(v) = this.video_edit.as_mut() {
+                                        v.preview_muted = !v.preview_muted;
+                                        v.sync_playback_mute();
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
+                        )
+                        .child(
                             icon_btn(
                                 "vid-quick-frame",
                                 "seek/video-camera.svg",

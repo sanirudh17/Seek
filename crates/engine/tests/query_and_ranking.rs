@@ -415,3 +415,179 @@ fn excluded_folder_modified_alias_and_decomposed_queries() {
         "{rows:?}"
     );
 }
+
+#[test]
+fn dotted_filename_query_ranks_exact_match_first_and_rejects_scattered_extensions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    std::fs::create_dir_all(root.join("deep/brain")).unwrap();
+    for name in [
+        "VcsStatusBroadcaster.branch.test.ts",
+        "DesktopTargetPoints.basis.test.ts",
+        "StreamingPersistence.benchmark.test.ts",
+        "20-start-batch.mdx",
+        "$$_systemapps_microsoftwindows.client.cbs_cw.cdf-ms",
+        "amd64_microsoft-windows-startup-fveskybackup.manifest",
+        "GITFILE_start.bat",
+        "PFILE_start.bat",
+        "start_server.bat",
+    ] {
+        std::fs::write(root.join(name), "x").unwrap();
+    }
+    std::fs::write(root.join("deep/brain/start.bat"), "x").unwrap();
+
+    let engine = start_walker(Options {
+        dir: temp.path().join("index"),
+        roots: vec![root.clone()],
+    })
+    .unwrap();
+    engine.wait_ready(Duration::from_secs(30)).unwrap();
+
+    // Incremental typing `start.` -> `start.b` -> `start.ba` -> `start.bat` must stay monotonic.
+    for prefix in ["start.", "start.b", "start.ba", "start.bat"] {
+        let hits = engine.search(&Query::parse(prefix, "").unwrap()).unwrap();
+        assert_eq!(
+            hits[0].path.file_name().unwrap(),
+            "start.bat",
+            "expected exact start.bat first for {prefix:?}, got {hits:?}"
+        );
+    }
+
+    let hits = engine.search(&Query::parse("start.bat", "").unwrap()).unwrap();
+    let names: Vec<_> = hits
+        .iter()
+        .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names[0], "start.bat");
+    assert!(names.contains(&"GITFILE_start.bat".to_string()));
+    assert!(names.contains(&"PFILE_start.bat".to_string()));
+    assert!(names.contains(&"start_server.bat".to_string()));
+    for noise in [
+        "VcsStatusBroadcaster.branch.test.ts",
+        "DesktopTargetPoints.basis.test.ts",
+        "StreamingPersistence.benchmark.test.ts",
+        "20-start-batch.mdx",
+        "$$_systemapps_microsoftwindows.client.cbs_cw.cdf-ms",
+        "amd64_microsoft-windows-startup-fveskybackup.manifest",
+    ] {
+        assert!(
+            !names.iter().any(|n| n == noise),
+            "unexpected noisy match {noise} for start.bat: {names:?}"
+        );
+    }
+
+    // A stem typo with the right extension still recovers `start.bat`.
+    let typo_hits = engine.search(&Query::parse("strat.bat", "").unwrap()).unwrap();
+    assert!(
+        typo_hits
+            .iter()
+            .any(|h| h.path.file_name().unwrap() == "start.bat"),
+        "expected strat.bat typo query to recover start.bat, got {typo_hits:?}"
+    );
+
+    // Windows backslash path snippet splits into folder + filename tokens cleanly.
+    let path_hits = engine
+        .search(&Query::parse(r"brain\start.bat", "").unwrap())
+        .unwrap();
+    assert_eq!(path_hits.len(), 1, "{path_hits:?}");
+    assert_eq!(path_hits[0].path.file_name().unwrap(), "start.bat");
+}
+
+#[test]
+fn exact_filename_in_demoted_folder_survives_top_k_and_beats_stem_backups() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let demoted = root.join(".gemini/AppData/Temp/cache");
+    let favored = root.join("Desktop");
+    std::fs::create_dir_all(&demoted).unwrap();
+    std::fs::create_dir_all(&favored).unwrap();
+
+    // Exact match lives in a deeply demoted folder; 220 partial matches + a
+    // backup copy `start.bat.bak` live in a favored Desktop folder.
+    std::fs::write(demoted.join("start.bat"), "exact").unwrap();
+    std::fs::write(favored.join("start.bat.bak"), "backup").unwrap();
+    for i in 0..220 {
+        std::fs::write(favored.join(format!("start_helper_{i:03}.bat")), "partial").unwrap();
+    }
+
+    let engine = start_walker(Options {
+        dir: temp.path().join("index"),
+        roots: vec![root],
+    })
+    .unwrap();
+    engine.wait_ready(Duration::from_secs(30)).unwrap();
+
+    let mut q = Query::parse("start.bat", "").unwrap();
+    q.limit = 200;
+    let hits = engine.search(&q).unwrap();
+    assert_eq!(
+        hits[0].path.file_name().unwrap(),
+        "start.bat",
+        "exact start.bat in demoted folder must survive top-200 and beat Desktop start.bat.bak, got {:?}",
+        hits.iter().take(5).collect::<Vec<_>>()
+    );
+
+    // Exact `'start.bat` and `name:start.bat` literal filters must also keep
+    // the exact whole-name match ahead of Desktop substring/backup matches.
+    for expr in ["'start.bat", "name:start.bat", "^start.bat"] {
+        let mut q = Query::parse(expr, "").unwrap();
+        q.limit = 200;
+        let hits = engine.search(&q).unwrap();
+        assert_eq!(
+            hits[0].path.file_name().unwrap(),
+            "start.bat",
+            "expected exact start.bat first for {expr:?}, got {:?}",
+            hits.iter().take(5).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn query_edge_cases_many_tokens_with_name_filter_ext_trailing_comma_and_ci_scope() {
+    // 8+ positive tokens plus `name:` must respect the 8-token bitset cap
+    // instead of panicking in `dir_match` / `NameHit`.
+    let q = Query::parse(
+        "one two three four five six seven eight name:target",
+        "",
+    )
+    .unwrap();
+    assert!(
+        q.tokens.iter().filter(|t| !t.negate).count() <= 8,
+        "positive token count must stay bounded at 8"
+    );
+    let _ = q.match_path(
+        b"/C:/one/two/three/four/five/six/seven/eight/target.txt",
+        seek_engine::walk::KIND_FILE,
+        10,
+        100,
+    );
+
+    // Trailing comma in `ext:mp4,` must not insert an empty extension filter.
+    let ext_q = Query::parse("ext:mp4,", "").unwrap();
+    assert_eq!(ext_q.exts, vec![b"mp4".to_vec()]);
+    assert!(
+        ext_q
+            .match_path(
+                b"/C:/Videos/clip.mp4",
+                seek_engine::walk::KIND_FILE,
+                100,
+                100,
+            )
+            .is_some()
+    );
+
+    // Case-insensitive `scope` in `match_path` (overlay / live search on Windows).
+    let mut scoped = Query::parse("clip.mp4", "").unwrap();
+    scoped.scope = Some(b"/c:/users/demo/videos".to_vec());
+    assert!(
+        scoped
+            .match_path(
+                b"/C:/Users/Demo/Videos/clip.mp4",
+                seek_engine::walk::KIND_FILE,
+                100,
+                100,
+            )
+            .is_some(),
+        "Windows scope check in match_path must be case-insensitive"
+    );
+}

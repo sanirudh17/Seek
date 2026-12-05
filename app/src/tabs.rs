@@ -233,34 +233,35 @@ impl Snapshot {
             .sum()
     }
     pub(super) fn remove(&mut self, paths: &[PathBuf]) {
+        let gone = crate::file_changes::Removed::new(paths);
         if self
             .rows
             .iter()
-            .any(|r| crate::file_changes::under_any(&r.file.path, paths))
+            .any(|r| gone.covers(&r.file.path))
         {
             Arc::make_mut(&mut self.base_rows)
-                .retain(|r| !crate::file_changes::under_any(&r.file.path, paths));
+                .retain(|r| !gone.covers(&r.file.path));
             self.children
-                .retain(|p, _| !crate::file_changes::under_any(p, paths));
+                .retain(|p, _| !gone.covers(p));
             for rows in self.children.values_mut() {
-                rows.retain(|r| !crate::file_changes::under_any(&r.file.path, paths));
+                rows.retain(|r| !gone.covers(&r.file.path));
             }
             // Retain the displayed order/depths rather than resetting the user's sort.
             let mut i = 0;
             self.depths.retain(|_| {
-                let keep = !crate::file_changes::under_any(&self.rows[i].file.path, paths);
+                let keep = !gone.covers(&self.rows[i].file.path);
                 i += 1;
                 keep
             });
             Arc::make_mut(&mut self.rows)
-                .retain(|r| !crate::file_changes::under_any(&r.file.path, paths));
+                .retain(|r| !gone.covers(&r.file.path));
             self.selected_many
-                .retain(|p| !crate::file_changes::under_any(p, paths));
+                .retain(|p| !gone.covers(p));
         }
         if self
             .selection_anchor
             .as_ref()
-            .is_some_and(|p| crate::file_changes::under_any(p, paths))
+            .is_some_and(|p| gone.covers(p))
         {
             self.selection_anchor = None;
         }
@@ -700,6 +701,7 @@ impl Seek {
         }
     }
     pub(super) fn remove_confirmed_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let gone = crate::file_changes::Removed::new(paths);
         for tab in &mut self.tabs {
             if let Some(s) = &mut tab.snapshot {
                 Arc::make_mut(s).remove(paths);
@@ -707,7 +709,7 @@ impl Seek {
             if tab
                 .selected
                 .as_ref()
-                .is_some_and(|p| crate::file_changes::under_any(p, paths))
+                .is_some_and(|p| gone.covers(p))
             {
                 tab.selected = None;
             }
@@ -720,18 +722,18 @@ impl Seek {
             let data = table.delegate_mut();
             let had_selection = !data.selected_many.is_empty();
             Arc::make_mut(&mut data.base_rows)
-                .retain(|r| !crate::file_changes::under_any(&r.file.path, paths));
+                .retain(|r| !gone.covers(&r.file.path));
             data.children
-                .retain(|p, _| !crate::file_changes::under_any(p, paths));
+                .retain(|p, _| !gone.covers(p));
             for rows in data.children.values_mut() {
-                rows.retain(|r| !crate::file_changes::under_any(&r.file.path, paths));
+                rows.retain(|r| !gone.covers(&r.file.path));
             }
             data.selected_many
-                .retain(|p| !crate::file_changes::under_any(p, paths));
+                .retain(|p| !gone.covers(p));
             if data
                 .selection_anchor
                 .as_ref()
-                .is_some_and(|p| crate::file_changes::under_any(p, paths))
+                .is_some_and(|p| gone.covers(p))
             {
                 data.selection_anchor = None;
             }

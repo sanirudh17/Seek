@@ -1046,6 +1046,13 @@ impl Journal {
             .checked_add(1)
             .ok_or_else(|| "Operation identifier overflow".into())
     }
+    /// The current segment is close enough to its size limit that a new
+    /// operation should start in a fresh segment instead of being refused.
+    /// Leaves room for one large job (`LIMIT - ROLLOVER_AT`) before rolling.
+    pub fn needs_rollover(&self) -> bool {
+        const ROLLOVER_AT: u64 = LIMIT - 8 * 1024 * 1024;
+        !self.failed && !self.snapshot.jobs.is_empty() && self.bytes >= ROLLOVER_AT
+    }
     pub fn archive(&mut self) -> Result<PathBuf, String> {
         if self.failed {
             return Err(
@@ -1154,6 +1161,16 @@ impl Journal {
         Ok(archived)
     }
     pub fn append(&mut self, event: Event) -> Result<(), String> {
+        self.write(event, true)
+    }
+    /// Append without flushing to disk; the job's next durable append (its
+    /// End at the latest) flushes it. Only for records that guard nothing on
+    /// recovery, such as a permanent delete's items, where one flush per item
+    /// made deleting thousands of files take minutes.
+    pub fn append_buffered(&mut self, event: Event) -> Result<(), String> {
+        self.write(event, false)
+    }
+    fn write(&mut self, event: Event, durable: bool) -> Result<(), String> {
         if self.failed {
             return Err("Operation history is unavailable after an earlier write failure".into());
         }
@@ -1195,7 +1212,7 @@ impl Journal {
         if let Err(error) = self
             .file
             .write_all(&bytes)
-            .and_then(|_| self.file.sync_all())
+            .and_then(|_| if durable { self.file.sync_all() } else { Ok(()) })
         {
             self.failed = true;
             return Err(format!("Cannot record operation safely: {error}"));
@@ -1698,15 +1715,20 @@ pub struct Context {
 }
 impl Context {
     pub fn append(&self, event: Event) -> windows::core::Result<()> {
-        self.journal
-            .lock()
-            .map_err(|_| {
-                windows::core::Error::new(
-                    windows::Win32::Foundation::E_ABORT,
-                    "Operation history lock failed",
-                )
-            })?
-            .append(event)
+        self.append_with(event, true)
+    }
+    /// `Journal::append_buffered` for this job.
+    pub fn append_buffered(&self, event: Event) -> windows::core::Result<()> {
+        self.append_with(event, false)
+    }
+    fn append_with(&self, event: Event, durable: bool) -> windows::core::Result<()> {
+        let mut journal = self.journal.lock().map_err(|_| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_ABORT,
+                "Operation history lock failed",
+            )
+        })?;
+        if durable { journal.append(event) } else { journal.append_buffered(event) }
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_ABORT, e))
     }
 }

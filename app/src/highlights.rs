@@ -1,5 +1,5 @@
 //! Display-only ranges; the vendored matcher remains the authority for results.
-use seek_engine::query::{Mode, Query, fuzzy_score};
+use seek_engine::query::{Mode, Query, name_matches};
 use std::ops::Range;
 
 pub fn ranges(name: &str, query: &Query) -> Vec<Range<usize>> {
@@ -29,8 +29,7 @@ pub fn ranges(name: &str, query: &Query) -> Vec<Range<usize>> {
                     marked[i] = true;
                 }
             }
-        } else if token.mode == Mode::Fuzzy && fuzzy_score(lower.as_bytes(), &token.text).is_some()
-        {
+        } else if token.mode == Mode::Fuzzy && name_matches(lower.as_bytes(), token) {
             // LCS highlights the surviving letters for subsequences and one-typo
             // matches. Bound this display work even for extreme NTFS names.
             let chars: Vec<_> = lower.chars().collect();

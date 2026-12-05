@@ -591,3 +591,90 @@ fn query_edge_cases_many_tokens_with_name_filter_ext_trailing_comma_and_ci_scope
         "Windows scope check in match_path must be case-insensitive"
     );
 }
+
+/// Two words mean both, in the name first: a file whose own name holds every
+/// word ranks above one that takes a word from its folder, and letters merely
+/// scattered through a long name are not a match at all ("quarterly report"
+/// is not `SquareTile44x44.targetsize-48_altform-unplated_contrast…`, "notes"
+/// is not `background-host-profiles`).
+#[test]
+fn multi_word_queries_prefer_names_with_every_word_and_reject_scattered_letters() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let seek = root.join("Seek");
+    std::fs::create_dir_all(seek.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("background-host-profiles").join("build").join("Release")).unwrap();
+    for path in [
+        seek.join("seek-icon.png"),
+        seek.join("src").join("icon.rs"),
+        seek.join("src").join("icons.rs"),
+        root.join("Quarterly Report 2026.pdf"),
+        root.join("quarterly_report_draft.docx"),
+        root.join(
+            "SquareTile44x44.targetsize-48_altform-unplated_contrast-black_devicefamily-colorfulunplated.png",
+        ),
+        root.join("release-notes.md"),
+        root.join("releaseNotes.ts"),
+        root.join("background-host-profiles").join("build").join("Release").join("addon.node"),
+        root.join("FooBar.txt"),
+    ] {
+        std::fs::write(path, "owned").unwrap();
+    }
+    let engine = start_walker(Options {
+        dir: temp.path().join("index"),
+        roots: vec![root],
+    })
+    .unwrap();
+    engine.wait_ready(Duration::from_secs(30)).unwrap();
+    let names = |q: &str| -> Vec<String> {
+        engine
+            .search(&Query::parse(q, "").unwrap())
+            .unwrap()
+            .iter()
+            .map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    let hits = names("seek icon");
+    assert_eq!(hits.first().map(String::as_str), Some("seek-icon.png"), "{hits:?}");
+
+    let hits = names("quarterly report");
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().all(|n| n.to_lowercase().contains("quarterly")), "{hits:?}");
+
+    let hits = names("release notes");
+    assert!(!hits.iter().any(|n| n == "Release" || n == "addon.node"), "{hits:?}");
+    assert!(hits.contains(&"release-notes.md".to_string()), "{hits:?}");
+    assert!(hits.contains(&"releaseNotes.ts".to_string()), "{hits:?}");
+
+    // Abbreviations at word starts still match.
+    assert!(names("relnotes").contains(&"release-notes.md".to_string()));
+    assert!(names("fb").contains(&"FooBar.txt".to_string()));
+    // A word inside a name still matches (substring).
+    assert!(names("port").iter().any(|n| n.contains("report_draft")));
+}
+
+/// A name holding every word is shown even when more than a page of
+/// entries outscore it by taking a word from their folder ("seek icon":
+/// seek-icon.png under Pictures, behind many icon.rs files in Seek folders).
+#[test]
+fn names_with_every_word_survive_the_page_cut_behind_folder_matches() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    for n in 0..12 {
+        let dir = root.join("Seek").join(format!("crate{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("icon.rs"), "owned").unwrap();
+    }
+    std::fs::create_dir_all(root.join("Pictures")).unwrap();
+    let wanted = root.join("Pictures").join("old-seek-icon-export-final.png");
+    std::fs::write(&wanted, "owned").unwrap();
+    let engine = start_walker(Options {
+        dir: temp.path().join("index"),
+        roots: vec![root],
+    })
+    .unwrap();
+    engine.wait_ready(Duration::from_secs(30)).unwrap();
+    let rows = engine.search(&Query::parse("seek icon limit:5", "").unwrap()).unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].path, wanted, "{rows:?}");
+}

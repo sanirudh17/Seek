@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.2 - 2026-12-06
+
+Seek 1.2.2 makes deleting reliable and immediate everywhere, including thousands of files at once, fixes multi-word searches that behaved as if only the last word counted, keeps the best name matches from being cut from results, restores Enter in the search box, and stops Seek from using CPU while it is minimized. Saved data from earlier versions is kept.
+
+#### Deleting files
+
+- Deleted items now leave All locations straight away, including the remembered first page shown when you return to it, instead of lingering until the index caught up.
+- Fixed deletes that silently did nothing after a large delete: once the operation history filled up, every later delete was refused. The history now rolls over to a fresh file and keeps working.
+- Deleting thousands of files, such as a full `%temp%` folder, is much faster. A permanent delete records only the items you selected rather than every file inside them, and every removed item is still reported back so the views update.
+- A delete no longer stops when one of the selected items has already disappeared (common in Temp folders); the vanished item is skipped and the rest are deleted.
+- Large deletes no longer freeze the file list or panes: removed items are matched against a set instead of being compared one by one, and each affected folder refreshes once.
+- Recycling, moving and copying many files no longer slow down as the selection grows: each item is looked up by index instead of being compared with every selected path.
+- File operations that fail now show a short message explaining why, instead of failing silently.
+
+#### Search
+
+- Fixed multi-word searches that seemed to use only the last word. A word could be matched by letters scattered across a long file or folder name (`quarterly` inside `SquareTile44x44.targetsize-48…`), so the first word was satisfied by noise. Each word now has to appear as real runs of letters: anywhere in a name, or at the start of words in it. Abbreviations (`relnotes` for `release-notes`, `fb` for `FooBar`), words inside names (`port` in `report`) and one-letter typos still match, and excluded words (`!word`) follow the same rule.
+- Names holding every search word now always reach the results. Seek kept the best 200 matches by score before putting the cleanest name matches first, so a file such as `seek-icon.png` for "seek icon", or `Setup-2.4.exe` for "setup 2", could be cut behind looser matches. When the page fills, the best names holding every word now join in before ordering.
+- Pressing Enter in the search box chooses the highlighted suggestion ("Name contains" or "Content contains") again, instead of opening the first result.
+- Highlighting in results marks exactly what the search matched, including typo matches.
+
+#### Performance
+
+- Seek no longer works in the background while its window is minimized or hidden. The start view (All locations, newest first) re-ran a whole-drive search and redrew every few seconds whenever any file on the disk changed; it now waits until the window is shown again and refreshes once. On a busy machine this cut idle CPU use from about 7 seconds per minute to under half a second.
+
 ## 1.2.1 - 2026-12-02
 
 Seek 1.2.1 adds synchronized audio to inline video playback, makes Quick Look video filmstrips load instantaneously and reliably across short clips and long movies, fixes Glass Soft Blur, Grain, and backdrop transitions, tightens search ranking and edge cases, reduces startup latency and background CPU/disk activity, and refines top toolbar button spacing. Saved data from earlier versions is kept.

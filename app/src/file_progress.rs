@@ -13,6 +13,14 @@ pub struct OperationProgress {
     pub required:
         std::collections::HashMap<std::path::PathBuf, crate::operation_journal::Fingerprint>,
     pub proofs: std::sync::Mutex<Vec<DeferredProof>>,
+    /// Record only `targets` (the selected items) in the history, not items
+    /// the Shell reports from inside them.
+    pub record_only_targets: bool,
+    /// `targets` by case-folded path, built on first use: matching each
+    /// callback against every target was quadratic for large selections.
+    pub target_index: std::sync::OnceLock<std::collections::HashMap<Vec<u8>, usize>>,
+    /// `evidence_roots` the same way.
+    pub evidence_index: std::sync::OnceLock<std::collections::HashMap<Vec<u8>, usize>>,
     pub copy_targets:
         std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (std::path::PathBuf, bool)>>,
     pub move_sources: std::sync::Mutex<
@@ -48,7 +56,52 @@ fn display_name(item: Option<&IShellItem>, kind: SIGDN) -> Option<Vec<u16>> {
 pub(crate) fn path(item: Option<&IShellItem>) -> Option<crate::operation_journal::WirePath> {
     display_name(item, SIGDN_FILESYSPATH).map(crate::operation_journal::WirePath)
 }
+/// The entry of `list` at `path`, compared case-insensitively. `index`
+/// (built on first use) keeps each lookup constant-time: scanning the list
+/// per Shell callback was quadratic for large selections.
+fn find_folded<'a>(
+    list: &'a [std::path::PathBuf],
+    index: &std::sync::OnceLock<std::collections::HashMap<Vec<u8>, usize>>,
+    path: &std::path::Path,
+) -> Option<&'a std::path::PathBuf> {
+    let fold = |path: &std::path::Path| {
+        let mut key = seek_engine::paths::internal(path);
+        key.make_ascii_lowercase();
+        key
+    };
+    let index = index.get_or_init(|| list.iter().enumerate().map(|(i, p)| (fold(p), i)).collect());
+    if let Some(&i) = index.get(&fold(path)) {
+        return Some(&list[i]);
+    }
+    // Non-ASCII names compare case-insensitively beyond ASCII folding.
+    let key = seek_engine::paths::internal(path);
+    if key.is_ascii() {
+        return None;
+    }
+    list.iter().find(|p| seek_engine::paths::cmp_ci(&seek_engine::paths::internal(p), &key).is_eq())
+}
 impl OperationProgress {
+    /// Whether this item's events belong in the operation history.
+    fn recorded(&self, item: Option<&IShellItem>) -> bool {
+        !self.record_only_targets
+            || path(item).is_some_and(|item| self.target(&item.path()).is_some())
+    }
+    /// The selected item at this path, if it is one.
+    fn target(&self, path: &std::path::Path) -> Option<&std::path::PathBuf> {
+        find_folded(&self.targets, &self.target_index, path)
+    }
+    /// Append to the job's history; a permanent delete's items are buffered.
+    fn record(
+        &self,
+        journal: &crate::operation_journal::Context,
+        event: crate::operation_journal::Event,
+    ) -> Result<()> {
+        if self.record_only_targets {
+            journal.append_buffered(event)
+        } else {
+            journal.append(event)
+        }
+    }
     fn before(
         &self,
         action: &str,
@@ -78,13 +131,7 @@ impl OperationProgress {
         if matches!(action, "move" | "delete" | "copy")
             && self.journal.is_some()
             && let Some(source) = path(source)
-            && self.evidence_roots.iter().any(|root| {
-                seek_engine::paths::cmp_ci(
-                    &seek_engine::paths::internal(root),
-                    &seek_engine::paths::internal(&source.path()),
-                )
-                .is_eq()
-            })
+            && find_folded(&self.evidence_roots, &self.evidence_index, &source.path()).is_some()
             && let Some(identity) = crate::operation_journal::Fingerprint::at(&source.path())
         {
             self.move_sources
@@ -96,8 +143,10 @@ impl OperationProgress {
         }
         crate::operation_control::check()
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_ABORT, e))?;
-        if let Some(journal) = &self.journal {
-            journal.append(crate::operation_journal::Event::Before {
+        if let Some(journal) = &self.journal
+            && self.recorded(source)
+        {
+            self.record(journal, crate::operation_journal::Event::Before {
                 job: journal.job,
                 action: action.into(),
                 source: path(source),
@@ -181,8 +230,10 @@ impl OperationProgress {
         } else {
             None
         };
-        if let Some(journal) = &self.journal {
-            journal.append(crate::operation_journal::Event::After {
+        if let Some(journal) = &self.journal
+            && self.recorded(source)
+        {
+            self.record(journal, crate::operation_journal::Event::After {
                 job: journal.job,
                 action: action.into(),
                 source: path(source),
@@ -327,10 +378,8 @@ impl IFileOperationProgressSink_Impl for OperationProgress_Impl {
                 unsafe {
                     CoTaskMemFree(Some(raw.0.cast()));
                 }
-                let key = seek_engine::paths::internal(&path);
-                if let Some(target) = self.targets.iter().find(|p| {
-                    seek_engine::paths::cmp_ci(&seek_engine::paths::internal(p), &key).is_eq()
-                }) && std::fs::symlink_metadata(target)
+                if let Some(target) = self.target(&path)
+                    && std::fs::symlink_metadata(target)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                 {
                     let _ = self.updates.try_send(crate::file_ops::Reply {

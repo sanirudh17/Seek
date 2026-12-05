@@ -1217,8 +1217,8 @@ impl SavedIndex {
 pub fn search_live(live: &Live, q: &Query, opened: &HashMap<Vec<u8>, u32>) -> Vec<Found> {
     let mut path = Vec::new();
 
-    let mut hits: Vec<Found> = Searcher { live }
-        .search(q)
+    let found = Searcher { live }.search_with_literal(q);
+    let mut hits: Vec<Found> = found
         .into_iter()
         .map(|h| {
             let (kind, size, mtime) = match h.over {

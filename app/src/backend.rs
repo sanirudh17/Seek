@@ -113,6 +113,10 @@ pub struct Update {
 pub struct Backend {
     pub tx: mpsc::Sender<Command>,
     pub generation: Arc<AtomicU64>,
+    /// Set while the window is minimized or hidden: changes elsewhere on the
+    /// drive then don't re-run the view (a drive-wide search and a redraw
+    /// every few seconds for nobody); the window asks again when shown.
+    pub hidden: Arc<AtomicBool>,
 }
 
 /// The running index, for bounded read-only reports on other threads
@@ -147,9 +151,11 @@ pub fn start_with_initial_scope(
     let (tx, rx) = mpsc::channel();
     let (result_tx, result_rx) = async_channel::bounded(1);
     let generation = Arc::new(AtomicU64::new(0));
+    let hidden = Arc::new(AtomicBool::new(false));
     let backend = Backend {
         tx: tx.clone(),
         generation: generation.clone(),
+        hidden: hidden.clone(),
     };
     let worker = thread::Builder::new()
         .name("seek-search".into())
@@ -224,6 +230,7 @@ pub fn start_with_initial_scope(
             let mut first_cached_search = true;
             let mut needs_cache_trim = false;
             let mut last_settled = false;
+            let mut shown_ready = false;
             let mut recent_files = Vec::<Found>::new();
             let mut cache_epoch=0u64;
             let mut content_cache: Option<(Vec<Row>, String)> = None;
@@ -292,10 +299,16 @@ pub fn start_with_initial_scope(
                         Command::Rebuild => { engine.rebuild(); },
                         Command::FilesRemoved(paths)=>{
                             content_cache=None;
+                            // A set, not a scan per path: a large delete sends thousands.
+                            let mut known:std::collections::HashSet<PathBuf>=removed_files.iter().map(|f|f.path.clone()).collect();
+                            let mut parents=std::collections::HashSet::<PathBuf>::new();
                             for path in paths {
-                                if !removed_files.iter().any(|f|f.path==path){removed_files.push(Found{path:path.clone(),kind:0,size:0,mtime:0,score:0});}
-                                if let Some(parent)=path.parent(){browse.invalidate(parent);browse.refresh(parent);}
-                                engine.refresh_parent(&path);
+                                if known.insert(path.clone()){removed_files.push(Found{path:path.clone(),kind:0,size:0,mtime:0,score:0});}
+                                // Each folder once, however many of its items went.
+                                if let Some(parent)=path.parent()&&parents.insert(parent.to_path_buf()){
+                                    browse.invalidate(parent);browse.refresh(parent);
+                                    engine.refresh_parent(&path);
+                                }
                             }
                         },
                         Command::FolderChanged(folder)=>{cache_epoch=cache_epoch.wrapping_add(1);browse.refresh(&folder);engine.refresh_parent(&folder.join(".seek-refresh"));},
@@ -346,6 +359,12 @@ pub fn start_with_initial_scope(
                 let status = engine.status();
                 let settled = status.ready && !status.catching_up;
                 let was_settled = std::mem::replace(&mut last_settled, settled);
+                // Nobody sees the view: the window refreshes it when shown.
+                // Until the first ready page is out, keep going (startup).
+                if only_index_changed && hidden.load(Ordering::Relaxed) && shown_ready {
+                    continue;
+                }
+                shown_ready |= status.ready;
                 // Once settled, unrelated drive-wide OS/browser writes must not
                 // re-scan a folder (LiveFolders already watches it directly) or
                 // re-run a full-drive Largest scan.
@@ -437,10 +456,18 @@ pub fn start_with_initial_scope(
                                     && *exclusions == request.exclusions
                                 {
                                     let mut dates = std::collections::HashMap::new();
+                                    // The cached page predates any delete since: leave
+                                    // out what was deleted, as the fresh page below does.
+                                    let removed = crate::file_changes::Removed::new(&removed_files.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
                                     let _ = result_tx.force_send(Update {
                                         all_total: Some(*total),
                                         content_failures: vec![],
-                                        rows: files.iter().cloned().map(|file| Row::with_dates(file, &mut dates)).collect(),
+                                        rows: files
+                                            .iter()
+                                            .filter(|file| !removed.covers(&file.path))
+                                            .cloned()
+                                            .map(|file| Row::with_dates(file, &mut dates))
+                                            .collect(),
                                         status: status.clone(),
                                         generation: request.generation,
                                         message: Some(format!("All locations · {total} items")),
@@ -571,10 +598,16 @@ pub fn start_with_initial_scope(
                 // Only retain a suppression while the index still has the deleted entry.
                 // A same-path file recreated on disk is a new visible item, never hidden.
                 removed_files.retain(|f|std::fs::symlink_metadata(&f.path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
-                let removed:Vec<_>=removed_files.iter().map(|f|f.path.clone()).collect();
-                rows.retain(|r|!crate::file_changes::under_any(&r.file.path,&removed));
-                for rows in children.values_mut(){rows.retain(|r|!crate::file_changes::under_any(&r.file.path,&removed));}
-                removed_files=engine.refresh_results(&removed_files,&Query::default());
+                let removed=crate::file_changes::Removed::new(&removed_files.iter().map(|f|f.path.clone()).collect::<Vec<_>>());
+                if !removed.is_empty(){
+                    rows.retain(|r|!removed.covers(&r.file.path));
+                    for rows in children.values_mut(){rows.retain(|r|!removed.covers(&r.file.path));}
+                }
+                // Keep a suppression while the index still lists the entry. The query
+                // must match any file: Query::default() has empty size/date ranges,
+                // so it matched nothing and dropped every suppression at once,
+                // letting deleted rows come back until the index caught up.
+                removed_files=engine.refresh_results(&removed_files,&Query{size:(0,u64::MAX),mtime:(0,u32::MAX),..Query::default()});
                 let progress_only=message.as_deref()==Some("Indexing this folder...");
                 
                 if result_tx
@@ -901,6 +934,222 @@ mod tests {
         let restored = ask(4, 0);
         assert_eq!(restored.all_total, Some(total));
         assert_eq!(restored.rows.len(), 500);
+        backend.tx.send(Command::Stop).unwrap();
+        worker.join().unwrap();
+    }
+    /// After a delete, the UI asks All locations again. The instant cached
+    /// page it gets back first must not bring the deleted rows back.
+    #[test]
+    fn hidden_window_skips_index_refreshes_until_shown() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owned");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"owned").unwrap();
+        let (backend, updates, worker) = start(
+            Some(root),
+            temp.path().join("profile"),
+            seek_engine::SourceMode::Walker,
+            vec![],
+        );
+        backend.generation.store(1, Ordering::Relaxed);
+        backend
+            .tx
+            .send(Command::Search(Request { generation: 1, show_hidden: true, ..Default::default() }))
+            .unwrap();
+        let began = Instant::now();
+        let ready = || updates.try_recv().ok().filter(|u| u.status.ready && !u.progress_only && u.all_total.is_some());
+        while ready().is_none() {
+            assert!(began.elapsed().as_secs() < 10, "All locations never answered");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let quiet = |ms: u128| {
+            let began = Instant::now();
+            while began.elapsed().as_millis() < ms {
+                if ready().is_some() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            true
+        };
+        assert!(quiet(300));
+        backend.hidden.store(true, Ordering::Relaxed);
+        for _ in 0..5 {
+            backend.tx.send(Command::IndexChanged).unwrap();
+        }
+        assert!(quiet(600), "a hidden window's view was searched again");
+        // Shown again: the window's one IndexChanged brings it up to date.
+        backend.hidden.store(false, Ordering::Relaxed);
+        backend.tx.send(Command::IndexChanged).unwrap();
+        assert!(!quiet(3000), "the shown window never refreshed");
+        // A real search still runs while hidden.
+        backend.hidden.store(true, Ordering::Relaxed);
+        backend.generation.store(2, Ordering::Relaxed);
+        backend
+            .tx
+            .send(Command::Search(Request { generation: 2, text: "a".into(), show_hidden: true, ..Default::default() }))
+            .unwrap();
+        let began = Instant::now();
+        loop {
+            if updates.try_recv().is_ok_and(|u| u.generation == 2 && !u.progress_only) {
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 10, "a search typed while hidden never answered");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        backend.tx.send(Command::Stop).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn all_locations_cached_page_never_returns_deleted_files() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owned");
+        std::fs::create_dir(&root).unwrap();
+        for n in 0..40 {
+            std::fs::write(root.join(format!("file-{n:04}.txt")), b"owned").unwrap();
+        }
+        let (backend, updates, worker) = start(
+            Some(root),
+            temp.path().join("profile"),
+            seek_engine::SourceMode::Walker,
+            vec![],
+        );
+        let search = |id| {
+            backend.generation.store(id, Ordering::Relaxed);
+            backend
+                .tx
+                .send(Command::Search(Request {
+                    generation: id,
+                    show_hidden: true,
+                    ..Default::default()
+                }))
+                .unwrap();
+        };
+        search(1);
+        let began = Instant::now();
+        let first = loop {
+            if let Ok(update) = updates.try_recv()
+                && update.generation == 1
+                && update.status.ready
+                && !update.progress_only
+                && update.all_total.is_some()
+            {
+                break update;
+            }
+            assert!(began.elapsed().as_secs() < 10, "All locations never answered");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let deleted: Vec<PathBuf> =
+            first.rows.iter().map(|r| r.file.path.clone()).filter(|p| p.extension().is_some_and(|e| e == "txt")).take(5).collect();
+        assert_eq!(deleted.len(), 5);
+        for path in &deleted {
+            std::fs::remove_file(path).unwrap();
+        }
+        backend.tx.send(Command::FilesRemoved(deleted.clone())).unwrap();
+        search(2);
+        // Every page sent for the new request, cached or fresh, must leave the
+        // deleted files out.
+        let began = Instant::now();
+        let mut pages = 0;
+        while began.elapsed().as_millis() < 1500 {
+            if let Ok(update) = updates.try_recv()
+                && update.generation == 2
+                && !update.progress_only
+            {
+                pages += 1;
+                for row in &update.rows {
+                    assert!(
+                        !deleted.contains(&row.file.path),
+                        "deleted {} came back in All locations",
+                        row.file.path.display()
+                    );
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(pages > 0, "All locations never answered after the delete");
+        backend.tx.send(Command::Stop).unwrap();
+        worker.join().unwrap();
+    }
+    /// A folder view drops a large delete at once: the UI reports removals in
+    /// batches as Windows confirms them and asks again after each, and no
+    /// answer may bring a deleted file back or take long.
+    #[test]
+    fn folder_view_drops_large_deletes_in_batches() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owned");
+        let folder = root.join("Temp");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut deleted = vec![];
+        for n in 0..3_000 {
+            let path = folder.join(format!("item-{n:04}.tmp"));
+            std::fs::write(&path, b"owned").unwrap();
+            if n % 6 != 0 {
+                deleted.push(path);
+            }
+        }
+        let (backend, updates, worker) = start(
+            Some(root),
+            temp.path().join("profile"),
+            seek_engine::SourceMode::Walker,
+            vec![],
+        );
+        let search = |id| {
+            backend.generation.store(id, Ordering::Relaxed);
+            backend
+                .tx
+                .send(Command::Search(Request {
+                    generation: id,
+                    show_hidden: true,
+                    scope: Some(folder.clone()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        };
+        let wait = |id| {
+            let began = Instant::now();
+            loop {
+                if let Ok(update) = updates.try_recv()
+                    && update.generation == id
+                    && update.status.ready
+                    && !update.progress_only
+                {
+                    break update;
+                }
+                assert!(began.elapsed().as_secs() < 20, "folder view never answered");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        search(1);
+        let mut first = wait(1);
+        while first.rows.len() < 3_000 {
+            search(1);
+            first = wait(1);
+        }
+        for path in &deleted {
+            std::fs::remove_file(path).unwrap();
+        }
+        let gone: std::collections::HashSet<_> = deleted.iter().collect();
+        let began = Instant::now();
+        let mut id = 1;
+        for batch in deleted.chunks(250) {
+            id += 1;
+            backend.tx.send(Command::FilesRemoved(batch.to_vec())).unwrap();
+            search(id);
+        }
+        let last = wait(id);
+        let elapsed = began.elapsed();
+        assert!(
+            last.rows.iter().all(|r| !gone.contains(&r.file.path)),
+            "a deleted file came back"
+        );
+        assert_eq!(last.rows.len(), 500, "the 500 kept files remain");
+        assert!(elapsed.as_secs() < 5, "took {elapsed:?}");
+        println!("folder view settled {} deletions in {:.0} ms", deleted.len(), elapsed.as_secs_f64() * 1000.);
         backend.tx.send(Command::Stop).unwrap();
         worker.join().unwrap();
     }

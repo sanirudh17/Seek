@@ -321,6 +321,10 @@ pub struct Query {
     pub excluded_paths: Vec<Vec<u8>>,
     /// A worker generation lets new input abandon stale query chunks.
     pub cancellation: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    /// A second search beside the one being typed (see `literal_words`):
+    /// every word must be in the name itself, not taken from a folder, and
+    /// it neither uses nor replaces the name table kept for typing.
+    pub aside: bool,
 }
 
 pub struct Hit {
@@ -342,6 +346,21 @@ const TYPES: &[(&str, &[&str])] = &[
 ];
 
 impl Query {
+    /// This query with each fuzzy word taken literally, as a search beside
+    /// it (`aside`): the names that hold every word as typed. None when no
+    /// word is fuzzy.
+    pub fn literal_words(&self) -> Option<Query> {
+        let mut q = self.clone();
+        let mut any = false;
+        for t in q.tokens.iter_mut().filter(|t| !t.negate && t.mode == Mode::Fuzzy) {
+            t.mode = Mode::Exact;
+            t.loose = 0;
+            t.start = 0;
+            any = true;
+        }
+        q.aside = true;
+        any.then_some(q)
+    }
     pub fn path_allowed(&self, path: &[u8]) -> bool {
         !self.excluded_paths.iter().any(|root| {
             crate::paths::cmp_ci(path, root).is_eq()
@@ -594,7 +613,7 @@ impl Query {
                 score += s * 3 / 4;
             }
         }
-        if !pos.is_empty() && (got == 0 || (got | inherited) != all) {
+        if !pos.is_empty() && (got == 0 || (got | inherited) != all || (self.aside && got != all)) {
             return None;
         }
         if self.name_re.as_ref().is_some_and(|re| !re.is_match(name))
@@ -885,11 +904,75 @@ fn dotted_segments_match(name: &[u8], q: &[u8]) -> bool {
     true
 }
 
+/// Whether `q` can be read in `name` as runs of consecutive letters, the
+/// first anywhere (a word inside a name: "port" in "report") and every later
+/// one at the start of a word (after a delimiter, a capital after a lowercase
+/// letter, or a digit) or at a delimiter: "relnotes" in "release-notes", "fb" in "FooBar".
+/// Letters merely scattered through a long name are not a match: "quarterly"
+/// is not in "SquareTile44x44.targetsize-48…", nor "notes" in
+/// "background-host-profiles". Names over 256 bytes are not checked.
+fn word_runs_match(name: &[u8], q: &[u8]) -> bool {
+    const W: usize = 4;
+    let n = name.len();
+    if q.len() < 2 || n > 64 * W {
+        return true;
+    }
+    // Bit i of a mask is name[i]. `heads`: where a later run may start.
+    let mut heads = [0u64; W];
+    for i in 0..n {
+        let prev = if i == 0 { Class::Delim } else { class(name[i - 1]) };
+        if class(name[i]) == Class::Delim || bonus(prev, class(name[i])) > 0 {
+            heads[i / 64] |= 1 << (i % 64);
+        }
+    }
+    let places = |c: u8| {
+        let mut m = [0u64; W];
+        for (i, &b) in name.iter().enumerate() {
+            if fold(b) == c {
+                m[i / 64] |= 1 << (i % 64);
+            }
+        }
+        m
+    };
+    // can: where q[..=j] can be read ending.
+    let mut can = places(q[0]);
+    for &c in &q[1..] {
+        // The earliest end so far: a new run may start two bytes on.
+        let Some(w) = can.iter().position(|&x| x != 0) else {
+            return false;
+        };
+        let from = w * 64 + can[w].trailing_zeros() as usize + 2;
+        let at = places(c);
+        let mut next = [0u64; W];
+        let mut carry = 0;
+        for k in 0..W {
+            let shifted = can[k] << 1 | carry;
+            carry = can[k] >> 63;
+            let after = match from {
+                f if f <= k * 64 => !0,
+                f if f >= (k + 1) * 64 => 0,
+                f => !0u64 << (f - k * 64),
+            };
+            next[k] = at[k] & (shifted | heads[k] & after);
+        }
+        can = next;
+    }
+    can.iter().any(|&x| x != 0)
+}
+
 /// `fuzzy_score` with the whole-name/stem/prefix bonus capped at `cap`.
 fn fuzzy_score_capped(name: &[u8], wide: Wide, q: &[u8], cap: i32) -> Option<i32> {
     if let Some(s) = prefix_score(name, q, cap) {
         return Some(s);
     }
+    // Checked only once the letters are known to be there: most names fail
+    // the cheap scan below first.
+    fuzzy_spread(name, wide, q, cap).filter(|_| word_runs_match(name, q))
+}
+
+/// `fuzzy_score_capped` of a name that does not start with `q`.
+#[inline(always)]
+fn fuzzy_spread(name: &[u8], wide: Wide, q: &[u8], cap: i32) -> Option<i32> {
     if q.len() > 2 && memchr::memchr(b'.', &q[1..]).is_some() && !dotted_segments_match(name, q) {
         return None;
     }
@@ -1267,10 +1350,27 @@ fn token_score_folded(name: &[u8], wide: Wide, m: u64, t: &Token) -> Option<i32>
     }
 }
 
+/// `word_runs_match` for a name that may hold non-ASCII text (folded the
+/// way `token_score` folds it).
+fn word_runs_match_folded(name: &[u8], q: &[u8]) -> bool {
+    if (!name.is_ascii() || !q.is_ascii())
+        && let (Ok(n), Ok(t)) = (std::str::from_utf8(name), std::str::from_utf8(q))
+    {
+        return word_runs_match(n.to_lowercase().as_bytes(), t.to_lowercase().as_bytes());
+    }
+    word_runs_match(name, q)
+}
+
+/// Whether a search with token `t` would match a file named `name` (by
+/// name alone; folders aside): what result highlighting goes by.
+pub fn name_matches(name: &[u8], t: &Token) -> bool {
+    token_score(name, None, !0, t).is_some()
+}
+
 #[inline]
 fn token_matches(name: &[u8], t: &Token) -> bool {
     match t.mode {
-        Mode::Fuzzy => is_subseq(name, &t.text),
+        Mode::Fuzzy => is_subseq(name, &t.text) && word_runs_match_folded(name, &t.text),
         _ => token_score(name, None, !0, t).is_some(),
     }
 }
@@ -2349,6 +2449,15 @@ impl Searcher<'_> {
         // A small `in:` scope scores just the names found in it.
         let scope = (q.scope.is_some() && hi - lo <= self.live.base.u / 4).then_some((lo, hi));
         let key = NameKey::of(q, scope);
+        if q.aside {
+            let within = scope.map(|(lo, hi)| self.scope_names(lo, hi));
+            return std::sync::Arc::new(Scored {
+                at: std::time::Instant::now(),
+                key,
+                names: self.score_names(q, pos, neg, None, within.as_deref()),
+                memo: std::sync::OnceLock::new(),
+            });
+        }
         let prev = self.live.names_cache.last.lock().unwrap().clone();
         if let Some(p) = &prev
             && p.key == key
@@ -2665,6 +2774,52 @@ impl Searcher<'_> {
     /// The overlay (entries added since the last compaction) has no dir
     /// memo: each candidate's path components stand in for it. Its top
     /// `limit` is all the merge can use.
+/// `search`, plus the best names that hold the words as typed. The
+    /// searcher keeps the `limit` best by score, and `search_live` then puts
+    /// names holding every word first; but such a name can score under
+    /// `limit` looser matches (seek-icon.png among 3,000 hits for "seek
+    /// icon") and never reach that ordering. When the cut fell, the best
+    /// literal matches join in, scored the way this query scores them.
+    pub fn search_with_literal(&self, q: &Query) -> Vec<Hit> {
+        let mut found = self.search(q);
+        let Some(mut literal) = q.literal_words().filter(|_| found.len() >= q.limit) else {
+            return found;
+        };
+        // Deeper than the page: the literal scorer orders them its own way.
+        literal.limit = q.limit.saturating_mul(10).max(2000);
+        let seen: std::collections::HashSet<(u32, Option<Vec<u8>>)> =
+            found.iter().map(|h| (h.idx, h.over.clone())).collect();
+        let (idx, now) = (&self.live.base, now_secs());
+        let mut path = Vec::new();
+        for h in self.search(&literal) {
+            if q.cancelled() {
+                return Vec::new();
+            }
+            if seen.contains(&(h.idx, h.over.clone())) {
+                continue;
+            }
+            let (kind, size, mtime, prior) = match &h.over {
+                Some(p) => {
+                    let o = self.live.over[p];
+                    path.clone_from(p);
+                    (o.kind, o.size, o.mtime, o.prior as i32)
+                }
+                None => {
+                    let i = h.idx as usize;
+                    idx.path(i, &mut path);
+                    let (k, sz, m) = self.live.attributes(i);
+                    (k, sz, m, idx.dir_prior()[idx.parent()[i] as usize] as i32)
+                }
+            };
+            let name = &path[path.iter().rposition(|&b| b == b'/').map_or(0, |c| c + 1)..];
+            if let Some(score) = q.match_path(&path, kind, size, mtime) {
+                let score = score + prior + rank_tweaks(name_flags(name), kind, mtime, now);
+                found.push(Hit { score, ..h });
+            }
+        }
+        found
+    }
+
     fn search_overlay(&self, q: &Query) -> Vec<Hit> {
         let now = now_secs();
         let pos: Vec<&Token> = q.tokens.iter().filter(|t| !t.negate).collect();
@@ -2833,7 +2988,10 @@ impl Scan<'_> {
         let mut score = nh.score as i32;
         if self.need_dirs {
             let all = (1u32 << self.npos) - 1;
-            if memo.bits == u32::MAX || (nh.bits as u32 | memo.bits) & all != all {
+            if memo.bits == u32::MAX
+                || (nh.bits as u32 | memo.bits) & all != all
+                || (q.aside && nh.bits as u32 & all != all)
+            {
                 return None;
             }
             for t in 0..self.npos {
@@ -3432,4 +3590,37 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
         _ => 0,
     };
     s
+}
+
+#[cfg(test)]
+mod word_runs_tests {
+    use super::*;
+
+    #[test]
+    fn runs_start_at_words_and_scattered_letters_do_not_match() {
+        let yes = |n: &str, q: &str| word_runs_match(n.as_bytes(), q.as_bytes());
+        assert!(yes("release-notes.md", "relnotes"));
+        assert!(yes("FooBar.txt", "fb"));
+        assert!(yes("quarterly_report_draft.docx", "port"));
+        assert!(yes("Quarterly Report 2026.pdf", "qr2026"));
+        assert!(yes("start_server.bat", "start.bat"));
+        assert!(!yes("background-host-profiles", "notes"));
+        assert!(!yes(
+            "SquareTile44x44.targetsize-48_altform-unplated_contrast-black.png",
+            "quarterly"
+        ));
+        // Long names (past the 256-byte masks) are not checked.
+        assert!(yes(&format!("{}q", "x".repeat(300)), "xq"));
+        // Runs past the first 64 bytes carry across mask words.
+        assert!(yes(&format!("{}-release-notes", "a".repeat(70)), "relnotes"));
+        assert!(!yes(&format!("{}-rxexlxexaxsxe", "a".repeat(70)), "release"));
+    }
+
+    #[test]
+    fn negated_words_exclude_only_what_they_would_match() {
+        let q = Query::parse("host !notes", "").unwrap();
+        let neg = q.tokens.iter().find(|t| t.negate).unwrap();
+        assert!(!token_matches(b"background-host-profiles", neg));
+        assert!(token_matches(b"host-notes.txt", neg));
+    }
 }

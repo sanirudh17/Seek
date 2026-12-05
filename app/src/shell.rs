@@ -1237,6 +1237,14 @@ impl Seek {
                     cx.notify();
                 }
             }),
+            cx.observe_window_visibility(window, |this, visibility, _, _| {
+                let hidden = !visibility.is_visible();
+                let was = this.backend.hidden.swap(hidden, std::sync::atomic::Ordering::Relaxed);
+                // Bring the view up to date with what changed while hidden.
+                if was && !hidden {
+                    let _ = this.backend.tx.send(crate::backend::Command::IndexChanged);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() && this.quick_look_pan.take().is_some() {
                     cx.notify();
@@ -1297,11 +1305,7 @@ impl Seek {
                     this.refresh_suggestions(window, cx);
                     this.submit(cx);
                 } else if let InputEvent::PressEnter { secondary, .. } = event {
-                    if this.open_address(window, cx) {
-                        return;
-                    }
-                    this.open_selected(*secondary, window, cx);
-                    this.remember(cx);
+                    this.search_enter(*secondary, window, cx);
                 }
                 let _ = window;
             }),
@@ -1434,6 +1438,13 @@ impl Seek {
                             }
                             if this.files_pending==0 {this.try_agent_undo(window,cx);}
                             let op_ok = reply.result.is_ok();
+                            // The status bar alone hid failures: the refresh that
+                            // follows any file operation replaces its message
+                            // within moments, so a refused delete looked like
+                            // nothing happened.
+                            if let Err(error) = &reply.result && owner.is_none() {
+                                this.show_toast(error.clone(), false, window, cx);
+                            }
                             this.message=reply.result.err();
                             this.finish_organize(window,cx);
                             if op_ok && owner.is_none() && let Some(toast) = pending_toast {
@@ -2220,6 +2231,26 @@ impl Seek {
         self.table.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
+    /// Enter in the search box: open a typed address; with the suggestions
+    /// showing, take the first one ("Name contains ..."); otherwise open the
+    /// selected result (Ctrl+Enter: the secondary open).
+    fn search_enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_address(window, cx) {
+            return;
+        }
+        if self.suggestions.is_some() && self.suggestions_at_search {
+            let text = self.input.read(cx).value().to_string();
+            self.input.update(cx, |input, cx| {
+                input.set_value(crate::kinds::name_contains_query(text.trim()), window, cx)
+            });
+            self.suggestions = None;
+            self.submit(cx);
+            cx.notify();
+            return;
+        }
+        self.open_selected(secondary, window, cx);
+        self.remember(cx);
+    }
     fn open_address(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let text = self.input.read(cx).value().to_string();
         let Some(result) = crate::location::address(&text) else {
@@ -2915,18 +2946,10 @@ impl Seek {
             cx.stop_propagation();
             return;
         }
-        if key == "enter" && input_focused && self.open_address(window, cx) {
-            cx.stop_propagation();
-            return;
-        }
-        if key == "enter" && input_focused && self.suggestions.is_some() {
-            let text = self.input.read(cx).value().to_string();
-            self.input.update(cx, |input, cx| {
-                input.set_value(crate::kinds::name_contains_query(text.trim()), window, cx)
-            });
-            self.suggestions = None;
-            self.submit(cx);
-            cx.stop_propagation();
+        // Enter in the search box is the input's own PressEnter (search_enter).
+        // Handling it here too raced that event: the input's Enter action ran
+        // first and opened the top result, so Enter never chose "Name contains".
+        if key == "enter" && input_focused {
             return;
         }
         if key == "down"
@@ -3006,10 +3029,7 @@ impl Seek {
                 }
                 cx.stop_propagation();
             }
-            "enter"
-                if self.input.read(cx).focus_handle(cx).is_focused(window)
-                    || self.table.read(cx).focus_handle(cx).is_focused(window) =>
-            {
+            "enter" if self.table.read(cx).focus_handle(cx).is_focused(window) => {
                 self.open_selected(modifiers.control, window, cx);
                 self.remember(cx);
                 cx.stop_propagation();

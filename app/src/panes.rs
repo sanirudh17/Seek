@@ -522,6 +522,7 @@ impl Seek {
         cx: &mut Context<Self>,
     ) {
         for index in 0..self.panes.len() {
+        let gone = crate::file_changes::Removed::new(removed);
             if !removed.is_empty() {
                 let slot = &mut self.panes[index];
                 for tab in &mut slot.tabs {
@@ -532,14 +533,14 @@ impl Seek {
                 slot.table.update(cx, |table, cx| {
                     let data = table.delegate_mut();
                     Arc::make_mut(&mut data.base_rows)
-                        .retain(|row| !crate::file_changes::under_any(&row.file.path, removed));
+                        .retain(|row| !gone.covers(&row.file.path));
                     data.children
-                        .retain(|path, _| !crate::file_changes::under_any(path, removed));
+                        .retain(|path, _| !gone.covers(path));
                     for rows in data.children.values_mut() {
-                        rows.retain(|row| !crate::file_changes::under_any(&row.file.path, removed));
+                        rows.retain(|row| !gone.covers(&row.file.path));
                     }
                     data.selected_many
-                        .retain(|path| !crate::file_changes::under_any(path, removed));
+                        .retain(|path| !gone.covers(path));
                     data.sorted();
                     table.refresh(cx);
                 });

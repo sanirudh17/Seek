@@ -250,6 +250,13 @@ fn perform_recorded(
                 let mut locked = journal
                     .lock()
                     .map_err(|_| "Operation history lock failed")?;
+                // A nearly full history used to refuse every later operation
+                // until the person found "Archive" in the history view. Roll
+                // over to a fresh segment instead; the old one is kept intact.
+                // If that fails, the Begin below still reports the problem.
+                if locked.needs_rollover() {
+                    let _ = locked.archive();
+                }
                 let job = locked.next_job()?;
                 locked.append(crate::operation_journal::Event::Begin {
                     job,
@@ -676,6 +683,10 @@ fn recycle_guarded(
                 .iter()
                 .map(|entry| (entry.path.clone(), entry.expected.clone()))
                 .collect(),
+
+            record_only_targets: false,
+            target_index: Default::default(),
+            evidence_index: Default::default(),
         }
         .into();
         files.Advise(&sink)?;
@@ -749,6 +760,9 @@ fn move_with_shell_guard(
             move_sources: Default::default(),
             copy_targets: Default::default(),
             proofs: Default::default(),
+            record_only_targets: false,
+            target_index: Default::default(),
+            evidence_index: Default::default(),
         }
         .into();
         files.Advise(&sink)?;
@@ -1373,6 +1387,12 @@ fn execute_recorded(
                         _ => vec![],
                     },
                     required: Default::default(),
+                    // A permanent delete cannot be undone; recording every file
+                    // inside each deleted folder only filled the history (one
+                    // large Temp delete wrote tens of thousands of lines).
+                    record_only_targets: matches!(&op, Operation::DeletePermanently { .. }),
+                    target_index: Default::default(),
+                    evidence_index: Default::default(),
                 }
                 .into();
                 files.Advise(&sink)?;
@@ -1446,21 +1466,40 @@ fn execute_recorded(
                 Operation::Recycle { paths } => {
                     let guard: IFileOperationProgressSink =
                         crate::recycle_guard::RecycleGuard.into();
+                    let mut queued = false;
                     for path in paths {
-                        recycle_allowed(&path)?;
                         if let Some(p) = path.parent() {
                             refresh.push(p.into());
                         }
+                        // Already gone (another app removed it since it was
+                        // selected): nothing to recycle, and it must not stop
+                        // the rest. The reply drops it from the view.
+                        if vanished(&path) {
+                            continue;
+                        }
+                        recycle_allowed(&path)?;
                         let src = item(&path)?;
                         files.DeleteItem(&src, &guard)?;
+                        queued = true;
+                    }
+                    if !queued {
+                        return Ok(());
                     }
                 }
                 Operation::DeletePermanently { paths } => {
+                    let mut queued = false;
                     for path in paths {
                         if let Some(parent) = path.parent() {
                             refresh.push(parent.into());
                         }
+                        if vanished(&path) {
+                            continue;
+                        }
                         files.DeleteItem(&item(&path)?, None::<&IFileOperationProgressSink>)?;
+                        queued = true;
+                    }
+                    if !queued {
+                        return Ok(());
                     }
                 }
                 _ => unreachable!(),
@@ -1503,6 +1542,10 @@ unsafe fn finish(files: &IFileOperation) -> windows::core::Result<()> {
     } else {
         Ok(())
     }
+}
+/// The item no longer exists at all (not merely unreadable).
+fn vanished(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 fn recycle_allowed(path: &Path) -> windows::core::Result<()> {
     // Recycle is deliberately unavailable on UNC/removable destinations. The
@@ -1725,6 +1768,184 @@ mod operation_tests {
             began.elapsed().as_secs_f64() * 1000.,
             progress
         );
+    }
+    /// A large selection (thousands of files plus folders full of files) is
+    /// deleted completely, every selected item is reported so it leaves the
+    /// view, and the history grows by the selection, not by every nested file.
+    #[test]
+    fn large_permanent_delete_reports_every_selected_item() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("work");
+        std::fs::create_dir(&root).unwrap();
+        let mut paths = vec![];
+        for n in 0..2_000 {
+            let file = root.join(format!("file-{n:04}.tmp"));
+            std::fs::write(&file, "owned").unwrap();
+            paths.push(file);
+        }
+        for n in 0..20 {
+            let folder = root.join(format!("folder-{n:02}"));
+            std::fs::create_dir(&folder).unwrap();
+            for m in 0..100 {
+                std::fs::write(folder.join(format!("nested-{m:03}.txt")), "owned").unwrap();
+            }
+            paths.push(folder);
+        }
+        let keep = root.join("keep.txt");
+        std::fs::write(&keep, "untouched").unwrap();
+        let history = temp.path().join("operations.jsonl");
+        let (worker, rx) = Worker::start_with_history(history.clone());
+        let began = std::time::Instant::now();
+        worker
+            .send(Operation::DeletePermanently { paths: paths.clone() }, 0)
+            .unwrap();
+        let mut removed = std::collections::HashSet::new();
+        let reply = loop {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    removed.extend(reply.removed.iter().map(|p| seek_engine::paths::internal(p)));
+                    if reply.finished {
+                        break reply;
+                    }
+                }
+                Err(async_channel::TryRecvError::Empty) => {
+                    // Seek's own overhead once made this take minutes; the
+                    // Shell alone needs about 15 s for these 4,000 files.
+                    assert!(began.elapsed().as_secs() < 90, "Operation timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        reply.result.unwrap();
+        assert!(paths.iter().all(|p| !p.exists()));
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "untouched");
+        for path in &paths {
+            assert!(removed.contains(&seek_engine::paths::internal(path)), "{} not reported", path.display());
+        }
+        let lines = std::fs::read_to_string(&history).unwrap().lines().count();
+        assert!(lines <= 2 * paths.len() + 4, "history grew by {lines} lines");
+        println!(
+            "deleted {} items ({} nested) in {:.2}s, history {} lines",
+            paths.len(),
+            2_000,
+            began.elapsed().as_secs_f64(),
+            lines
+        );
+    }
+    /// A history filled by earlier deletes must not block the next one: it
+    /// rolls over to a fresh segment. A permanent delete records the selected
+    /// items only, not every file inside a deleted folder, so one large delete
+    /// cannot fill the history (and abort itself) part way through.
+    #[test]
+    fn full_history_rolls_over_and_permanent_delete_records_only_selected_items() {
+        use crate::operation_journal::{Event, Journal};
+        let temp = tempfile::tempdir().unwrap();
+        let history = temp.path().join("operations.jsonl");
+        {
+            // Fill it to where the next operation is refused before starting.
+            let mut journal = Journal::open(&history).unwrap();
+            let mut job = 1;
+            for size in [900_000, 100_000, 10_000, 100] {
+                while journal
+                    .append(Event::Begin { job, label: "x".repeat(size) })
+                    .is_ok()
+                {
+                    journal.append(Event::End { job, error: None }).unwrap();
+                    job += 1;
+                }
+            }
+        }
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("work");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("Owned.tmp");
+        std::fs::write(&file, "owned").unwrap();
+        let folder = root.join("Folder");
+        std::fs::create_dir(&folder).unwrap();
+        for n in 0..60 {
+            std::fs::write(folder.join(format!("Nested {n}.txt")), "owned").unwrap();
+        }
+        let (worker, rx) = Worker::start_with_history(history);
+        let paths = vec![file.clone(), folder.clone()];
+        worker
+            .send(Operation::DeletePermanently { paths: paths.clone() }, 0)
+            .unwrap();
+        let began = std::time::Instant::now();
+        let reply = loop {
+            match rx.try_recv() {
+                Ok(reply) if reply.finished => break reply,
+                Ok(_) => {}
+                Err(async_channel::TryRecvError::Empty) => {
+                    assert!(began.elapsed().as_secs() < 60, "Operation timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        reply.result.unwrap();
+        assert!(!file.exists() && !folder.exists());
+        let snapshot = reply.history.unwrap().unwrap();
+        let job = snapshot.jobs.last().unwrap();
+        assert_eq!(job.label, "Delete permanently");
+        let recorded = job
+            .outcomes
+            .iter()
+            .filter(|e| matches!(e, Event::After { .. }))
+            .count();
+        assert_eq!(recorded, paths.len(), "only the selected items are recorded");
+    }
+    /// Temp folders churn: by the time the person confirms, another app may
+    /// already have removed one of the selected files. That one vanished file
+    /// must not stop the rest of the selection from being deleted.
+    #[test]
+    fn delete_and_recycle_skip_items_that_vanished_before_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (worker, rx) = Worker::start();
+        for recycle in [false, true] {
+            let gone = root.join(format!("Gone {recycle}.tmp"));
+            let present = root.join(format!("Present {recycle}.tmp"));
+            let folder = root.join(format!("Folder {recycle}"));
+            std::fs::write(&present, "owned").unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("Nested.txt"), "owned").unwrap();
+            let paths = vec![present.clone(), gone.clone(), folder.clone()];
+            let op = if recycle {
+                Operation::Recycle { paths: paths.clone() }
+            } else {
+                Operation::DeletePermanently { paths: paths.clone() }
+            };
+            worker.send(op, 0).unwrap();
+            let began = std::time::Instant::now();
+            let mut removed = std::collections::HashSet::new();
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(reply) => {
+                        removed.extend(reply.removed.iter().map(|p| seek_engine::paths::internal(p)));
+                        if reply.finished {
+                            break reply.result;
+                        }
+                    }
+                    Err(async_channel::TryRecvError::Empty) => {
+                        assert!(began.elapsed().as_secs() < 30, "Operation timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            result.unwrap();
+            assert!(!present.exists() && !folder.exists(), "recycle={recycle}");
+            for path in &paths {
+                assert!(
+                    removed.contains(&seek_engine::paths::internal(path)),
+                    "{} must leave the view (recycle={recycle})",
+                    path.display()
+                );
+            }
+        }
+        // Everything already gone: nothing to do, and no error.
+        let gone = root.join("Never there.tmp");
+        run(&worker, &rx, Operation::DeletePermanently { paths: vec![gone] });
     }
     #[test]
     fn shell_worker_creates_renames_moves_and_recycles_only_owned_files() {

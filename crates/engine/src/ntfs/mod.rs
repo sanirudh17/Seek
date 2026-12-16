@@ -58,7 +58,7 @@ pub fn entries(bytes: &[u8]) -> io::Result<Vec<JournalEntry>> {
             return Err(bad("USN name bounds"));
         }
         let wide: Vec<u16> = b[start..start + n]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         if wide.iter().any(|c| matches!(*c, 0 | 47 | 92)) {

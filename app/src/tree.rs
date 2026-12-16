@@ -6,6 +6,23 @@ use std::{
     path::PathBuf,
 };
 
+/// Whether any path may appear twice. A large list is checked on every core by
+/// sorting path hashes, which is several times faster than inserting 100,000
+/// paths into a set; equal hashes are confirmed by the caller's exact check.
+fn maybe_repeated(rows: &[Row]) -> bool {
+    use rayon::prelude::*;
+    use std::hash::BuildHasher as _;
+    if rows.len() < 20_000 {
+        return true;
+    }
+    let state = foldhash::fast::FixedState::default();
+    let mut hashes: Vec<u64> = rows
+        .par_iter()
+        .map(|row| state.hash_one(row.file.path.as_os_str()))
+        .collect();
+    hashes.par_sort_unstable();
+    hashes.windows(2).any(|pair| pair[0] == pair[1])
+}
 pub fn flatten(
     base: &[Row],
     children: &mut HashMap<PathBuf, Vec<Row>>,
@@ -41,6 +58,30 @@ pub fn flatten(
             order
         }
     };
+    // Nothing expanded (the usual case): the rows themselves, sorted. Rows
+    // share their data, so this copies references, not names.
+    if expanded.is_empty() {
+        let mut rows: Vec<Row> = if maybe_repeated(base) {
+            let mut seen =
+                HashSet::with_capacity_and_hasher(base.len(), foldhash::fast::FixedState::default());
+            base.iter()
+                .filter(|row| seen.insert(row.file.path.as_os_str()))
+                .cloned()
+                .collect()
+        } else {
+            base.to_vec()
+        };
+        if sort.is_some() {
+            if rows.len() > 20_000 {
+                use rayon::slice::ParallelSliceMut as _;
+                rows.par_sort_by(compare);
+            } else {
+                rows.sort_by(compare);
+            }
+        }
+        let depths = vec![0; rows.len()];
+        return (rows, depths);
+    }
     let mut roots: Vec<_> = base.iter().collect();
     if sort.is_some() {
         roots.sort_by(|a, b| compare(a, b));
@@ -65,7 +106,7 @@ pub fn flatten(
     let mut seen = HashSet::new();
     let (mut rows, mut depths) = (Vec::new(), Vec::new());
     while let Some((row, depth)) = pending.pop() {
-        if !seen.insert(row.file.path.as_path()) {
+        if !seen.insert(row.file.path.as_os_str()) {
             continue;
         }
         rows.push(row.clone());
@@ -82,6 +123,25 @@ pub fn flatten(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "timing probe"]
+    fn flatten_100k_timing() {
+        let base: Vec<Row> = Row::many((0..100_000).map(|i| seek_engine::Found {
+            path: format!(r"C:\bench\files-100000\file-{i:06}.txt").into(),
+            kind: seek_engine::walk::KIND_FILE,
+            size: 12,
+            mtime: 1_800_000_000 + i / 3000,
+            score: 0,
+        }).collect());
+        for sort in [None, Some((1, ColumnSort::Descending)), Some((0, ColumnSort::Ascending))] {
+            let began = std::time::Instant::now();
+            let _ = flatten(&base, &mut HashMap::new(), &HashSet::new(), sort);
+            println!("{sort:?}: {:.1} ms", began.elapsed().as_secs_f64() * 1000.);
+        }
+        let mut twice = base.clone();
+        twice.push(base[500].clone());
+        assert_eq!(flatten(&twice, &mut HashMap::new(), &HashSet::new(), None).0.len(), 100_000);
+    }
     fn row(path: &str, kind: u8, size: u64) -> Row {
         Row::new(seek_engine::Found {
             path: path.into(),

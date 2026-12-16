@@ -370,7 +370,7 @@ fn title_at(bytes: &[u8], at: usize) -> Option<String> {
         String::from_utf8_lossy(utf8).into_owned()
     } else if raw.starts_with(&[0xfe, 0xff]) {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -772,7 +772,7 @@ fn id3_text(body: &[u8]) -> String {
                 rest => (encoding == 2, rest),
             };
             let units: Vec<u16> = text
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|pair| {
                     if big {
                         u16::from_be_bytes([pair[0], pair[1]])

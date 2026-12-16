@@ -200,7 +200,7 @@ pub fn read_response(stream: &mut impl Read) -> io::Result<Response> {
         return Err(bad());
     }
     let mut ents = Vec::with_capacity(count);
-    for e in b[entries..].chunks_exact(23) {
+    for e in b[entries..].as_chunks::<23>().0 {
         let name_off = u32::from_le_bytes(e[..4].try_into().unwrap());
         let name_len = u16::from_le_bytes(e[4..6].try_into().unwrap());
         if name_off as usize + name_len as usize > names_len {

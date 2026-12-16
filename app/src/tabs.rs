@@ -318,6 +318,37 @@ impl Closing {
             })
             .into_any_element()
     }
+
+    /// The closed tab in the vertical list, folding away so the rows
+    /// below close the gap.
+    fn row_view(&self, p: crate::appearance::Palette) -> AnyElement {
+        div()
+            .id(("closing-side-tab", self.id))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(32.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(p.muted)
+                    .child(
+                        Icon::new(if self.folder {
+                            gpui_component::IconName::Folder
+                        } else {
+                            gpui_component::IconName::Search
+                        })
+                        .size(px(15.)),
+                    )
+                    .child(div().min_w_0().truncate().child(self.label.clone())),
+            )
+            .with_animation(("side-tab-exit", self.id), crate::motion::exit(), |slot, t| {
+                slot.h(px(32. * (1. - t))).opacity((1. - t * 3.).max(0.))
+            })
+            .into_any_element()
+    }
 }
 /// A tab showing `folder`, keeping the template's view and sort.
 pub(super) fn folder_tab(template: &Tab, folder: PathBuf) -> Tab {
@@ -410,6 +441,10 @@ impl Seek {
             } else {
                 "Folder contents".to_string()
             };
+            crate::metrics::interaction(
+                "restored_rows",
+                serde_json::json!({"rows": base_rows.len()}),
+            );
             tab.snapshot = Some(Arc::new(Snapshot {
                 all_total: None,
                 rows: Arc::new(rows),
@@ -555,7 +590,7 @@ impl Seek {
                         )))
                 .then_some(snapshot)
             },
-            selected: self.selected(cx).map(|r| r.file.path).or_else(|| {
+            selected: self.selected(cx).map(|r| r.file.path.clone()).or_else(|| {
                 self.pending_tab_restore
                     .as_ref()
                     .and_then(|tab| tab.selected.clone())
@@ -610,6 +645,11 @@ impl Seek {
         });
         self.tab_motion = self.tab_motion.wrapping_add(1);
         self.tab_motion_started = std::time::Instant::now();
+        self.tab_slide_from = self
+            .tab_shown
+            .filter(|shown| *shown != tab.id)
+            .and_then(|shown| self.tab_rects.borrow().get(&shown).copied());
+        self.tab_shown = Some(tab.id);
         self.message = snapshot.as_ref().and_then(|s| s.message.clone());
         self.table.update(cx, |table, cx| {
             let data = table.delegate_mut();
@@ -838,7 +878,8 @@ impl Seek {
             folder: !self.tabs[index].is_all_locations(),
             started: std::time::Instant::now(),
         });
-        self.tabs.remove(index);
+        let closed = self.tabs.remove(index).id;
+        self.pick_tab_closed(closed, window, cx);
         if index == self.active_tab {
             self.activate_tab(index.min(self.tabs.len() - 1), window, cx);
         } else {
@@ -941,6 +982,223 @@ impl Seek {
             });
         });
     }
+    /// A tab's label and whether it shows a folder (rather than a search).
+    /// The active tab reads the live query and scope; the others their save.
+    fn tab_title(&self, index: usize, saved: &Tab, cx: &App) -> (String, bool) {
+        if index != self.active_tab {
+            return (saved.label(), !saved.is_all_locations());
+        }
+        let text = self.input.read(cx).value();
+        let folder = !is_all_locations(
+            text.as_ref(),
+            self.scope.as_deref(),
+            self.content_mode,
+            self.largest,
+        );
+        let label = if text.trim().is_empty() {
+            self.scope
+                .as_ref()
+                .map(|p| folder_name(p))
+                .unwrap_or_else(|| "All locations".into())
+        } else {
+            text.to_string()
+        };
+        (label, folder)
+    }
+    /// Whether tabs live in the sidebar: the setting, in a single pane, with
+    /// the sidebar shown. Hiding the sidebar moves them back above the files
+    /// instead of hiding them with it.
+    pub(super) fn vertical_tabs(&self) -> bool {
+        self.preferences.vertical_tabs && self.sidebar && !self.split_mode()
+    }
+    /// The sidebar's tab list: the same quiet fills as the tab row (no accent,
+    /// so the file selection stays the one coloured thing), its own scroll so
+    /// many tabs never push the places out of reach.
+    pub(super) fn tab_column(
+        &self,
+        p: crate::appearance::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pane = self.pane_identity;
+        let heading = div()
+            .px_2()
+            .h(px(30.))
+            .mb_1()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.muted)
+            .child(div().pl(px(22.)).child("Tabs"))
+            .child(
+                div()
+                    .font_family(crate::tokens::FONT_MONO)
+                    .text_size(px(11.))
+                    .text_color(p.muted.opacity(0.75))
+                    .child(self.tabs.len().to_string()),
+            )
+            .child(div().flex_1())
+            .child(
+                gpui_base::Button::new("new-tab-side")
+                    .accessibility_label("New tab")
+                    .size(px(24.))
+                    .rounded(crate::tokens::RADIUS_ROW)
+                    .hover(move |d| d.bg(p.hover))
+                    .child(Icon::new(gpui_component::IconName::Plus).size(px(14.)))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(None, window, cx))),
+            );
+        let mut list = div()
+            .id("tab-column")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .overflow_y_scroll()
+            .on_drop(
+                cx.listener(move |this, drag: &super::panes::TabDrag, window, cx| {
+                    this.drop_tab(drag, pane, window, cx)
+                }),
+            );
+        let closing = self
+            .closing_tab
+            .as_ref()
+            .filter(|closing| self.motion_enabled && closing.started.elapsed() < crate::motion::EXIT);
+        let sliding = self.tab_sliding();
+        for (index, saved) in self.tabs.iter().enumerate() {
+            if let Some(closing) = closing.filter(|closing| closing.index == index) {
+                list = list.child(closing.row_view(p));
+            }
+            let active = index == self.active_tab;
+            let lit = active && !sliding;
+            let (label, folder) = self.tab_title(index, saved, cx);
+            let drag = super::panes::TabDrag {
+                pane,
+                tab: saved.id,
+                label: label.clone(),
+                folder,
+                size: self.tab_rects.borrow().get(&saved.id).map(|b| b.size),
+            };
+            list = list.children(super::panes::tab_gaps(self, pane, index, true, p));
+            let carried = self.tab_drop.is_some() && self.tab_dragged == Some(saved.id);
+            let row = div()
+                .id(("side-tab", saved.id))
+                .group("side-tab")
+                .h(px(32.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .rounded(crate::tokens::RADIUS_ROW)
+                .bg(if lit { active_tab_fill(p) } else { rgba(0).into() })
+                .hover(move |d| {
+                    if active && p.glass.on {
+                        glass_tab(d, p)
+                    } else {
+                        d.bg(if active { active_tab_fill(p) } else { p.text.opacity(0.06) })
+                    }
+                })
+                .when(lit && p.glass.on, |tab| glass_tab(tab, p))
+                .text_color(if active { p.text } else { p.muted })
+                .child(
+                    gpui_base::Button::new(("switch-side-tab", saved.id))
+                        .accessibility_label(format!("Switch to tab {}: {}", index + 1, label))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .px_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(if folder {
+                                        gpui_component::IconName::Folder
+                                    } else {
+                                        gpui_component::IconName::Search
+                                    })
+                                    .size(px(15.))
+                                    .text_color(if active { p.accent } else { p.muted }),
+                                )
+                                .child(div().min_w_0().truncate().child(label)),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_tab(index, window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pr_1()
+                        // Close shows on the open tab and on hover, so the
+                        // list stays a quiet column of names.
+                        .when(!active, |d| {
+                            d.invisible().group_hover("side-tab", |d| d.visible())
+                        })
+                        .child(
+                            gpui_base::Button::new(("close-side-tab", saved.id))
+                                .accessibility_label(format!("Close tab {}", index + 1))
+                                .size(px(22.))
+                                .rounded(px(5.))
+                                .hover(move |d| d.bg(p.hover))
+                                .child(Icon::new(gpui_component::IconName::Close).size(px(11.)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_tab(index, window, cx)
+                                })),
+                        ),
+                )
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<super::daily::FilesDrag>, window, cx| {
+                        this.hover_tab_with_files(event.bounds, index, window, cx)
+                    },
+                ));
+            let row = super::panes::tab_drag_source(row, drag, pane, index, true, cx);
+            let row = div()
+                .relative()
+                .flex_shrink_0()
+                .when(!carried, |d| d.child(tab_measure(self.tab_rects.clone(), saved.id)))
+                .children(active.then(|| self.tab_pill(saved.id, crate::tokens::RADIUS_ROW, p)).flatten())
+                .child(row);
+            // A new tab opens its row from nothing, as in the tab strip.
+            let row = if carried {
+                lifted_slot(row, true, 32., self.tab_lift, self.motion_enabled)
+            } else if self.motion_enabled
+                && saved.created.is_some_and(|t| t.elapsed() < crate::motion::ENTER)
+            {
+                div()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(row)
+                    .with_animation(("side-tab-enter", saved.id), crate::motion::enter(), |slot, t| {
+                        slot.h(px(32. * t)).opacity(t)
+                    })
+                    .into_any_element()
+            } else {
+                row.into_any_element()
+            };
+            list = list.child(row);
+        }
+        if let Some(closing) = closing.filter(|closing| closing.index >= self.tabs.len()) {
+            list = list.child(closing.row_view(p));
+        }
+        list = list.children(super::panes::tab_gaps(self, pane, self.tabs.len(), true, p));
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .px_2()
+            .pt_2()
+            .pb_2()
+            // At most about two fifths of the sidebar; the rest stays places.
+            .max_h(relative(0.42))
+            .border_b_1()
+            .border_color(p.line)
+            .child(heading)
+            .child(list)
+            .into_any_element()
+    }
     pub(super) fn tab_strip(
         &self,
         p: crate::appearance::Palette,
@@ -986,37 +1244,16 @@ impl Seek {
                 tabs = tabs.child(closing.view(p));
             }
             let active = index == self.active_tab;
-            let folder = if active {
-                !is_all_locations(
-                    self.input.read(cx).value().as_ref(),
-                    self.scope.as_deref(),
-                    self.content_mode,
-                    self.largest,
-                )
-            } else {
-                !saved.is_all_locations()
-            };
-            let label = if active {
-                {
-                    let text = self.input.read(cx).value();
-                    if text.trim().is_empty() {
-                        self.scope
-                            .as_ref()
-                            .map(|p| folder_name(p))
-                            .unwrap_or_else(|| "All locations".into())
-                    } else {
-                        text.to_string()
-                    }
-                }
-            } else {
-                saved.label()
-            };
+            let (label, folder) = self.tab_title(index, saved, cx);
             let drag = super::panes::TabDrag {
                 pane,
                 tab: saved.id,
                 label: label.clone(),
                 folder,
+                size: self.tab_rects.borrow().get(&saved.id).map(|b| b.size),
             };
+            let carried = self.tab_drop.is_some() && self.tab_dragged == Some(saved.id);
+            let lit = active && !self.tab_sliding();
             let tab = div()
                 .id(("tab", saved.id))
                 .h(px(28.))
@@ -1028,8 +1265,21 @@ impl Seek {
                 .items_center()
                 .overflow_hidden()
                 .rounded(px(6.))
-                .bg(p.text.opacity(if active { 0.10 } else { 0.04 }))
-                .hover(move |d| d.bg(p.text.opacity(if active { 0.10 } else { 0.07 })))
+                .bg(if lit {
+                    active_tab_fill(p)
+                } else if active {
+                    rgba(0).into()
+                } else {
+                    p.text.opacity(0.04)
+                })
+                .hover(move |d| {
+                    if active && p.glass.on {
+                        glass_tab(d, p)
+                    } else {
+                        d.bg(if active { active_tab_fill(p) } else { p.text.opacity(0.07) })
+                    }
+                })
+                .when(lit && p.glass.on, |tab| glass_tab(tab, p))
                 .text_color(if active { p.text } else { p.muted })
                 .child(
                     gpui_base::Button::new(("switch-tab", saved.id))
@@ -1059,7 +1309,8 @@ impl Seek {
                                             } else {
                                                 gpui_component::IconName::Search
                                             })
-                                            .size(px(13.)),
+                                            .size(px(13.))
+                                            .text_color(if active { p.accent } else { p.muted }),
                                         ),
                                 )
                                 .child(
@@ -1085,7 +1336,7 @@ impl Seek {
                     this.hover_tab_with_files(event.bounds, index, window, cx)
                 },
             ));
-            let tab = super::panes::tab_drag_source(tab, drag, pane, index, cx);
+            let tab = super::panes::tab_drag_source(tab, drag, pane, index, false, cx);
             let tab = if self.motion_enabled
                 && saved
                     .created
@@ -1104,28 +1355,37 @@ impl Seek {
                         |slot, t| slot.w(px(224. * t)),
                     )
                     .into_any_element()
-            } else if self.motion_enabled
-                && active
-                && self.tab_motion_started.elapsed() < crate::motion::STATE
-            {
-                tab.with_animation(
-                    ("tab-select", self.tab_motion as usize),
-                    crate::motion::state(),
-                    move |tab, t| tab.bg(p.text.opacity(0.075 + 0.025 * t)),
-                )
-                .into_any_element()
             } else {
                 tab.into_any_element()
             };
-            if self.tab_drop == Some((pane, index)) {
-                tabs = tabs.child(super::panes::tab_insertion(p));
-            }
+            tabs = tabs.children(super::panes::tab_gaps(self, pane, index, false, p));
             let owner = cx.entity().downgrade();
             let showing = active && self.related_visible;
             let tab = div()
-                .id(("tab-menu", saved.id))
+                .id(("tab-body", saved.id))
+                .relative()
                 .flex()
                 .min_w(px(96.))
+                .flex_shrink_1()
+                // (not while carried: its place closes, its size is kept)
+                .when(!carried, |d| d.child(tab_measure(self.tab_rects.clone(), saved.id)))
+                .children(active.then(|| self.tab_pill(saved.id, px(6.), p)).flatten())
+                .child(tab);
+            // The carried tab's own place closes as it is lifted out.
+            let width = self
+                .tab_rects
+                .borrow()
+                .get(&saved.id)
+                .map_or(224., |b| f32::from(b.size.width));
+            let tab = if carried {
+                lifted_slot(tab, false, width, self.tab_lift, self.motion_enabled)
+            } else {
+                tab.into_any_element()
+            };
+            let tab = div()
+                .id(("tab-menu", saved.id))
+                .flex()
+                .min_w(px(0.))
                 .flex_shrink_1()
                 .child(tab)
                 .context_menu(move |menu, window, _| {
@@ -1148,9 +1408,7 @@ impl Seek {
                 });
             tabs = tabs.child(tab);
         }
-        if self.tab_drop == Some((pane, self.tabs.len())) {
-            tabs = tabs.child(super::panes::tab_insertion(p));
-        }
+        tabs = tabs.children(super::panes::tab_gaps(self, pane, self.tabs.len(), false, p));
         if let Some(closing) = &self.closing_tab
             && closing.index >= self.tabs.len()
             && self.motion_enabled
@@ -1173,6 +1431,101 @@ impl Seek {
             .children(self.zoom_button(self.pane_identity, p, cx));
         strip.into_any_element()
     }
+}
+/// The open tab wears the palette's accent at the strength of the
+/// toolbar's active buttons, so tabs and toolbar read as one system in
+/// every palette.
+/// The open tab's highlight moving between tabs (Beryl's tab pill).
+const TAB_SLIDE: std::time::Duration = std::time::Duration::from_millis(220);
+
+/// A carried tab's place in its strip, closing from its size to nothing; the
+/// tab itself travels with the pointer as the drag preview.
+fn lifted_slot(
+    tab: impl IntoElement,
+    vertical: bool,
+    size: f32,
+    lift: usize,
+    motion: bool,
+) -> AnyElement {
+    let slot = move |amount: f32| {
+        let d = div().flex_shrink_0().overflow_hidden().opacity(0.);
+        if vertical { d.w_full().h(px(size * amount)) } else { d.w(px(size * amount)) }
+    };
+    if !motion {
+        return slot(0.).child(tab).into_any_element();
+    }
+    slot(1.)
+        .child(tab)
+        .with_animation(("tab-lift", lift), crate::motion::reversible(), move |d, t| {
+            let amount = 1. - t;
+            if vertical { d.h(px(size * amount)) } else { d.w(px(size * amount)) }
+        })
+        .into_any_element()
+}
+
+/// Records where tab `id` is drawn.
+fn tab_measure(
+    rects: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, Bounds<Pixels>>>>,
+    id: usize,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            rects.borrow_mut().insert(id, bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+impl Seek {
+    /// Whether the open tab's highlight is still sliding to it.
+    fn tab_sliding(&self) -> bool {
+        self.motion_enabled
+            && self.tab_slide_from.is_some()
+            && self.tab_motion_started.elapsed() < TAB_SLIDE
+    }
+
+    /// The open tab's highlight, sliding from the tab it left: one pill
+    /// moves along the strip, rather than one tab dimming as another lights.
+    fn tab_pill(&self, id: usize, radius: Pixels, p: crate::appearance::Palette) -> Option<AnyElement> {
+        if !self.tab_sliding() {
+            return None;
+        }
+        let from = self.tab_slide_from?;
+        let to = *self.tab_rects.borrow().get(&id)?;
+        let (dx, dy) = (from.origin.x - to.origin.x, from.origin.y - to.origin.y);
+        let (from_w, to_w) = (from.size.width, to.size.width);
+        let pill = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .h(to.size.height)
+            .w(to_w)
+            .rounded(radius)
+            .bg(active_tab_fill(p))
+            .when(p.glass.on, |pill| glass_tab(pill, p));
+        Some(
+            pill.with_animation(
+                ("tab-slide", self.tab_motion as usize),
+                Animation::new(TAB_SLIDE).with_easing(crate::motion::ease_out),
+                move |pill, t| {
+                    let rest = 1. - t;
+                    pill.left(dx * rest).top(dy * rest).w(to_w + (from_w - to_w) * rest)
+                },
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+fn active_tab_fill(p: crate::appearance::Palette) -> Hsla {
+    p.accent.opacity(0.16)
+}
+/// With glass controls the open tab keeps its accent fill and catches a
+/// faint line of light along its top edge.
+fn glass_tab<E: Styled>(tab: E, p: crate::appearance::Palette) -> E {
+    crate::liquid::sheen(tab.bg(active_tab_fill(p)), &p.glass)
 }
 #[cfg(test)]
 mod tests {

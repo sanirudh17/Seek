@@ -8,6 +8,7 @@ mod palette;
 
 #[cfg(target_family = "wasm")]
 use gpui::ApplicationHandle;
+use gpui::TaskExt as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui::WindowBounds;
 use gpui::{
@@ -696,12 +697,16 @@ pub fn run() {
         .detach();
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::centered(gpui::size(px(820.), px(620.)), cx)),
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    gpui::size(px(820.), px(620.)),
+                    cx,
+                )),
                 ..Default::default()
             },
             |_, cx| cx.new(|_| MotionExample::new()),
         )
-        .expect("failed to open motion example");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
@@ -721,7 +726,7 @@ pub fn run_embedded(app: Application) -> ApplicationHandle {
         cx.open_window(WindowOptions::default(), |_, cx| {
             cx.new(|_| MotionExample::new())
         })
-        .expect("failed to open motion example");
+        .detach_and_log_err(cx);
         cx.activate(true);
     })
 }

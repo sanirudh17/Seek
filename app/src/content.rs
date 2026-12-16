@@ -648,7 +648,7 @@ fn scan_files(
                     };
                     let mut row = Row::new(file);
                     row.snippet = Some(line);
-                    row.folder = row.folder.trim_start_matches(r"\\?\").to_owned();
+                    row.folder = row.folder.trim_start_matches(r"\\?\").into();
                     report.rows.push(row);
                     report
                         .first_result_ms

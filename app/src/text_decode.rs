@@ -29,7 +29,7 @@ fn utf16(bytes: &[u8], little: bool, partial: bool) -> Result<String, String> {
         return Err("Truncated UTF-16 text".into());
     }
     let mut words: Vec<_> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|p| {
             if little {
                 u16::from_le_bytes([p[0], p[1]])
@@ -51,7 +51,7 @@ pub fn decode(bytes: &[u8], partial: bool) -> Result<String, String> {
                 return Err("Truncated UTF-32 text".into());
             }
             let text: Option<String> = bytes
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|p| {
                     let word = [p[0], p[1], p[2], p[3]];
                     char::from_u32(if little {

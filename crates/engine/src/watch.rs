@@ -150,7 +150,7 @@ impl Watch {
                             break;
                         }
                         let mut wide: Vec<u16> = bytes[offset + 12..offset + 12 + len]
-                            .chunks_exact(2)
+                            .as_chunks::<2>().0.iter()
                             .map(|x| u16::from_le_bytes([x[0], x[1]]))
                             .collect();
                         for c in &mut wide {

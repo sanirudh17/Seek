@@ -388,7 +388,7 @@ impl Seek {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 if !event.modifiers.control {
                     this.quick_look_pan_offset = pan_offset(
                         this.quick_look_pan_offset,

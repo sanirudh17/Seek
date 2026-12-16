@@ -85,28 +85,31 @@ impl Seek {
     }
 
     /// Dropping another tab on the row turns it into a chip.
-    fn drop_tab_as_related(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = if drag.pane == self.pane_identity {
-            if self
-                .tabs
-                .get(self.active_tab)
-                .is_some_and(|tab| tab.id == drag.tab)
-            {
-                self.message = Some("Drag a different tab to link it here.".into());
-                cx.notify();
-                return;
-            }
-            self.tabs
-                .iter()
-                .find(|tab| tab.id == drag.tab)
-                .and_then(|tab| tab.scope.clone())
+    /// The folder a dragged tab shows, in this pane or another.
+    pub(super) fn tab_folder(&self, drag: &TabDrag) -> Option<PathBuf> {
+        if drag.pane == self.pane_identity {
+            self.tabs.iter().find(|tab| tab.id == drag.tab).and_then(|tab| tab.scope.clone())
         } else {
             self.panes
                 .iter()
                 .find(|slot| slot.id == drag.pane)
                 .and_then(|slot| slot.tabs.iter().find(|tab| tab.id == drag.tab))
                 .and_then(|tab| tab.scope.clone())
-        };
+        }
+    }
+
+    fn drop_tab_as_related(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        if drag.pane == self.pane_identity
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.id == drag.tab)
+        {
+            self.message = Some("Drag a different tab to link it here.".into());
+            cx.notify();
+            return;
+        }
+        let folder = self.tab_folder(drag);
         let Some(folder) = folder else {
             self.message = Some("Only folder tabs can become related folders.".into());
             cx.notify();

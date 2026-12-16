@@ -47,7 +47,7 @@ pub fn initial(saved: Option<WindowBounds>, cx: &App) -> WindowBounds {
                 .iter()
                 .any(|display| caption.intersects(&display.bounds()))
         })
-        .unwrap_or_else(|| WindowBounds::centered(first_size(cx), cx))
+        .unwrap_or_else(|| WindowBounds::centered(None, first_size(cx), cx))
 }
 
 /// The first window covers 70% of the primary display, never less than the

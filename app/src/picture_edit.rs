@@ -951,7 +951,7 @@ fn rgba_to_pixmap(img: &RgbaImage) -> Option<Pixmap> {
     let (w, h) = img.dimensions();
     let mut pm = Pixmap::new(w.max(1), h.max(1))?;
     let dst = pm.data_mut();
-    for (src_px, dst_px) in img.as_raw().chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (src_px, dst_px) in img.as_raw().as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
         let a = src_px[3] as u16;
         if a == 255 {
             dst_px.copy_from_slice(src_px);
@@ -972,7 +972,7 @@ fn pixmap_to_rgba(pm: &Pixmap) -> RgbaImage {
     let w = pm.width();
     let h = pm.height();
     let mut out = vec![0u8; (w * h * 4) as usize];
-    for (src_px, dst_px) in pm.data().chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (src_px, dst_px) in pm.data().as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
         let a = src_px[3];
         if a == 255 {
             dst_px.copy_from_slice(src_px);
@@ -1298,8 +1298,8 @@ pub fn to_render_image(img: &RgbaImage) -> Arc<gpui::RenderImage> {
     let mut bgra = RgbaImage::new(w, h);
     for (src, dst) in img
         .as_raw()
-        .chunks_exact(4)
-        .zip(bgra.as_flat_samples_mut().samples.chunks_exact_mut(4))
+        .as_chunks::<4>().0.iter()
+        .zip(bgra.as_flat_samples_mut().samples.as_chunks_mut::<4>().0.iter_mut())
     {
         dst[0] = src[2];
         dst[1] = src[1];

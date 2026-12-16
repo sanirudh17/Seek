@@ -1,6 +1,6 @@
 //! Directory metadata can be ready before the full search index. Finite worker
 //! reads keep sidebar navigation independent of first-index completion.
-use crate::backend::Command;
+use crate::backend::{Command, Row};
 use seek_engine::{Found, Query};
 use std::{
     collections::{HashMap, VecDeque},
@@ -58,24 +58,56 @@ pub fn read(folder: &Path) -> Result<Vec<Found>, String> {
         })
         .collect())
 }
+/// The exclusions that can hide anything in `folder`'s listing: those at or
+/// above it, and those inside it. Most folders have none, which spares a
+/// path conversion per item.
+fn relevant_exclusions(folder: &Path, excluded: &[PathBuf]) -> Vec<Vec<u8>> {
+    if excluded.is_empty() {
+        return vec![];
+    }
+    let here = seek_engine::paths::internal(folder);
+    let within = |inner: &[u8], outer: &[u8]| {
+        inner.len() >= outer.len()
+            && seek_engine::paths::cmp_ci(&inner[..outer.len()], outer).is_eq()
+            && (inner.len() == outer.len() || inner[outer.len()] == b'/' || outer == b"/")
+    };
+    excluded
+        .iter()
+        .map(|p| {
+            let mut root = seek_engine::paths::internal(p);
+            while root.len() > 1 && root.last() == Some(&b'/') {
+                root.pop();
+            }
+            root
+        })
+        .filter(|root| within(&here, root) || within(root, &here))
+        .collect()
+}
 /// One finite folder read with the same visibility, exclusion and newest-first
 /// order the search worker applies. Used for panes that are not focused, so
 /// their listings never share or cancel the focused pane's search generation.
 pub fn listing(folder: &Path, hidden: bool, excluded: &[PathBuf]) -> Result<Vec<Found>, String> {
+    Ok(visible(folder, read(folder)?, hidden, excluded).0)
+}
+/// Splits a folder's read into what its listing shows, newest first, and
+/// what it hides.
+pub fn visible(
+    folder: &Path,
+    files: Vec<Found>,
+    hidden: bool,
+    excluded: &[PathBuf],
+) -> (Vec<Found>, Vec<Found>) {
     let q = Query {
         hide_hidden_system: !hidden,
-        excluded_paths: excluded
-            .iter()
-            .map(|p| seek_engine::paths::internal(p))
-            .collect(),
+        excluded_paths: relevant_exclusions(folder, excluded),
         ..Default::default()
     };
-    let mut files: Vec<Found> = read(folder)?
-        .into_iter()
-        .filter(|r| q.kind_ok(r.kind) && q.path_allowed(&seek_engine::paths::internal(&r.path)))
-        .collect();
-    files.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then(a.path.cmp(&b.path)));
-    Ok(files)
+    let (mut shown, hidden): (Vec<Found>, Vec<Found>) = files.into_iter().partition(|r| {
+        q.kind_ok(r.kind)
+            && (q.excluded_paths.is_empty() || q.path_allowed(&seek_engine::paths::internal(&r.path)))
+    });
+    shown.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.as_os_str().cmp(b.path.as_os_str())));
+    (shown, hidden)
 }
 fn fetch(folder: PathBuf, revision: u64, tx: &Sender<Command>, active: Option<&AtomicUsize>) {
     let began = Instant::now();
@@ -91,7 +123,10 @@ fn fetch(folder: PathBuf, revision: u64, tx: &Sender<Command>, active: Option<&A
     }
     let _ = tx.send(Command::BrowseFinished(folder, revision, result));
 }
-type Entry = (Vec<u8>, Result<Vec<Found>, String>);
+/// A folder's rows, every item including hidden ones, in the order read.
+/// They are the rows views show: a listing shares them, so a large folder
+/// is held once, not once here and once more on screen.
+type Entry = (Vec<u8>, Result<Vec<Row>, String>);
 pub struct Cache {
     entries: VecDeque<Entry>,
     pending: HashMap<Vec<u8>, u64>,
@@ -103,6 +138,11 @@ pub struct Cache {
     /// Folders that changed while being read: read again once that read ends,
     /// since it may have listed them before the change.
     again: std::collections::HashSet<Vec<u8>>,
+    /// The folder last asked for: kept however large, so the folder on screen
+    /// is never read again only because other folders were read after it.
+    current: Option<Vec<u8>>,
+    /// A folder read by someone else and handed over by `seed`.
+    seeded: Option<(Vec<u8>, u64)>,
 }
 impl Cache {
     pub fn new(tx: Sender<Command>) -> Self {
@@ -115,6 +155,32 @@ impl Cache {
             active: Arc::new(AtomicUsize::new(0)),
             tx,
             again: Default::default(),
+            current: None,
+            seeded: None,
+        }
+    }
+    /// Reads `folder` unless a read of it is already running: a view opening
+    /// wants a fresh listing, and one that started moments ago is fresh.
+    /// A change seen during a read uses `refresh` instead, which reads again.
+    pub fn revalidate(&mut self, folder: &Path) {
+        if !self.pending.contains_key(&key(folder)) {
+            self.queue(folder, true);
+        }
+    }
+    /// `folder` is being read elsewhere (at start-up, for the first window)
+    /// and will arrive through `seed`, rather than being read twice at once.
+    pub fn expect(&mut self, folder: &Path) {
+        let k = key(folder);
+        self.next_revision += 1;
+        self.pending.insert(k.clone(), self.next_revision);
+        self.revisions.insert(k.clone(), self.next_revision);
+        self.seeded = Some((k, self.next_revision));
+    }
+    /// `shown` are the rows the first window built for it, shared here.
+    pub fn seed(&mut self, folder: PathBuf, result: Result<Vec<Found>, String>, shown: &[Row]) {
+        let k = key(&folder);
+        if let Some((_, revision)) = self.seeded.take_if(|(expected, _)| *expected == k) {
+            self.store(folder, revision, result.map(|files| Row::reusing(shown, files)));
         }
     }
     pub fn prime(&mut self, folders: &[(String, PathBuf)]) {
@@ -129,8 +195,8 @@ impl Cache {
         folders: &[(String, PathBuf)],
         hidden: bool,
         excluded: &[PathBuf],
-    ) -> Vec<Found> {
-        let mut rows = vec![];
+    ) -> Vec<Row> {
+        let mut rows: Vec<Row> = vec![];
         let mut seen = std::collections::HashSet::new();
         for (_, folder) in folders {
             if !self.entries.iter().any(|(path, _)| *path == key(folder)) {
@@ -140,12 +206,14 @@ impl Cache {
                 continue;
             }
             if let Some(Ok(files)) = self.get(folder, hidden, excluded) {
-                rows.extend(files.into_iter().filter(|file| {
-                    file.kind & 3 == seek_engine::walk::KIND_FILE && seen.insert(key(&file.path))
+                rows.extend(files.into_iter().filter(|row| {
+                    row.file.kind & 3 == seek_engine::walk::KIND_FILE && seen.insert(key(&row.file.path))
                 }));
             }
         }
-        rows.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then(a.path.cmp(&b.path)));
+        rows.sort_unstable_by(|a, b| {
+            b.file.mtime.cmp(&a.file.mtime).then_with(|| a.file.path.as_os_str().cmp(b.file.path.as_os_str()))
+        });
         rows.truncate(200);
         rows
     }
@@ -207,6 +275,19 @@ impl Cache {
             self.drain();
             return;
         }
+        // A folder read again keeps the rows of the files that did not change.
+        let result = result.map(|files| match self.entries.iter().find(|(p, _)| *p == k) {
+            Some((_, Ok(known))) => Row::reusing(known, files),
+            _ => Row::many(files),
+        });
+        self.store(folder, revision, result);
+    }
+    fn store(&mut self, folder: PathBuf, revision: u64, result: Result<Vec<Row>, String>) {
+        let k = key(&folder);
+        if self.revisions.get(&k) != Some(&revision) {
+            self.drain();
+            return;
+        }
         self.pending.remove(&k);
         let again = self.again.remove(&k);
         self.entries.retain(|(p, _)| *p != k);
@@ -223,7 +304,14 @@ impl Cache {
                     .sum::<usize>()
                     > 32_000)
         {
-            if let Some((old, _)) = self.entries.pop_front()
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .position(|(p, _)| Some(p) != self.current.as_ref())
+            else {
+                break;
+            };
+            if let Some((old, _)) = self.entries.remove(oldest)
                 && !self.pending.contains_key(&old)
             {
                 self.revisions.remove(&old);
@@ -236,15 +324,13 @@ impl Cache {
         folder: &Path,
         hidden: bool,
         excluded: &[PathBuf],
-    ) -> Option<Result<Vec<Found>, String>> {
+    ) -> Option<Result<Vec<Row>, String>> {
         let k = key(folder);
+        self.current = Some(k.clone());
         if let Some((_, entry)) = self.entries.iter().find(|(p, _)| *p == k) {
             let q = Query {
                 hide_hidden_system: !hidden,
-                excluded_paths: excluded
-                    .iter()
-                    .map(|p| seek_engine::paths::internal(p))
-                    .collect(),
+                excluded_paths: relevant_exclusions(folder, excluded),
                 ..Default::default()
             };
             return Some(
@@ -253,8 +339,9 @@ impl Cache {
                     .map(|rows| {
                         rows.iter()
                             .filter(|r| {
-                                q.kind_ok(r.kind)
-                                    && q.path_allowed(&seek_engine::paths::internal(&r.path))
+                                q.kind_ok(r.file.kind)
+                                    && (q.excluded_paths.is_empty()
+                                        || q.path_allowed(&seek_engine::paths::internal(&r.file.path)))
                             })
                             .cloned()
                             .collect()
@@ -262,7 +349,7 @@ impl Cache {
                     .map_err(Clone::clone),
             );
         }
-        self.refresh(folder);
+        self.revalidate(folder);
         None
     }
 }
@@ -310,6 +397,56 @@ mod tests {
         assert!(cache.queued.is_empty());
     }
     #[test]
+    fn a_folder_is_read_once_at_startup_and_the_shown_one_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shown = tmp.path().join("Shown");
+        std::fs::create_dir(&shown).unwrap();
+        for i in 0..40 {
+            std::fs::write(shown.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = Cache::new(tx);
+        // Read elsewhere at start-up: asking for it, or opening a view of it,
+        // waits for that read rather than starting another.
+        cache.expect(&shown);
+        assert!(cache.get(&shown, true, &[]).is_none());
+        cache.revalidate(&shown);
+        cache.seed(shown.clone(), read(&shown), &[]);
+        assert_eq!(cache.get(&shown, true, &[]).unwrap().unwrap().len(), 40);
+        assert!(rx.try_recv().is_err(), "the start-up folder was read again");
+        // A read already running is fresh enough for a view that opens now.
+        cache.revalidate(&shown);
+        cache.revalidate(&shown);
+        receive(&mut cache, &rx);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "a view opening during a read queued another"
+        );
+        // Other folders read after it never push the shown one out, however
+        // large it is.
+        let mut small = vec![];
+        for i in 0..9 {
+            let other = tmp.path().join(format!("Other{i}"));
+            std::fs::create_dir(&other).unwrap();
+            small.push(other);
+        }
+        let mut stuffed = read(&shown).unwrap();
+        while stuffed.len() < 40_000 {
+            stuffed.extend(stuffed.clone());
+        }
+        cache.next_revision += 1;
+        let revision = cache.next_revision;
+        cache.revisions.insert(key(&shown), revision);
+        cache.finish(shown.clone(), revision, Ok(stuffed));
+        assert!(cache.get(&shown, true, &[]).is_some());
+        for other in &small {
+            cache.refresh(other);
+            receive(&mut cache, &rx);
+        }
+        assert!(cache.get(&shown, true, &[]).is_some(), "the shown folder was evicted");
+        assert!(cache.entries.len() <= 8);
+    }
+    #[test]
     fn warm_folder_navigation_returns_cached_contents_without_waiting_for_refresh() {
         let tmp = tempfile::tempdir().unwrap();
         for i in 0..400 {
@@ -332,7 +469,7 @@ mod tests {
             timings.push(began.elapsed().as_secs_f64() * 1000.);
             assert_eq!(
                 rows.iter()
-                    .map(|r| r.path.file_name().unwrap().to_owned())
+                    .map(|r| r.file.path.file_name().unwrap().to_owned())
                     .collect::<std::collections::BTreeSet<_>>(),
                 expected
             );
@@ -369,7 +506,7 @@ mod tests {
         let rows = cache.get(&extended, true, &[]).unwrap().unwrap();
         assert_eq!(
             rows.iter()
-                .map(|r| r.path.file_name().unwrap().to_owned())
+                .map(|r| r.file.path.file_name().unwrap().to_owned())
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
@@ -483,7 +620,7 @@ pub fn live_search(folders: &[PathBuf], query: &Query) -> (Vec<Found>, bool) {
         }
     }
     if query.tokens.is_empty() {
-        found.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
+        found.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.as_os_str().cmp(b.path.as_os_str())));
     } else {
         found.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
     }

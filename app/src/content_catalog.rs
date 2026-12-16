@@ -376,7 +376,7 @@ pub fn search(
                             score: 0,
                         });
                         row.snippet = Some("Quick catalog match; awaiting complete scan".into());
-                        row.folder = row.folder.trim_start_matches(r"\\?\").to_owned();
+                        row.folder = row.folder.trim_start_matches(r"\\?\").into();
                         provisional.insert(key(path), row);
                     }
                 }

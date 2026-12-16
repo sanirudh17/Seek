@@ -1,0 +1,37 @@
+﻿[
+    {
+        "folder":  "Empty folder",
+        "median_ms":  277,
+        "runs_ms":  "277, 321, 188",
+        "memory_mb":  32,
+        "settled_mb":  30
+    },
+    {
+        "folder":  "1,000 files",
+        "median_ms":  212,
+        "runs_ms":  "227, 212, 196",
+        "memory_mb":  34,
+        "settled_mb":  35
+    },
+    {
+        "folder":  "10,000 files",
+        "median_ms":  213,
+        "runs_ms":  "235, 204, 213",
+        "memory_mb":  43,
+        "settled_mb":  39
+    },
+    {
+        "folder":  "100,000 files",
+        "median_ms":  283,
+        "runs_ms":  "317, 283, 253",
+        "memory_mb":  86,
+        "settled_mb":  82
+    },
+    {
+        "folder":  "2,000 pictures",
+        "median_ms":  203,
+        "runs_ms":  "229, 191, 203",
+        "memory_mb":  35,
+        "settled_mb":  35
+    }
+]

@@ -267,7 +267,7 @@ fn parse_record(id: u64, bytes: &[u8], kernel: bool) -> io::Result<Record> {
                 let wide: Vec<u16> = v
                     .get(66..66 + n * 2)
                     .ok_or_else(|| bad("filename bounds"))?
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 if wide.iter().any(|c| matches!(*c, 0 | 47 | 92)) {

@@ -1,6 +1,6 @@
 //! Settings > Glass and background, with a live preview, and the palette
 //! picker on the Appearance page.
-use super::settings_view::{card, control, section, segmented};
+use super::settings_view::{card, control, section, segmented, subheading};
 use super::*;
 use crate::appearance::{PALETTES, Palette, Preset};
 use crate::background::{Effect, Scope};
@@ -287,30 +287,43 @@ impl Seek {
                 .checked(on)
                 .accessibility_label(label)
         };
-        let pane_glass = switch(
-            "main-pane-glass",
-            "Glass in the file list",
-            prefs.main_pane_glass,
-        )
-        .on_change(cx.listener(|this, checked, window, cx| {
-            this.preferences.main_pane_glass = *checked;
-            this.save_preferences(window, cx);
-        }));
-        let grain = switch("glass-grain", "Grain", prefs.grain).on_change(cx.listener(
-            |this, checked, window, cx| {
-                this.preferences.grain = *checked;
+        // Where the glass reaches, as one choice: the file list and the
+        // controls used to be two switches whose combinations overlapped.
+        let reach_index = if prefs.main_pane_glass {
+            2
+        } else {
+            prefs.glass_controls as usize
+        };
+        let reach = segmented(
+            "glass-reach",
+            &["Sidebar and toolbar", "Also controls", "Everything"],
+            reach_index,
+            self.segment_motion.get("glass-reach").copied(),
+            self.motion_enabled,
+            p,
+            cx,
+            move |this, index, window, cx| {
+                this.slide_segment("glass-reach", reach_index, index);
+                this.preferences.glass_controls = index > 0;
+                this.preferences.main_pane_glass = index == 2;
                 this.save_preferences(window, cx);
             },
-        ));
-        let tint = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .gap_x_6()
-            .gap_y_3()
-            .child(self.opacity_choice("Hue", p, cx))
-            .child(self.opacity_choice("Saturation", p, cx))
-            .child(self.opacity_choice("Darkness", p, cx));
+        );
+        let grain = switch("glass-grain", "Grain", prefs.grain)
+            .on_change(cx.listener(|this, checked, window, cx| {
+                this.preferences.grain = *checked;
+                this.save_preferences(window, cx);
+            }));
+        let rows = |children: Vec<AnyElement>| div().w_full().flex().flex_col().gap_3().children(children);
+        let tint = rows(vec![
+            self.slider_row("Hue", "Hue", p, cx),
+            self.slider_row("Saturation", "Saturation", p, cx),
+            self.slider_row("Darkness", "Darkness", p, cx),
+        ]);
+        let opacity = rows(vec![
+            self.slider_row("Window opacity", "Window", p, cx),
+            self.slider_row("Sidebar opacity", "Sidebar", p, cx),
+        ]);
 
         let effect_index = Effect::ALL
             .iter()
@@ -396,14 +409,6 @@ impl Seek {
                 )),
             );
 
-        let subheading = |title: &'static str| {
-            div()
-                .mt_6()
-                .mb_3()
-                .text_size(crate::tokens::TEXT_TITLE)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title)
-        };
         section("Glass and background")
             .child(self.glass_preview(p))
             .child(card(
@@ -419,21 +424,15 @@ impl Seek {
                 p,
             ))
             .child(card(
-                "Window opacity",
-                "How much of the tint covers the desktop.",
-                self.opacity_choice("Window opacity", p, cx),
+                "Opacity",
+                "How much of the tint covers the desktop, and the extra tint behind the sidebar. Together they never cover more than 92%.",
+                opacity,
                 p,
             ))
             .child(card(
-                "Sidebar opacity",
-                "Extra tint behind the sidebar. Together with the window's, it never covers more than 92%.",
-                self.opacity_choice("Sidebar opacity", p, cx),
-                p,
-            ))
-            .child(card(
-                "Glass in the file list",
-                "Off gives the file list a solid reading surface.",
-                pane_glass,
+                "Glass on",
+                "Sidebar and toolbar: the file list stays a solid reading surface. Also controls: search, the toolbar groups, the open tab and the selected place are drawn as glass too. Everything: the file list as well.",
+                reach,
                 p,
             ))
             .child(card(
@@ -442,8 +441,13 @@ impl Seek {
                 blur,
                 p,
             ))
-            .child(card("Grain", "A fine noise over the window.", grain, p))
-            .child(subheading("Background"))
+            .child(card(
+                "Grain",
+                "A fine noise over the glass, like frosted glass.",
+                grain,
+                p,
+            ))
+            .child(subheading("Background", false))
             .child(card(
                 "Picture",
                 "A local PNG, JPEG, WebP, GIF or BMP, up to 16 MiB and 16 million pixels. Your file is never changed. Dark glass only.",

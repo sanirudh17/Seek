@@ -12,7 +12,7 @@ pub(super) struct NearCursor<T: Render> {
 
 /// Where the pointer sits inside the chip: over its leading icon, centred
 /// vertically on a 28 px chip.
-const HOLD: Point<Pixels> = Point {
+pub(super) const HOLD: Point<Pixels> = Point {
     x: px(10.),
     y: px(14.),
 };

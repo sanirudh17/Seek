@@ -36,6 +36,10 @@ mod drag_split;
 mod enlarged_preview;
 #[path = "glass_view.rs"]
 mod glass_view;
+#[path = "shelf.rs"]
+mod shelf;
+#[path = "layout_editor.rs"]
+mod layout_editor;
 #[path = "info_resize.rs"]
 mod info_resize;
 #[path = "icon_view_options.rs"]
@@ -88,6 +92,8 @@ mod duplicates_view;
 mod similar_view;
 #[path = "tabs.rs"]
 mod tabs;
+#[path = "pick.rs"]
+pub(crate) mod pick;
 #[path = "worktrees_view.rs"]
 mod worktrees_view;
 #[path = "text_reader.rs"]
@@ -195,13 +201,33 @@ fn keep_scroll_anchor(
         state.base_handle.set_offset(offset);
     }
 }
+impl Seek {
+    /// The grid line holding row `index`: in Photos each month starts a line.
+    pub(crate) fn grid_line(&self, index: usize) -> usize {
+        match &self.photo_lines {
+            Some((_, lines)) if self.view == View::Photos => lines.line_of(index),
+            _ => index / self.grid_columns.max(1),
+        }
+    }
+    /// The first row of grid line `line`.
+    fn grid_line_start(&self, line: usize) -> usize {
+        match &self.photo_lines {
+            Some((_, lines)) if self.view == View::Photos => lines.rows(line).start,
+            _ => line * self.grid_columns,
+        }
+    }
+}
+
 fn scroll_top(handle: &UniformListScrollHandle, row_height: Pixels) -> usize {
     let state = handle.0.borrow();
-    ((-state.base_handle.offset().y / row_height.max(px(1.))).max(0.)).floor() as usize
+    // (half a pixel of slack: a list scrolled to a row reads a hair short of
+    // it, which floored to the row before)
+    (((-state.base_handle.offset().y + px(0.5)) / row_height.max(px(1.))).max(0.)).floor() as usize
 }
 pub struct Startup {
     pub session: Result<Option<crate::pane_layout::Session>, String>,
-    pub initial_rows: Option<(PathBuf, Vec<Row>)>,
+    /// The restored folder's rows, read while the window was being made.
+    pub initial_rows: async_channel::Receiver<(PathBuf, Vec<Row>)>,
     pub backend: Backend,
     pub updates: async_channel::Receiver<Update>,
     pub remembered: crate::window_state::Remembered,
@@ -213,9 +239,14 @@ pub struct Startup {
     pub media_updates: async_channel::Receiver<media::Reply>,
     /// Folders to open in a new tab ("Open in Seek" from Explorer).
     pub open_requests: async_channel::Receiver<PathBuf>,
+    /// Other apps' Open and Save dialogs (their pipe, and whether Seek was
+    /// started for it).
+    pub pick_requests: async_channel::Receiver<(String, bool)>,
 }
 
 struct Rows {
+    /// The user sorted by a column header since the folder opened.
+    sort_touched: bool,
     empty_message: String,
     columns: Vec<Column>,
     layout_key: Option<(u32, bool, bool)>,
@@ -247,6 +278,15 @@ struct Rows {
     /// Folder currently playing its collapse exit animation before removing children.
     tree_collapsing: Option<(PathBuf, u64)>,
     tree_motion_gen: u64,
+    /// How each row stands against the other pane, while comparing.
+    compare: Arc<crate::compare::Marks>,
+    /// Photos view: only pictures and videos, newest first.
+    photos: bool,
+    /// Photos view: only this year, or this month of it.
+    pub(super) photo_period: Option<(i32, Option<u32>)>,
+    /// While another app's Open or Save dialog is open here: its chosen
+    /// file type ("*.txt;*.md"); other files are hidden, folders stay.
+    pub(super) pick_types: Option<String>,
 }
 impl Rows {
     fn refresh_media(&self) {
@@ -265,6 +305,26 @@ impl Rows {
         *self.visible.lock().unwrap() = keys;
         interface::request_media(&self.media, &self.visible, &self.extra, &self.cache);
     }
+    /// Whether this right-click shows Windows' menu: the setting, flipped
+    /// while Shift is held.
+    fn windows_menu(&self, window: &Window) -> bool {
+        self.preferences.windows_context_menu != window.modifiers().shift
+    }
+    /// The files a row's menu acts on: the selection if the row is in it.
+    fn menu_selection(&self, i: usize) -> Vec<PathBuf> {
+        let Some(row) = self.rows.get(i) else {
+            return vec![];
+        };
+        if self.selected_many.contains(&row.file.path) {
+            self.rows
+                .iter()
+                .filter(|row| self.selected_many.contains(&row.file.path))
+                .map(|row| row.file.path.clone())
+                .collect()
+        } else {
+            vec![row.file.path.clone()]
+        }
+    }
     fn sorted(&mut self) {
         let _profile = crate::metrics::span("sort_rows");
         let (rows, depths) = crate::tree::flatten(
@@ -273,10 +333,241 @@ impl Rows {
             &self.expanded,
             self.sort,
         );
+        if self.photos {
+            let mut media: Vec<Row> = self
+                .base_rows
+                .iter()
+                .filter(|row| is_photo(row))
+                .cloned()
+                .collect();
+            media.sort_by(|a, b| b.file.mtime.cmp(&a.file.mtime).then_with(|| a.name.cmp(&b.name)));
+            if let Some(period) = self.photo_period {
+                media.retain(|row| crate::photo_months::within(row.file.mtime, period));
+            }
+            self.depths = vec![0; media.len()];
+            self.rows = Arc::new(media);
+            return;
+        }
+        if let Some(spec) = &self.pick_types {
+            let (rows, depths): (Vec<Row>, Vec<usize>) = rows
+                .into_iter()
+                .zip(depths)
+                .filter(|(row, _)| {
+                    row.file.kind & 3 == seek_engine::walk::KIND_DIR
+                        || seek_dialog::proto::matches(spec, &row.name)
+                })
+                .unzip();
+            self.rows = Arc::new(rows);
+            self.depths = depths;
+            return;
+        }
         self.rows = Arc::new(rows);
         self.depths = depths;
     }
 }
+/// A picture or video: what the Photos view shows.
+pub(super) fn is_photo(row: &Row) -> bool {
+    row.file.kind & 3 != seek_engine::walk::KIND_DIR
+        && matches!(
+            crate::icons::kind(&row.file.path, false),
+            crate::icons::Kind::Image | crate::icons::Kind::Video
+        )
+}
+/// A small tag beside a name while panes are compared.
+fn compare_badge(mark: crate::compare::Mark, p: crate::appearance::Palette) -> AnyElement {
+    use crate::compare::Mark;
+    let (text, fill) = match mark {
+        Mark::OnlyHere => (p.accent, p.accent.opacity(0.16)),
+        Mark::Newer => (p.text, p.accent.opacity(0.10)),
+        Mark::Older | Mark::Differs => (p.muted, p.text.opacity(0.06)),
+    };
+    div()
+        .flex_none()
+        .px(px(6.))
+        .h(px(18.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .bg(fill)
+        .text_color(text)
+        .text_size(px(11.))
+        .line_height(px(18.))
+        .child(mark.label())
+        .into_any_element()
+}
+
+/// Rows a benchmark trace records: enough to check order, never 100,000.
+#[cfg(feature = "benchmarks")]
+const TRACE_ROWS: usize = 2_000;
+/// Most folders measured for one listing, and how long all of them may take.
+const FOLDER_SIZE_LIMIT: usize = 2_000;
+const FOLDER_SIZE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// A measured total is reused this long before the folder is measured again.
+const FOLDER_SIZE_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Fills folder rows' Size from measured totals (and their sort key).
+fn apply_folder_sizes(
+    rows: &mut [Row],
+    sizes: &std::collections::HashMap<PathBuf, (u64, Instant)>,
+) -> bool {
+    let mut changed = false;
+    for row in rows {
+        if row.file.kind & 3 == seek_engine::walk::KIND_DIR
+            && let Some((bytes, _)) = sizes.get(&row.file.path)
+            && (row.file.size != *bytes || row.size == "—")
+        {
+            row.file.size = *bytes;
+            row.size = crate::backend::size_text(*bytes);
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl Seek {
+    /// A folder's total size from the index: known from its listing, or
+    /// measured now in the background (the panel redraws when it is in).
+    pub(super) fn folder_total(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> Option<u64> {
+        if let Some((bytes, _)) = self.folder_sizes.get(path) {
+            return Some(*bytes);
+        }
+        if self.folder_total_pending.as_deref() == Some(path) {
+            return None;
+        }
+        let engine = crate::backend::ENGINE.get()?;
+        self.folder_total_pending = Some(path.to_path_buf());
+        let target = path.to_path_buf();
+        let measured = cx.background_spawn(async move {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            engine.subtree_bytes(&target, deadline, &cancel)
+        });
+        let path = path.to_path_buf();
+        self.folder_total_task = cx.spawn(async move |this, cx| {
+            let bytes = measured.await;
+            let _ = this.update(cx, |this, cx| {
+                this.folder_sizes.insert(path, (bytes, Instant::now()));
+                this.folder_total_pending = None;
+                cx.notify();
+            });
+        });
+        None
+    }
+    /// Measures the listed folders from the index, off the UI thread, and
+    /// fills their sizes in when done. Index totals count what is indexed:
+    /// excluded and inaccessible places are not in them.
+    fn measure_folders(&mut self, cx: &mut Context<Self>) {
+        if !self.preferences.folder_sizes || self.scope.is_none() {
+            return;
+        }
+        let Some(engine) = crate::backend::ENGINE.get() else {
+            return;
+        };
+        let now = Instant::now();
+        let wanted: Vec<PathBuf> = self
+            .table
+            .read(cx)
+            .delegate()
+            .base_rows
+            .iter()
+            .filter(|row| row.file.kind & 3 == seek_engine::walk::KIND_DIR)
+            .filter(|row| {
+                self.folder_sizes
+                    .get(&row.file.path)
+                    .is_none_or(|(_, at)| now.duration_since(*at) > FOLDER_SIZE_FRESH)
+            })
+            .take(FOLDER_SIZE_LIMIT)
+            .map(|row| row.file.path.clone())
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let measured = cx.background_spawn(async move {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let deadline = Instant::now() + FOLDER_SIZE_BUDGET;
+            let mut out = Vec::with_capacity(wanted.len());
+            for path in wanted {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let bytes = engine.subtree_bytes(&path, deadline, &cancel);
+                out.push((path, bytes));
+            }
+            out
+        });
+        self.folder_size_task = cx.spawn(async move |this, cx| {
+            let measured = measured.await;
+            let _ = this.update(cx, |this, cx| {
+                let at = Instant::now();
+                for (path, bytes) in measured {
+                    this.folder_sizes.insert(path, (bytes, at));
+                }
+                // A long session visits many folders: keep the cache bounded.
+                if this.folder_sizes.len() > 50_000 {
+                    this.folder_sizes
+                        .retain(|_, (_, when)| at.duration_since(*when) < FOLDER_SIZE_FRESH);
+                }
+                let sizes = &this.folder_sizes;
+                this.table.update(cx, |table, cx| {
+                    let data = table.delegate_mut();
+                    let mut rows = (*data.base_rows).clone();
+                    if apply_folder_sizes(&mut rows, sizes) {
+                        data.base_rows = Arc::new(rows);
+                        data.sorted();
+                        table.refresh(cx);
+                    }
+                });
+            });
+        });
+    }
+}
+
+/// A row highlight painted on whole device pixels: an optional fill and an
+/// optional one-device-pixel ring, rounded only on the free ends.
+fn crisp_highlight(
+    fill: Option<Hsla>,
+    ring: Option<Hsla>,
+    round_top: bool,
+    round_bottom: bool,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor();
+            let snapped = snap_to_device(bounds, scale);
+            let r = crate::tokens::RADIUS_ROW;
+            let corners = Corners {
+                top_left: if round_top { r } else { px(0.) },
+                top_right: if round_top { r } else { px(0.) },
+                bottom_left: if round_bottom { r } else { px(0.) },
+                bottom_right: if round_bottom { r } else { px(0.) },
+            };
+            let hairline = px(1. / scale);
+            window.paint_quad(quad(
+                snapped,
+                corners,
+                fill.unwrap_or(transparent_black()),
+                if ring.is_some() { hairline } else { px(0.) },
+                ring.unwrap_or(transparent_black()),
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Rounds a box's edges (not its size) to the device pixel grid, so top and
+/// bottom borders render with the same weight wherever the box lands.
+fn snap_to_device(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let edge = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+    let left = edge(bounds.left());
+    let top = edge(bounds.top());
+    let right = edge(bounds.right());
+    let bottom = edge(bounds.bottom());
+    Bounds::from_corners(point(left, top), point(right, bottom))
+}
+
 impl TableDelegate for Rows {
     fn render_tr(
         &mut self,
@@ -335,16 +626,21 @@ impl TableDelegate for Rows {
                     .right(px(4.))
                     .when(!join_up, |d| d.rounded_t(crate::tokens::RADIUS_ROW))
                     .when(!join_down, |d| d.rounded_b(crate::tokens::RADIUS_ROW))
-                    .bg(if chosen {
-                        p.accent.opacity(0.26)
-                    } else {
-                        rgba(0).into()
-                    })
-                    .when(caret && !chosen, |d| {
-                        d.border_1().border_color(p.muted.opacity(0.45))
-                    })
                     .when(!chosen, |d| {
                         d.group_hover("file-row", move |s| s.bg(p.hover))
+                    })
+                    // The fill and the caret's ring are painted on whole
+                    // device pixels: at 125% or 150% scaling, and after a
+                    // trackpad scroll leaves the list at a fractional offset,
+                    // a plain 1px border lands between pixels and one edge
+                    // smears into a thicker, brighter line than the other.
+                    .when(chosen || caret, |d| {
+                        d.child(crisp_highlight(
+                            chosen.then(|| p.accent.opacity(0.26)),
+                            (caret && !chosen).then(|| p.muted.opacity(0.45)),
+                            !join_up,
+                            !join_down,
+                        ))
                     }),
             )
             .on_drag(drag, |drag, offset, _, cx| {
@@ -442,6 +738,17 @@ impl TableDelegate for Rows {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui_component::menu::PopupMenu {
+        if self.windows_menu(window) {
+            let paths = self.menu_selection(i);
+            if !paths.is_empty() {
+                crate::shell_menu::show(
+                    crate::shell_menu::Target::Items(paths),
+                    window.modifiers().shift,
+                );
+            }
+            // Windows' menu is shown instead; no Seek menu opens behind it.
+            return menu.handled();
+        }
         daily::actions_menu_selection(
             daily::menu_style(menu, window),
             self.owner.clone(),
@@ -449,25 +756,8 @@ impl TableDelegate for Rows {
             self.rows
                 .get(i)
                 .is_some_and(|row| row.file.kind & 3 == seek_engine::walk::KIND_DIR),
-            Some(
-                if self
-                    .rows
-                    .get(i)
-                    .is_some_and(|row| self.selected_many.contains(&row.file.path))
-                {
-                    self.rows
-                        .iter()
-                        .filter(|row| self.selected_many.contains(&row.file.path))
-                        .map(|row| row.file.path.clone())
-                        .collect()
-                } else {
-                    self.rows
-                        .get(i)
-                        .map(|row| row.file.path.clone())
-                        .into_iter()
-                        .collect()
-                },
-            ),
+            Some(self.menu_selection(i)),
+            window,
             cx,
         )
     }
@@ -485,7 +775,7 @@ impl TableDelegate for Rows {
         else {
             return menu;
         };
-        daily::background_menu(daily::menu_style(menu, window), self.owner.clone(), state)
+        daily::background_menu(daily::menu_style(menu, window), self.owner.clone(), state, window, cx)
     }
     fn columns_count(&self, _: &App) -> usize {
         self.columns.len() - usize::from(self.query.trim().is_empty() && !self.content)
@@ -508,6 +798,7 @@ impl TableDelegate for Rows {
         cx: &mut Context<TableState<Self>>,
     ) {
         self.sort = (direction != ColumnSort::Default).then_some((column, direction));
+        self.sort_touched = true;
         self.sorted();
         self.refresh_media();
         let selected = self
@@ -600,18 +891,29 @@ impl TableDelegate for Rows {
                     &self.cache,
                     interface::thumbnail_allowed(row, &self.preferences),
                 ))
-                .child(StyledText::new(row.name.clone()).with_highlights(
-                    row.highlights.iter().cloned().map(|range| {
-                        (
-                            range,
-                            HighlightStyle {
-                                font_weight: Some(FontWeight::SEMIBOLD),
-                                ..Default::default()
-                            },
-                        )
-                    }),
-                ))
-                .children(interface::cloud_badge(row, p));
+                // A long name ends in an ellipsis, a gap short of the next
+                // column, instead of being cut mid-letter against it.
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .pr_2()
+                        .child(StyledText::new(row.name.clone()).with_highlights(
+                            row.highlights.iter().cloned().map(|range| {
+                                (
+                                    range,
+                                    HighlightStyle {
+                                        font_weight: Some(FontWeight::SEMIBOLD),
+                                        ..Default::default()
+                                    },
+                                )
+                            }),
+                        )),
+                )
+                .children(interface::cloud_badge(row, p))
+                .children(self.compare.get(&row.file.path).map(|mark| compare_badge(*mark, p)));
             if let Some(generation) = collapse_anim {
                 cell.with_animation(
                     SharedString::from(format!(
@@ -670,10 +972,10 @@ impl TableDelegate for Rows {
                                 format!("{first} (+{additional} lines in information panel)")
                             }
                         })
-                        .unwrap_or_else(|| row.modified.clone()),
+                        .unwrap_or_else(|| row.modified.to_string()),
                     2 => row.size.clone(),
-                    3 => row.kind.clone(),
-                    _ => row.folder.clone(),
+                    3 => row.kind.to_string(),
+                    _ => row.folder.to_string(),
                 })
                 .into_any_element()
         }
@@ -764,6 +1066,11 @@ impl Rows {
             tree_motion: None,
             tree_collapsing: None,
             tree_motion_gen: 0,
+            compare: Default::default(),
+            photos: false,
+            photo_period: None,
+            pick_types: None,
+            sort_touched: false,
         }
     }
 }
@@ -817,6 +1124,20 @@ pub struct Seek {
     layout_dirty: bool,
     /// Tab insertion slot under the pointer while a tab is dragged.
     tab_drop: Option<(crate::pane_layout::PaneId, usize)>,
+    /// Where the dragged tab's landing gap was before, closing as the new
+    /// one opens; a count to key their animations; when it moved.
+    tab_drop_from: Option<(crate::pane_layout::PaneId, usize)>,
+    tab_drop_moves: usize,
+    tab_drop_at: Instant,
+    /// The tab being dragged, shown faded while it is carried.
+    tab_dragged: Option<usize>,
+    /// Keys the carried tab's slot closing, once per drag.
+    tab_lift: usize,
+    /// Where each tab was last drawn (by tab id), for the open tab's
+    /// highlight to slide from the tab it leaves.
+    tab_rects: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, Bounds<Pixels>>>>,
+    tab_slide_from: Option<Bounds<Pixels>>,
+    tab_shown: Option<usize>,
     split_preview: Option<drag_split::SplitPreview>,
     /// The document pane holding focus during this layout pass, if any.
     focused_doc_now: Option<crate::pane_layout::PaneId>,
@@ -847,6 +1168,43 @@ pub struct Seek {
     session_store: Option<crate::pane_session::Store>,
     tabs: Vec<tabs::Tab>,
     active_tab: usize,
+    /// Folder totals from the index, with when they were measured.
+    folder_sizes: std::collections::HashMap<PathBuf, (u64, Instant)>,
+    folder_size_task: Task<()>,
+    /// The folder whose total the information panel is waiting for.
+    folder_total_pending: Option<PathBuf>,
+    /// Another app's Open or Save dialog, shown here (pick.rs).
+    pick: Option<pick::Session>,
+    /// Photos' timeline: where its marker last rested (a fraction of the
+    /// timeline's height), where the current slide started and its generation.
+    photo_rail_pill: std::cell::Cell<(f32, f32, usize)>,
+    /// The timeline's bounds as last laid out (pointer to month) and the
+    /// month under the pointer.
+    photo_scrub_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    photo_scrub_hover: std::cell::Cell<Option<usize>>,
+    /// The Photos grid's lines, by (months, columns, rows).
+    photo_lines: Option<((usize, usize, usize), Arc<crate::photo_months::Lines>)>,
+    /// A two-finger touchpad swipe in progress (back and forward).
+    swipe: crate::swipe::Swipe,
+    swipe_fade: Task<()>,
+    /// Each timeline month's first row.
+    photo_scrub_firsts: std::cell::RefCell<std::rc::Rc<[usize]>>,
+    /// The month last picked in Photos' rail (its first row), and whether
+    /// the list has been at its end since.
+    photo_rail_choice: std::cell::Cell<Option<usize>>,
+    photo_rail_choice_left: std::cell::Cell<bool>,
+    folder_total_task: Task<()>,
+    /// Panes compare their folders; the rows last compared, by identity.
+    compare_panes: bool,
+    /// Split panes browse together: opening a subfolder or going up in the
+    /// focused pane does the same in the other one.
+    pub(super) browse_together: bool,
+    /// Files gathered on the shelf, for one move or copy.
+    pub(super) shelf: Vec<PathBuf>,
+    /// The shelf's last shown state (a drop zone during a drag, a card with
+    /// items, or nothing) and when it changed, so it eases in and out.
+    shelf_shown: std::cell::Cell<shelf::Shown>,
+    compared: Option<(usize, usize, crate::pane_layout::PaneId, crate::pane_layout::PaneId)>,
     next_tab_id: usize,
     restoring_input: Option<String>,
     pending_tab_restore: Option<tabs::Tab>,
@@ -992,6 +1350,12 @@ pub struct Seek {
     document_pages: Option<u32>,
     document: Option<Result<crate::document_preview::Preview, String>>,
     document_images_to_drop: Vec<Arc<RenderImage>>,
+    /// Images queued last frame, freed once every cached view has redrawn.
+    images_freed_after_refresh: Vec<Arc<RenderImage>>,
+    /// The Photos view's months, for the rows they were counted from.
+    photo_months: Option<(usize, Arc<Vec<crate::photo_months::Month>>)>,
+    /// Quit Seek was chosen: close for real even when kept running.
+    quitting: bool,
     sort_open: bool,
     /// Browse-mode column sort saved while a search query is active, so search
     /// results always start in relevance order and clearing restores browsing order.
@@ -1059,7 +1423,19 @@ impl Seek {
             media,
             media_updates,
             open_requests,
+            pick_requests,
         } = startup;
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok((pipe, started_for_it)) = pick_requests.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.begin_pick(pipe, started_for_it, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(target) = open_requests.recv().await {
                 if this
@@ -1090,13 +1466,24 @@ impl Seek {
         .detach();
         crate::metrics::phase("shell_constructing");
         let owner = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |this, cx| {
                     if this.text_reader_blocks_navigation(cx) || this.documents_block_close(cx) {
                         return false;
                     }
                     this.remember_session(cx);
+                    // Closing the window while another app waits on its
+                    // dialog cancels the dialog.
+                    if this.pick.is_some() && !this.quitting {
+                        this.cancel_pick(window, cx);
+                        return false;
+                    }
+                    if this.preferences.keep_running && !this.quitting {
+                        // Stay running: the next launch shows this window.
+                        crate::instance::hide(window);
+                        return false;
+                    }
                     true
                 })
                 .unwrap_or(true)
@@ -1360,12 +1747,12 @@ impl Seek {
         .detach();
         cx.spawn_in(window, async move |this,cx| {
             while let Ok(reply)=document_replies.recv().await {
-                if this.update_in(cx,|this,window,cx| {
+                if this.update_in(cx,|this,_,cx| {
                     if !this.documents.accepts(&reply) {return;}
                     this.preview_watchdog=Task::ready(());
                     #[cfg(feature="benchmarks")]
                     crate::metrics::interaction("document_preview",serde_json::json!({"name":reply.key.file.path.file_name().map(|n|n.to_string_lossy()),"page":reply.key.page,"elapsed_ms":reply.elapsed_ms,"success":reply.result.is_ok(),"source":reply.result.as_ref().ok().map(|p|&p.info.source),"pages":reply.result.as_ref().ok().map(|p|p.info.pages),"dimensions":reply.result.as_ref().ok().map(|p|(p.info.width,p.info.height)),"sheet_rows":reply.result.as_ref().ok().and_then(|p|p.info.sheet.as_ref().map(|s|s.rows.len()))}));
-                    if let Some(Ok(old))=this.document.take() && let Some(image)=old.image {let _=window.drop_image(image);}
+                    if let Some(Ok(old))=this.document.take() && let Some(image)=old.image {this.document_images_to_drop.push(image);}
                     if let Ok(preview)=&reply.result {this.document_pages=(preview.info.pages>0).then_some(preview.info.pages);}
                     this.document=Some(reply.result);cx.notify();
                 }).is_err(){break;}
@@ -1374,7 +1761,7 @@ impl Seek {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(reply) = media_updates.recv().await {
                 if this
-                    .update_in(cx, |this, window, cx| {
+                    .update_in(cx, |this, _, cx| {
                         if !this.media.accepts(&reply.key, reply.epoch) {
                             return;
                         }
@@ -1383,9 +1770,8 @@ impl Seek {
                         let removed = this.cache.lock().unwrap().insert(reply.key, reply.value);
                         #[cfg(feature="benchmarks")]
                         crate::metrics::interaction("preview_cache",serde_json::json!({"stats":this.cache.lock().unwrap().stats()}));
-                        for image in removed {
-                            let _ = window.drop_image(image);
-                        }
+                        // Freed after the lists redraw; see Seek::render.
+                        this.document_images_to_drop.extend(removed);
                         this.table.update(cx, |_, cx| cx.notify());
                         cx.notify();
                     })
@@ -1477,6 +1863,14 @@ impl Seek {
             zoom_motion: None,
             layout_dirty: false,
             tab_drop: None,
+            tab_drop_from: None,
+            tab_drop_moves: 0,
+            tab_drop_at: Instant::now(),
+            tab_dragged: None,
+            tab_lift: 0,
+            tab_rects: Default::default(),
+            tab_slide_from: None,
+            tab_shown: None,
             split_preview: None,
             focused_doc_now: None,
             segment_motion: Default::default(),
@@ -1500,6 +1894,25 @@ impl Seek {
             session_store: None,
             tabs: vec![tabs::Tab::initial(preferences.default_view)],
             active_tab: 0,
+            folder_sizes: Default::default(),
+            folder_size_task: Task::ready(()),
+            folder_total_pending: None,
+            pick: None,
+            photo_rail_pill: std::cell::Cell::new((-1., -1., 0)),
+            photo_scrub_bounds: Default::default(),
+            photo_scrub_hover: std::cell::Cell::new(None),
+            photo_lines: None,
+            swipe: Default::default(),
+            swipe_fade: Task::ready(()),
+            photo_scrub_firsts: std::cell::RefCell::new(std::rc::Rc::from(Vec::new())),
+            photo_rail_choice: std::cell::Cell::new(None),
+            photo_rail_choice_left: std::cell::Cell::new(false),
+            folder_total_task: Task::ready(()),
+            compare_panes: false,
+            browse_together: false,
+            shelf: vec![],
+            shelf_shown: std::cell::Cell::new(shelf::Shown::default()),
+            compared: None,
             next_tab_id: 3,
             restoring_input: None,
             pending_tab_restore: None,
@@ -1622,6 +2035,9 @@ impl Seek {
             document_pages: None,
             document: None,
             document_images_to_drop: vec![],
+            images_freed_after_refresh: vec![],
+            photo_months: None,
+            quitting: false,
             sort_open: false,
             browse_sort: None,
             grid_scroll: UniformListScrollHandle::new(),
@@ -1671,7 +2087,9 @@ impl Seek {
                 // one pane; the layout is still remembered for turning it on.
                 let restored = saved
                     .filter(|_| this.preferences.restore_layout)
-                    .map(|saved| this.restore_saved_tabs(saved, initial_rows, window, cx))
+                    .map(|saved| {
+                        this.restore_saved_tabs(saved, initial_rows.try_recv().ok(), window, cx)
+                    })
                     .transpose();
                 match restored {
                     Ok(applied) => {
@@ -1688,6 +2106,32 @@ impl Seek {
         }
         if !restored_tabs {
             this.submit(cx);
+        } else {
+            // A large folder may still be read when the window is ready:
+            // show its rows as soon as they are, unless the backend's came first.
+            if this.table.read(cx).delegate().base_rows.is_empty() {
+                cx.spawn(async move |this, cx| {
+                    if let Ok((folder, rows)) = initial_rows.recv().await {
+                        let _ = this.update(cx, |this, cx| this.show_initial_rows(folder, rows, cx));
+                    }
+                })
+                .detach();
+            }
+            // Safety net for restored sessions: icons, thumbnails and late
+            // listings stream in during the first seconds, which is when a
+            // stale replayed list was seen. Redraw every view from scratch
+            // once things have settled; it costs one frame.
+            cx.spawn_in(window, async move |_, cx| {
+                for secs in [2, 5] {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(secs))
+                        .await;
+                    if cx.update(|window, _| window.refresh()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         this.refresh_background(cx);
         this.refresh_places(cx);
@@ -1729,6 +2173,13 @@ impl Seek {
         }
         this.start_live_folders(cx);
         this
+    }
+    /// Exit Seek, even when it is set to keep running in the background.
+    /// Closing the last window saves the index and exits (main.rs).
+    pub(super) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quitting = true;
+        self.remember_session(cx);
+        window.remove_window();
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
         self.remember_session(cx);
@@ -1810,9 +2261,62 @@ impl Seek {
             .update(cx, |input, cx| input.decorate_existing_text(content, cx));
         let _ = window;
     }
+    /// The restored folder's rows from the start-up read, when they arrive
+    /// after the window: shown if the view is still that folder and empty.
+    fn show_initial_rows(&mut self, folder: PathBuf, rows: Vec<Row>, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        if self.scope.as_ref() != Some(&folder)
+            || !text.trim().is_empty()
+            || self.content_mode
+            || self.largest.is_some()
+            || !self.table.read(cx).delegate().base_rows.is_empty()
+        {
+            return;
+        }
+        crate::metrics::interaction("restored_rows", serde_json::json!({"rows": rows.len()}));
+        let message = if rows.is_empty() {
+            "This folder has no visible items."
+        } else {
+            "Folder contents"
+        };
+        self.table.update(cx, |table, cx| {
+            let data = table.delegate_mut();
+            data.base_rows = Arc::new(rows);
+            data.empty_message = message.into();
+            data.query = text.clone();
+            data.content = false;
+            data.sorted();
+            table.refresh(cx);
+        });
+        self.applied_view = Some((
+            text,
+            self.scope.clone(),
+            self.show_hidden,
+            self.preferences.exclusions.clone(),
+            self.largest,
+            self.content_mode,
+        ));
+        self.restore_tab_viewport(cx);
+        self.measure_folders(cx);
+        cx.notify();
+    }
     fn apply(&mut self, update: Update, _window: &mut Window, cx: &mut Context<Self>) {
         let _profile = crate::metrics::span("apply_results");
         if update.generation != self.backend.generation.load(Ordering::Relaxed) {
+            return;
+        }
+        // Rows for another folder, query or mode never replace this view's.
+        if let Some(view) = &update.view
+            && !view.matches(
+                self.scope.as_deref(),
+                self.input.read(cx).value().as_str(),
+                self.content_mode,
+            )
+        {
+            crate::metrics::interaction(
+                "rejected_rows",
+                serde_json::json!({"for": view.scope, "shown": self.scope, "rows": update.rows.len()}),
+            );
             return;
         }
         if self.message.as_deref() == Some("Rebuilding the current indexed locations…")
@@ -1824,24 +2328,34 @@ impl Seek {
         self.status = update.status;
         // Fetch the icons of file types these rows bring, once per type, so
         // they appear with the rows instead of file by file while scrolling.
-        let types = crate::icons::unfetched_types(
-            update
-                .rows
-                .iter()
-                .chain(update.children.values().flatten())
-                .map(|row| (row.file.path.as_path(), row.file.kind & 3 == seek_engine::walk::KIND_DIR)),
-        );
-        if !types.is_empty() {
-            let job = cx.background_executor().spawn(async move { crate::icons::fetch_types(types) });
-            cx.spawn(async move |this, cx| {
-                job.await;
+        // Looking through 100,000 rows for their types is done off this thread.
+        let scanned: Vec<Row> = update
+            .rows
+            .iter()
+            .chain(update.children.values().flatten())
+            .cloned()
+            .collect();
+        let job = cx.background_executor().spawn(async move {
+            let types = crate::icons::unfetched_types(
+                scanned
+                    .iter()
+                    .map(|row| (row.file.path.as_path(), row.file.kind & 3 == seek_engine::walk::KIND_DIR)),
+            );
+            let fetched = !types.is_empty();
+            if fetched {
+                crate::icons::fetch_types(types);
+            }
+            fetched
+        });
+        cx.spawn(async move |this, cx| {
+            if job.await {
                 let _ = this.update(cx, |this, cx| {
                     this.table.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 });
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
         // Progress-only replies do not replace rows or their matching page count.
         if !update.progress_only {
             self.all_total = update.all_total;
@@ -1908,7 +2422,7 @@ impl Seek {
         if epoch_changed {
             self.media.force();
         }
-        let selected = self.selected(cx).map(|row| row.file.path);
+        let selected = self.selected(cx).map(|row| row.file.path.clone());
         let grid_height =
             interface::grid_row_height(self.view, self.icon_view_for(self.pane_identity));
         let grid_top = scroll_top(&self.grid_scroll, grid_height);
@@ -1918,7 +2432,7 @@ impl Seek {
                     .read(cx)
                     .delegate()
                     .rows
-                    .get(grid_top * self.grid_columns)
+                    .get(self.grid_line_start(grid_top))
                     .map(|r| r.file.path.clone())
             })
             .flatten();
@@ -1950,7 +2464,11 @@ impl Seek {
                 .message
                 .clone()
                 .unwrap_or_else(|| "No matching files".into());
-            table.delegate_mut().base_rows = Arc::new(update.rows);
+            let mut rows = update.rows;
+            if self.preferences.folder_sizes {
+                apply_folder_sizes(&mut rows, &self.folder_sizes);
+            }
+            table.delegate_mut().base_rows = Arc::new(rows);
             table.delegate_mut().children = update.children;
             table.delegate_mut().query = text;
             table.delegate_mut().content = self.content_mode;
@@ -2022,10 +2540,7 @@ impl Seek {
         });
         if let Some(index) = revealed_index {
             self.pending_reveal_path = None;
-            self.grid_scroll.scroll_to_item(
-                index / self.grid_columns.max(1),
-                ScrollStrategy::Center,
-            );
+            self.grid_scroll.scroll_to_item(self.grid_line(index), ScrollStrategy::Center);
         } else {
             if pending_reveal.is_some()
                 && update.message.is_none()
@@ -2045,7 +2560,7 @@ impl Seek {
                 keep_scroll_anchor(
                     &self.grid_scroll,
                     grid_top,
-                    index / self.grid_columns,
+                    self.grid_line(index),
                     grid_height,
                 );
             }
@@ -2055,10 +2570,11 @@ impl Seek {
         }
         self.restore_tab_viewport(cx);
         self.refresh_preview(cx);
+        self.measure_folders(cx);
         #[cfg(feature = "benchmarks")]
         crate::metrics::interaction(
             "tree_rows",
-            serde_json::json!({"rows":self.table.read(cx).delegate().rows.iter().map(|r|&r.name).collect::<Vec<_>>(),"depths":self.table.read(cx).delegate().depths,"expanded":self.table.read(cx).delegate().expanded.len()}),
+            serde_json::json!({"rows":self.table.read(cx).delegate().rows.iter().take(TRACE_ROWS).map(|r|&r.name).collect::<Vec<_>>(),"depths":self.table.read(cx).delegate().depths.iter().take(TRACE_ROWS).collect::<Vec<_>>(),"total":self.table.read(cx).delegate().rows.len(),"expanded":self.table.read(cx).delegate().expanded.len()}),
         );
         cx.notify();
     }
@@ -2078,11 +2594,17 @@ impl Seek {
             .selected(cx)
             .or_else(|| self.table.read(cx).delegate().rows.first().cloned());
         if let Some(row) = row {
-            let path = row.file.path;
+            let path = row.file.path.clone();
             let zip_file = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-            if !reveal && (row.file.kind & 3 == seek_engine::walk::KIND_DIR || zip_file) {
+            if !reveal
+                && row.file.kind & 3 != seek_engine::walk::KIND_DIR
+                && !zip_file
+                && self.pick_opened(&path, window, cx)
+            {
+                // Another app's dialog took the file.
+            } else if !reveal && (row.file.kind & 3 == seek_engine::walk::KIND_DIR || zip_file) {
                 // ZIP files open like folders, read-only.
                 self.scope_to(Some(path), window, cx);
             } else if let Some((zip, _)) = crate::archive::split(&path).filter(|(_, i)| !i.is_empty()) {
@@ -2135,12 +2657,74 @@ impl Seek {
             self.history_position = self.history.len() - 1;
         }
     }
+    /// Keep the open folder's view and sort, after the user changed either.
+    pub(super) fn remember_folder_look(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, _| t.delegate_mut().sort_touched = false);
+        self.record_folder_look(cx);
+    }
+    fn record_folder_look(&mut self, cx: &mut Context<Self>) {
+        if !self.preferences.remember_folder_looks
+            || self.content_mode
+            || self.largest.is_some()
+            || !self.input.read(cx).value().trim().is_empty()
+        {
+            return;
+        }
+        let Some(folder) = self.scope.clone() else {
+            return;
+        };
+        let sort = self
+            .table
+            .read(cx)
+            .delegate()
+            .sort
+            .map(|(column, direction)| (column, direction == ColumnSort::Descending));
+        if crate::folder_looks::record(&mut self.preferences.folder_looks, &folder, self.view, sort) {
+            self.store.save(&self.preferences);
+        }
+    }
+    /// Before leaving a folder: keep a header sort the user chose in it.
+    fn keep_touched_sort(&mut self, cx: &mut Context<Self>) {
+        let touched = self
+            .table
+            .update(cx, |t, _| std::mem::take(&mut t.delegate_mut().sort_touched));
+        if touched {
+            self.record_folder_look(cx);
+        }
+    }
+    /// After entering a folder: its remembered view and sort, if any.
+    fn restore_folder_look(&mut self, cx: &mut Context<Self>) {
+        if !self.preferences.remember_folder_looks {
+            return;
+        }
+        let Some(look) = self
+            .scope
+            .as_deref()
+            .and_then(|folder| crate::folder_looks::find(&self.preferences.folder_looks, folder))
+            .cloned()
+        else {
+            return;
+        };
+        self.view = look.view;
+        let sort = look.sort.map(|(column, descending)| {
+            (column, if descending { ColumnSort::Descending } else { ColumnSort::Ascending })
+        });
+        self.set_table_sort(sort, cx);
+        self.table.update(cx, |t, _| t.delegate_mut().sort_touched = false);
+    }
     fn scope_to(&mut self, scope: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_touched_sort(cx);
+        let from = self.scope.clone();
+        self.follow_in_other_pane(from.as_deref(), scope.as_deref(), cx);
         if self.scope != scope || self.storage_page.is_some() || self.worktrees_page.is_some() {
             self.view_motion = self.view_motion.wrapping_add(1);
         }
         self.close_storage();
         self.close_worktrees();
+        // A Photos date filter belongs to the folder it was chosen in.
+        if self.scope != scope {
+            self.table.update(cx, |table, _| table.delegate_mut().photo_period = None);
+        }
         // Keep the current search as a history entry before clearing it.
         self.remember(cx);
         self.all_offset = 0;
@@ -2164,6 +2748,7 @@ impl Seek {
             table.refresh(cx);
         });
         self.scope = scope;
+        self.restore_folder_look(cx);
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.submit(cx);
@@ -2216,10 +2801,7 @@ impl Seek {
             });
             if let Some(index) = found {
                 self.pending_reveal_path = None;
-                self.grid_scroll.scroll_to_item(
-                    index / self.grid_columns.max(1),
-                    ScrollStrategy::Center,
-                );
+                self.grid_scroll.scroll_to_item(self.grid_line(index), ScrollStrategy::Center);
                 self.table.read(cx).focus_handle(cx).focus(window, cx);
                 self.refresh_preview(cx);
                 cx.notify();
@@ -2326,6 +2908,7 @@ impl Seek {
         if direction < 0 && self.close_tool_pages(window, cx) {
             return;
         }
+        self.keep_touched_sort(cx);
         self.close_storage();
         self.close_worktrees();
         self.history_position = self
@@ -2338,6 +2921,9 @@ impl Seek {
             table.delegate_mut().children.clear();
         });
         self.scope = scope;
+        if text.trim().is_empty() {
+            self.restore_folder_look(cx);
+        }
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.submit(cx);
@@ -2844,6 +3430,12 @@ impl Seek {
         }
         let modifiers = event.keystroke.modifiers;
         if modifiers.alt && !modifiers.control && !modifiers.shift {
+            // Properties, as in Explorer.
+            if key == "enter" && self.selected(cx).is_some() {
+                self.file_action(daily::Action::Properties, None, window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if key == "0" {
                 self.scope_to(None, window, cx);
                 cx.stop_propagation();
@@ -2899,7 +3491,7 @@ impl Seek {
             let folder = self
                 .selected(cx)
                 .filter(|r| r.file.kind & 3 == seek_engine::walk::KIND_DIR)
-                .map(|r| r.file.path);
+                .map(|r| r.file.path.clone());
             self.new_tab(folder, window, cx);
             cx.stop_propagation();
             return;
@@ -3022,7 +3614,7 @@ impl Seek {
                     });
                     if self.view != View::List {
                         self.grid_scroll
-                            .scroll_to_item(next / self.grid_columns, ScrollStrategy::Center);
+                            .scroll_to_item(self.grid_line(next), ScrollStrategy::Center);
                     }
                     self.refresh_preview(cx);
                     cx.notify();
@@ -3073,12 +3665,13 @@ impl Seek {
                 self.toggle_icon_options(window, cx);
                 cx.stop_propagation();
             }
-            "1" | "2" | "3" | "4" if modifiers.control => {
+            "1" | "2" | "3" | "4" | "5" if modifiers.control => {
                 self.set_view(
                     match key {
                         "1" => View::List,
                         "2" => View::Icons,
                         "3" => View::Gallery,
+                        "5" => View::Photos,
                         _ => View::Columns,
                     },
                     cx,
@@ -3097,7 +3690,7 @@ impl Seek {
                 if let Some(row) = self.selected(cx)
                     && row.file.kind & 3 == seek_engine::walk::KIND_DIR
                 {
-                    self.expand_folder(row.file.path, key == "right", cx);
+                    self.expand_folder(row.file.path.clone(), key == "right", cx);
                     cx.stop_propagation();
                 }
             }
@@ -3232,5 +3825,161 @@ mod viewport_tests {
             reveal_match_index(&rows, Path::new(r"C:\Users\Demo\Missing.txt")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod crisp_tests {
+    use super::{apply_folder_sizes, snap_to_device};
+    #[test]
+    fn measured_folders_show_their_size_and_files_keep_theirs() {
+        let row = |path: &str, kind: u8, size: u64| {
+            crate::backend::Row::new(seek_engine::Found {
+                path: path.into(),
+                kind,
+                size,
+                mtime: 0,
+                score: 0,
+            })
+        };
+        let mut rows = vec![
+            row(r"C:\a\Photos", seek_engine::walk::KIND_DIR, 0),
+            row(r"C:\a\Other", seek_engine::walk::KIND_DIR, 0),
+            row(r"C:\a\note.txt", seek_engine::walk::KIND_FILE, 10),
+        ];
+        let mut sizes = std::collections::HashMap::new();
+        sizes.insert(r"C:\a\Photos".into(), (3 * 1024 * 1024u64, std::time::Instant::now()));
+        sizes.insert(r"C:\a\note.txt".into(), (999u64, std::time::Instant::now()));
+        assert!(apply_folder_sizes(&mut rows, &sizes));
+        assert_eq!(rows[0].size, "3.0 MB");
+        assert_eq!(rows[0].file.size, 3 * 1024 * 1024);
+        assert_eq!(rows[1].size, "—", "unmeasured folders stay blank");
+        assert_eq!(rows[2].file.size, 10, "files keep their own size");
+        assert!(!apply_folder_sizes(&mut rows, &sizes), "nothing changes twice");
+    }
+    use gpui::{Bounds, point, px, size};
+    #[test]
+    fn highlight_edges_land_on_whole_device_pixels_at_any_scale_and_scroll() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            for offset in [0.0f32, 0.13, 0.4, 0.5, 0.77, 12.31] {
+                let b = Bounds::new(point(px(4.), px(1. + offset)), size(px(600.), px(28.)));
+                let s = snap_to_device(b, scale);
+                for edge in [s.top(), s.bottom(), s.left(), s.right()] {
+                    let device = f32::from(edge) * scale;
+                    assert!((device - device.round()).abs() < 1e-3, "{scale} {offset}");
+                }
+                // Snapping moves each edge by at most half a device pixel.
+                assert!((f32::from(s.top()) - f32::from(b.top())).abs() <= 0.5 / scale + 1e-4);
+                assert!((f32::from(s.bottom()) - f32::from(b.bottom())).abs() <= 0.5 / scale + 1e-4);
+            }
+        }
+    }
+}
+
+impl Seek {
+    /// Toggles comparing the focused pane with the next one.
+    pub(super) fn toggle_compare(&mut self, cx: &mut Context<Self>) {
+        self.compare_panes = !self.compare_panes && self.split_mode();
+        self.compared = None;
+        if !self.compare_panes {
+            self.clear_compare(cx);
+            self.message = Some("Stopped comparing panes".into());
+        }
+        cx.notify();
+    }
+    fn clear_compare(&mut self, cx: &mut Context<Self>) {
+        let tables = std::iter::once(self.table.clone())
+            .chain(self.panes.iter().map(|slot| slot.table.clone()));
+        for table in tables {
+            table.update(cx, |table, cx| {
+                if !table.delegate().compare.is_empty() {
+                    table.delegate_mut().compare = Default::default();
+                    table.refresh(cx);
+                }
+            });
+        }
+    }
+    /// Recomputes marks when either compared pane's rows change. Called each
+    /// render; costs two pointer reads when nothing changed.
+    pub(super) fn sync_compare(&mut self, cx: &mut Context<Self>) {
+        if !self.compare_panes {
+            return;
+        }
+        if !self.split_mode() {
+            self.compare_panes = false;
+            self.compared = None;
+            self.clear_compare(cx);
+            return;
+        }
+        let leaves = self.browser_leaves();
+        let Some(position) = leaves.iter().position(|id| *id == self.pane_identity) else {
+            return;
+        };
+        let Some(other_id) = leaves
+            .get((position + 1) % leaves.len())
+            .copied()
+            .filter(|id| *id != self.pane_identity)
+        else {
+            return;
+        };
+        let Some(other) = self.panes.iter().find(|slot| slot.id == other_id).map(|s| s.table.clone())
+        else {
+            return;
+        };
+        let here_rows = self.table.read(cx).delegate().base_rows.clone();
+        let there_rows = other.read(cx).delegate().base_rows.clone();
+        let key = (
+            Arc::as_ptr(&here_rows) as usize,
+            Arc::as_ptr(&there_rows) as usize,
+            self.pane_identity,
+            other_id,
+        );
+        if self.compared == Some(key) {
+            return;
+        }
+        // Panes not in this comparison (a third one, or a previous partner) lose their marks.
+        self.clear_compare(cx);
+        self.compared = Some(key);
+        let (here, there) = crate::compare::compare(&here_rows, &there_rows);
+        self.message = Some(crate::compare::summary(&here));
+        for (table, marks) in [(self.table.clone(), here), (other, there)] {
+            table.update(cx, |table, cx| {
+                table.delegate_mut().compare = Arc::new(marks);
+                table.refresh(cx);
+            });
+        }
+    }
+}
+
+impl Seek {
+    /// Tells each pane's rows whether its view is Photos, re-filtering them
+    /// when that changes. Called each render; a few reads when nothing did.
+    pub(super) fn sync_photo_filter(&mut self, cx: &mut Context<Self>) {
+        let mut tables = vec![(self.table.clone(), self.view == View::Photos)];
+        for slot in &self.panes {
+            if let Some(tab) = slot.tabs.get(slot.active_tab) {
+                tables.push((slot.table.clone(), tab.view == View::Photos));
+            }
+        }
+        for (table, photos) in tables {
+            if table.read(cx).delegate().photos != photos {
+                table.update(cx, |table, cx| {
+                    let data = table.delegate_mut();
+                    data.photos = photos;
+                    data.sorted();
+                    let present: std::collections::HashSet<&PathBuf> =
+                        data.rows.iter().map(|row| &row.file.path).collect();
+                    let keep = data
+                        .selected_many
+                        .iter()
+                        .filter(|path| present.contains(path))
+                        .cloned()
+                        .collect();
+                    data.selected_many = keep;
+                    table.clear_selection(cx);
+                    table.refresh(cx);
+                });
+            }
+        }
     }
 }

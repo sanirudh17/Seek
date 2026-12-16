@@ -23,6 +23,8 @@ pub enum View {
     Icons,
     Gallery,
     Columns,
+    /// The folder's pictures and videos, newest first, as square tiles.
+    Photos,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Search {
@@ -61,6 +63,9 @@ pub struct Settings {
     pub background_scope: crate::background::Scope,
     /// Fine noise over the glass.
     pub grain: bool,
+    /// Controls (toolbar groups, search, tabs, the selected place) are
+    /// drawn as glass: liquid over a see-through window, solid otherwise.
+    pub glass_controls: bool,
     pub blur: Blur,
     /// A named palette (appearance::PALETTES): tint, text and accent. The
     /// accent comes only from the palette; there is no separate override.
@@ -88,6 +93,9 @@ pub struct Settings {
     /// Gallery shows the selected item large above the strip. Clicking the
     /// selected item again, or the preview's hide button, turns it off.
     pub gallery_preview: bool,
+    /// Photos view: crop pictures to fill square tiles instead of showing
+    /// each one whole.
+    pub photos_crop: bool,
     /// Favorites order and user groups in the sidebar.
     pub sidebar: crate::sidebar_groups::Layout,
     /// Sidebar Locations in the user's order; others follow.
@@ -122,6 +130,22 @@ pub struct Settings {
     /// Sidebar Favorites and Locations independent fold state (11.8).
     pub favorites_collapsed: bool,
     pub locations_collapsed: bool,
+    /// Tabs listed at the top of the sidebar instead of in a row above the
+    /// files (single pane; split panes keep their own rows).
+    pub vertical_tabs: bool,
+    /// Folders show their total size, summed from the index.
+    pub folder_sizes: bool,
+    /// Right-click opens the Windows (Explorer) menu instead of Seek's.
+    /// Shift+right-click opens the other one either way.
+    pub windows_context_menu: bool,
+    /// Closing the window hides it and Seek stays running, so the next
+    /// launch shows a window at once instead of starting the app again.
+    pub keep_running: bool,
+    /// Each folder opens in the view and sort it was last given.
+    pub remember_folder_looks: bool,
+    pub folder_looks: Vec<crate::folder_looks::FolderLook>,
+    /// Toolbar buttons and sidebar sections: which show, in what order.
+    pub layout: crate::layout_prefs::Layout,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -144,6 +168,7 @@ impl Default for Settings {
             background_effect: crate::background::Effect::Haze,
             background_scope: crate::background::Scope::All,
             grain: false,
+            glass_controls: true,
             blur: Blur::Strong,
             palette: "graphite".into(),
             glass_version: GLASS_VERSION,
@@ -164,6 +189,7 @@ impl Default for Settings {
             info_panel_width: 280.,
             check_updates_on_startup: true,
             gallery_preview: true,
+            photos_crop: false,
             sidebar: Default::default(),
             icon_views: Default::default(),
             rename_presets: vec![],
@@ -181,6 +207,13 @@ impl Default for Settings {
             show_confirmations: true,
             favorites_collapsed: false,
             locations_collapsed: false,
+            vertical_tabs: false,
+            folder_sizes: true,
+            windows_context_menu: false,
+            keep_running: false,
+            remember_folder_looks: true,
+            folder_looks: vec![],
+            layout: Default::default(),
         }
     }
 }
@@ -240,8 +273,14 @@ pub fn read(data: &Path) -> Settings {
         settings.glass_version = GLASS_VERSION;
     }
     settings.rename_presets.truncate(32);
-    settings.drag_hover_ms = settings.drag_hover_ms.clamp(200, 2000);
+    // Fixed now that it is no longer a setting.
+    settings.drag_hover_ms = Settings::default().drag_hover_ms;
     settings.palette_intensity = settings.palette_intensity.min(100);
+    // No longer choices: folders always show sizes, remember their view and
+    // reopen as they were left.
+    settings.folder_sizes = true;
+    settings.remember_folder_looks = true;
+    settings.restore_layout = true;
     settings.location_order.truncate(64);
     settings.hidden_locations.truncate(64);
     settings.worktree_repos.truncate(64);

@@ -595,7 +595,7 @@ pub(crate) fn check_archive(bytes: &[u8]) -> anyhow::Result<()> {
 fn thumbnail_has_content(image: &RenderImage) -> bool {
     image.as_bytes(0).is_some_and(|bytes| {
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|p| p[3] > 16 && p[..3].iter().any(|c| *c < 224))
             .take(24)
             .count()

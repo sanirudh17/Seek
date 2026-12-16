@@ -8,6 +8,44 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+/// The first of `paths` a move must leave where it is, if any. See
+/// [`stays_put`] for which folders those are.
+pub(crate) fn kept_in_place(paths: &[PathBuf]) -> Option<&PathBuf> {
+    let home: Vec<PathBuf> = std::env::var_os("USERPROFILE").map(PathBuf::from).into_iter().collect();
+    let known: Vec<PathBuf> = seek_engine::places::favorites().into_iter().map(|(_, path)| path).collect();
+    let clouds: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    paths.iter().find(|path| stays_put(path, &home, &known, &clouds))
+}
+
+/// Whether a move must leave `path` alone: a drive, the user's folder or
+/// one directly in it, a Windows known folder (Documents, Desktop, ...)
+/// wherever it is redirected, a OneDrive root or a folder directly in one,
+/// or any folder that holds one of these. Such folders can still be copied.
+pub(crate) fn stays_put(path: &Path, home: &[PathBuf], known: &[PathBuf], clouds: &[PathBuf]) -> bool {
+    fn norm(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        text.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
+    }
+    let this = norm(path);
+    if path.parent().is_none() || this.len() <= 2 {
+        return true;
+    }
+    let holds = |anchor: &PathBuf| {
+        let anchor = norm(anchor);
+        anchor == this || anchor.starts_with(&format!("{this}\\"))
+    };
+    if home.iter().chain(known).chain(clouds).any(holds) {
+        return true;
+    }
+    let parent = path.parent().map(norm).unwrap_or_default();
+    home.iter().chain(clouds).any(|root| norm(root) == parent)
+}
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     BatchRename {
@@ -3398,5 +3436,48 @@ mod journal_tests {
         worker.send(Operation::PutBack { job }, 0).unwrap();
         finished(&rx).result.unwrap();
         assert_eq!(std::fs::read(original).unwrap(), b"recycle original");
+    }
+}
+
+#[cfg(test)]
+mod stays_put_tests {
+    use super::stays_put;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn drives_home_known_folders_and_onedrive_stay_put() {
+        let home = vec![PathBuf::from(r"C:\Users\jamie")];
+        let known = vec![
+            PathBuf::from(r"C:\Users\jamie\OneDrive\Documents"),
+            PathBuf::from(r"D:\Media\Pictures"),
+        ];
+        let clouds = vec![PathBuf::from(r"C:\Users\jamie\OneDrive")];
+        let kept = |p: &str| stays_put(Path::new(p), &home, &known, &clouds);
+        assert!(kept(r"C:\"));
+        assert!(kept(r"C:\Users"));
+        assert!(kept(r"C:\Users\jamie"));
+        assert!(kept(r"c:\users\JAMIE\Downloads\"));
+        // Redirected into OneDrive: the case that slipped through before.
+        assert!(kept(r"C:\Users\jamie\OneDrive\Documents"));
+        assert!(kept(r"\\?\C:\Users\jamie\OneDrive\Documents"));
+        assert!(kept(r"C:\Users\jamie\OneDrive\Music"));
+        assert!(kept(r"D:\Media\Pictures"));
+        assert!(kept(r"D:\Media"));
+        assert!(!kept(r"C:\Users\jamie\OneDrive\Documents\Taxes"));
+        assert!(!kept(r"D:\Media\Pictures\2024"));
+        assert!(!kept(r"D:\work\report.pdf"));
+    }
+
+    /// This PC's own known folders, wherever they are redirected. Reads the
+    /// real profile, so it runs only when asked: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn this_pcs_known_folders_stay_put() {
+        let known: Vec<PathBuf> = seek_engine::places::favorites().into_iter().map(|(_, p)| p).collect();
+        assert!(!known.is_empty());
+        for folder in &known {
+            assert!(super::kept_in_place(std::slice::from_ref(folder)).is_some(), "{}", folder.display());
+            assert!(super::kept_in_place(&[folder.join("some project")]).is_none(), "{}", folder.display());
+        }
     }
 }

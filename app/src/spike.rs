@@ -102,7 +102,7 @@ pub fn run() {
             .detach();
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::centered(size(px(1100.), px(700.)), cx)),
+                    window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(700.)), cx)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Seek — GPUI spike".into()),
                         ..Default::default()
@@ -136,7 +136,7 @@ pub fn run() {
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
-            .expect("open GPUI spike");
+            .detach();
             cx.activate(true);
         });
 }

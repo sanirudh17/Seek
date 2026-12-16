@@ -84,11 +84,15 @@ impl Presence {
             let reversing_factor = if reversing {
                 (self.transition.sample(progress) * snapshot.reversing_factor
                     + (1.0 - snapshot.reversing_factor))
+                    .abs()
                     .clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let duration = self.transition.duration.mul_f32(reversing_factor);
+            let duration = self
+                .transition
+                .duration
+                .mul_f64(f64::from(reversing_factor));
             state.update(cx, |state, _| {
                 state.from = sampled;
                 state.target = target;
@@ -101,6 +105,8 @@ impl Presence {
                 interpolate(sampled, target, self.transition.sample(initial)),
                 status,
             )
+        } else if snapshot.from == snapshot.target {
+            return stable_sample(self.present);
         } else {
             (sampled, status)
         };

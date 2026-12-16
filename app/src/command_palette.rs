@@ -16,6 +16,8 @@ enum Destination {
     Related,
     Pane(PaneCommand),
     History,
+    Quit,
+    Shelve,
     Info,
     /// Storage (false) or Find duplicates: identical files (Some(false)) or
     /// similar pictures (Some(true)).
@@ -31,6 +33,8 @@ pub(super) enum PaneCommand {
     CopyToOther,
     MoveToOther,
     Zoom,
+    Compare,
+    Together,
 }
 #[derive(Clone)]
 struct Entry {
@@ -118,6 +122,8 @@ impl Entry {
             | Destination::Info
             | Destination::Tool(_) => Group::Views,
             Destination::History
+            | Destination::Quit
+            | Destination::Shelve
             | Destination::File(
                 daily::Action::CancelOperations
                 | daily::Action::UndoRename
@@ -286,10 +292,17 @@ impl Seek {
                 enabled: true,
             });
         }
+        entries.push(Entry {
+            label: "Customize toolbar and sidebar".into(),
+            keywords: vec!["layout editor arrange reorder hide buttons sections".into()],
+            destination: Destination::Settings(0),
+            enabled: true,
+        });
         for (name, view) in [
             ("List", View::List),
             ("Icons", View::Icons),
             ("Gallery", View::Gallery),
+            ("Photos", View::Photos),
             ("Columns", View::Columns),
         ] {
             entries.push(Entry {
@@ -316,6 +329,18 @@ impl Seek {
             keywords: vec!["files recovery interrupted".into()],
             destination: Destination::History,
             enabled: !self.settings,
+        });
+        entries.push(Entry {
+            label: "Add to shelf".into(),
+            keywords: vec!["shelve gather collect basket tray later move copy".into()],
+            destination: Destination::Shelve,
+            enabled: !self.settings && self.selected(cx).is_some(),
+        });
+        entries.push(Entry {
+            label: "Quit Seek".into(),
+            keywords: vec!["exit close background stop".into()],
+            destination: Destination::Quit,
+            enabled: true,
         });
         entries.push(Entry {
             label: "New tab".into(),
@@ -380,6 +405,18 @@ impl Seek {
                 "Move to other pane",
                 "split transfer Alt+F6",
                 PaneCommand::MoveToOther,
+                split,
+            ),
+            (
+                if self.compare_panes { "Stop comparing panes" } else { "Compare panes" },
+                "split diff differences sync newer older only here",
+                PaneCommand::Compare,
+                split,
+            ),
+            (
+                if self.browse_together { "Stop browsing panes together" } else { "Browse panes together" },
+                "split sync linked follow same subfolder mirror",
+                PaneCommand::Together,
                 split,
             ),
         ] {
@@ -517,7 +554,7 @@ impl Seek {
             previous,
             entries,
             selection: self.table.read(cx).delegate().selected_many.clone(),
-            selected_path: self.selected(cx).map(|row| row.file.path),
+            selected_path: self.selected(cx).map(|row| row.file.path.clone()),
             scope: self.scope.clone(),
         });
         cx.notify();
@@ -555,7 +592,11 @@ impl Seek {
                     let mut keywords = entry.search_keywords();
                     keywords.push(entry.label.clone());
                     CommandItem::new()
-                        .icon(Icon::empty().path(group.icon()))
+                        .icon(Icon::empty().path(if matches!(entry.destination, Destination::Shelve) {
+                            "icons/inbox.svg"
+                        } else {
+                            group.icon()
+                        }))
                         .label(display_label(&entry.label))
                         .keywords(keywords)
                         .disabled(!entry.enabled)
@@ -588,7 +629,7 @@ impl Seek {
                         entry.destination,
                         Destination::File(_) | Destination::Info | Destination::SavedCommand(_)
                     ) && (selection != this.table.read(cx).delegate().selected_many
-                        || selected_path != this.selected(cx).map(|row| row.file.path)
+                        || selected_path != this.selected(cx).map(|row| row.file.path.clone())
                         || scope != this.scope);
                     this.close_command_palette(window, cx);
                     if changed {
@@ -657,9 +698,13 @@ impl Seek {
                                 PaneCommand::MoveToOther => {
                                     this.send_to_other_pane(true, window, cx)
                                 }
+                                PaneCommand::Compare => this.toggle_compare(cx),
+                                PaneCommand::Together => this.toggle_browse_together(cx),
                             }
                         }
                         Destination::History => this.open_operation_history(window, cx),
+                        Destination::Quit => this.quit(window, cx),
+                        Destination::Shelve => this.add_selection_to_shelf(cx),
                         Destination::Info => this.toggle_info_panel(window, cx),
                         Destination::Tool(None) => this.open_storage(None, cx),
                         Destination::Tool(Some(similar)) => this.open_find_duplicates(similar, cx),

@@ -159,13 +159,13 @@ fn copy_limited(
         if cancel.load(Ordering::Relaxed) {
             return Err("Stopped".into());
         }
-        let n = from.read(&mut buffer).map_err(|_| "The ZIP file is damaged".to_string())?;
+        let n = from.read(&mut buffer).map_err(|_| "The archive is damaged".to_string())?;
         if n == 0 {
             return Ok(total);
         }
         total += n as u64;
         if total > limit {
-            return Err("The ZIP file unpacks to more than the size limit".into());
+            return Err("The archive unpacks to more than the size limit".into());
         }
         to.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
     }
@@ -182,7 +182,7 @@ pub struct Extracted {
 /// Extracts the whole archive into a new folder beside it (named after the
 /// archive, numbered if taken). On failure the partial folder stays, named,
 /// so nothing is lost silently; the caller reports it.
-pub fn extract(zip: &Path, cancel: &AtomicBool) -> Result<Extracted, String> {
+fn extract_zip(zip: &Path, cancel: &AtomicBool) -> Result<Extracted, String> {
     let mut archive = open(zip)?;
     let declared: u64 = (0..archive.len())
         .filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.size()))
@@ -246,6 +246,236 @@ pub fn extract(zip: &Path, cancel: &AtomicBool) -> Result<Extracted, String> {
         done.files += 1;
     }
     Ok(done)
+}
+
+/// Archive formats Seek can extract (browsing stays ZIP-only). The tar and 7z
+/// readers follow rustyfiles' rf-archive (MIT) in which crates they use;
+/// the safety rules are Seek's own, shared with ZIP through `Sink`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    SevenZip,
+    Tar,
+    TarGz,
+    TarBz2,
+}
+
+/// The format and the name stem (`photos.tar.gz` → `photos`).
+pub fn format(path: &Path) -> Option<(Format, String)> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let lower = name.to_lowercase();
+    let cut = |n: usize| name[..name.len() - n].to_string();
+    let found = [
+        (".tar.gz", Format::TarGz),
+        (".tgz", Format::TarGz),
+        (".tar.bz2", Format::TarBz2),
+        (".tbz2", Format::TarBz2),
+        (".tbz", Format::TarBz2),
+        (".tar", Format::Tar),
+        (".7z", Format::SevenZip),
+        (".zip", Format::Zip),
+    ]
+    .into_iter()
+    .find(|(ext, _)| lower.ends_with(ext) && lower.len() > ext.len())?;
+    Some((found.1, cut(found.0.len())))
+}
+
+pub fn extractable(path: &Path) -> bool {
+    format(path).is_some()
+}
+
+/// Where extracted entries go: one new folder, every rule checked per entry.
+struct Sink<'a> {
+    folder: PathBuf,
+    budget: u64,
+    entries: usize,
+    done: Extracted,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Sink<'a> {
+    fn new(archive: &Path, stem: &str, cancel: &'a AtomicBool) -> Result<Self, String> {
+        let parent = archive.parent().ok_or("No folder for the extracted files")?;
+        let folder = free(parent, if stem.is_empty() { "Archive" } else { stem }, "");
+        std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+        Ok(Self {
+            folder: folder.clone(),
+            budget: MAX_BYTES,
+            entries: 0,
+            done: Extracted {
+                folder,
+                ..Default::default()
+            },
+            cancel,
+        })
+    }
+    fn count(&mut self) -> Result<(), String> {
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES {
+            return Err("The archive has more than 100,000 entries".into());
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Stopped".into());
+        }
+        Ok(())
+    }
+    fn skip(&mut self) -> Result<(), String> {
+        self.count()?;
+        self.done.skipped += 1;
+        Ok(())
+    }
+    fn dir(&mut self, raw: &str) -> Result<(), String> {
+        self.count()?;
+        match safe_name(raw) {
+            Some(name) => std::fs::create_dir_all(self.folder.join(name.replace('/', "\\")))
+                .map_err(|e| e.to_string()),
+            None => {
+                self.done.skipped += 1;
+                Ok(())
+            }
+        }
+    }
+    fn file(&mut self, raw: &str, from: &mut dyn Read) -> Result<(), String> {
+        self.count()?;
+        let Some(name) = safe_name(raw) else {
+            self.done.skipped += 1;
+            return Ok(());
+        };
+        let target = self.folder.join(name.replace('/', "\\"));
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.done.skipped += 1;
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut from = from;
+        match copy_limited(&mut from, &mut file, self.budget, self.cancel) {
+            Ok(n) => {
+                self.budget -= n;
+                self.done.files += 1;
+                Ok(())
+            }
+            Err(error) => {
+                drop(file);
+                let _ = std::fs::remove_file(&target);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Extracts any supported archive into a new folder beside it.
+pub fn extract(path: &Path, cancel: &AtomicBool) -> Result<Extracted, String> {
+    let (format, stem) = format(path).ok_or("Seek can't extract this kind of archive")?;
+    match format {
+        Format::Zip => extract_zip(path, cancel),
+        Format::SevenZip => extract_7z(path, &stem, cancel),
+        Format::Tar | Format::TarGz | Format::TarBz2 => {
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let file = std::io::BufReader::new(file);
+            let reader: Box<dyn Read> = match format {
+                Format::TarGz => Box::new(flate2::read::MultiGzDecoder::new(file)),
+                Format::TarBz2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+                _ => Box::new(file),
+            };
+            extract_tar(reader, path, &stem, cancel)
+        }
+    }
+}
+
+fn extract_tar(
+    reader: Box<dyn Read>,
+    path: &Path,
+    stem: &str,
+    cancel: &AtomicBool,
+) -> Result<Extracted, String> {
+    let damaged = |_| "The archive is damaged".to_string();
+    let mut archive = tar::Archive::new(reader);
+    let mut sink = Sink::new(path, stem, cancel)?;
+    for entry in archive.entries().map_err(damaged)? {
+        let mut entry = entry.map_err(damaged)?;
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            sink.dir(&name)?;
+        } else if kind.is_file() || kind == tar::EntryType::Continuous {
+            if entry.header().size().unwrap_or(0) > sink.budget {
+                return Err("The archive unpacks to more than 8 GB".into());
+            }
+            sink.file(&name, &mut entry)?;
+        } else if matches!(
+            kind,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader | tar::EntryType::GNULongName
+                | tar::EntryType::GNULongLink
+        ) {
+            // Metadata the reader has already applied.
+        } else {
+            // Links, devices and FIFOs are never written.
+            sink.skip()?;
+        }
+    }
+    Ok(sink.done)
+}
+
+fn extract_7z(path: &Path, stem: &str, cancel: &AtomicBool) -> Result<Extracted, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut archive = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
+        .map_err(|error| match error {
+            sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
+                "This 7z file is password protected".to_string()
+            }
+            _ => "The 7z file is damaged".to_string(),
+        })?;
+    let declared: u64 = archive.archive().files.iter().map(|f| f.size()).sum();
+    if declared > MAX_BYTES {
+        return Err("This 7z file unpacks to more than 8 GB".into());
+    }
+    if archive.archive().files.len() > MAX_ENTRIES {
+        return Err("The archive has more than 100,000 entries".into());
+    }
+    let mut sink = Sink::new(path, stem, cancel)?;
+    let mut failure = None;
+    let walked = archive.for_each_entries(|entry, reader| {
+        let step = if entry.is_anti_item() {
+            Ok(())
+        } else if entry.is_directory() {
+            sink.dir(entry.name())
+        } else if is_7z_link(entry.windows_attributes()) {
+            sink.skip()
+        } else {
+            sink.file(entry.name(), reader)
+        };
+        match step {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                failure = Some(error);
+                Ok(false)
+            }
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    walked.map_err(|_| "The 7z file is damaged".to_string())?;
+    Ok(sink.done)
+}
+
+/// 7z keeps Windows attributes, and POSIX modes in the high 16 bits when
+/// bit 15 is set: either way, a link is never written.
+fn is_7z_link(attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    const UNIX_EXTENSION: u32 = 0x8000;
+    attributes & REPARSE_POINT != 0
+        || (attributes & UNIX_EXTENSION != 0 && (attributes >> 16) & 0o170000 == 0o120000)
 }
 
 /// Extracts one file to a private temporary folder, for opening it.
@@ -364,6 +594,95 @@ pub fn compress(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(PathBuf, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tar_bytes(entries: &[(&str, &[u8])], link: Option<(&str, &str)>) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            // Raw names, so hostile ones reach the extractor unchanged.
+            let raw = name.as_bytes();
+            header.as_old_mut().name[..raw.len()].copy_from_slice(raw);
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        if let Some((name, target)) = link {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, name, target).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn tar_family_extracts_safely_into_a_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries: &[(&str, &[u8])] = &[
+            ("docs/readme.txt", b"hello"),
+            ("../escape.txt", b"bad"),
+            ("top.bin", b"1234"),
+        ];
+        let plain = tar_bytes(entries, Some(("evil-link", "C:/Windows")));
+        std::fs::write(dir.path().join("pack.tar"), &plain).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&plain).unwrap();
+        std::fs::write(dir.path().join("pack2.tar.gz"), gz.finish().unwrap()).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&plain).unwrap();
+        std::fs::write(dir.path().join("pack3.tbz2"), bz.finish().unwrap()).unwrap();
+        for (file, stem) in [("pack.tar", "pack"), ("pack2.tar.gz", "pack2"), ("pack3.tbz2", "pack3")] {
+            let path = dir.path().join(file);
+            assert!(extractable(&path));
+            let done = extract(&path, &AtomicBool::new(false)).unwrap();
+            assert_eq!(done.folder, dir.path().join(stem), "{file}");
+            assert_eq!(done.files, 2, "{file}");
+            assert_eq!(done.skipped, 2, "{file}: the escape and the link");
+            assert_eq!(std::fs::read(done.folder.join("docs").join("readme.txt")).unwrap(), b"hello");
+            assert!(!dir.path().join("escape.txt").exists());
+            assert!(!done.folder.join("evil-link").exists());
+        }
+        // A second extraction never touches the first: it gets "pack 2".
+        let again = extract(&dir.path().join("pack.tar"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(again.folder, dir.path().join("pack 2"));
+    }
+
+    #[test]
+    fn seven_zip_extracts_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.7z");
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
+        writer
+            .push_archive_entry::<&[u8]>(sevenz_rust2::ArchiveEntry::new_directory("inner"), None)
+            .unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("inner/note.txt"),
+                Some(&b"seven"[..]),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let done = extract(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(done.folder, dir.path().join("bundle"));
+        assert_eq!(done.files, 1);
+        assert_eq!(std::fs::read(done.folder.join("inner").join("note.txt")).unwrap(), b"seven");
+        assert!(is_7z_link(0x8000 | (0o120777 << 16)));
+        assert!(is_7z_link(0x400));
+        assert!(!is_7z_link(0x20 | 0x8000 | (0o100644 << 16)));
+    }
+
+    #[test]
+    fn formats_and_stems() {
+        let f = |n: &str| format(Path::new(n));
+        assert_eq!(f(r"C:\a\Photos.TAR.GZ"), Some((Format::TarGz, "Photos".into())));
+        assert_eq!(f("x.tgz"), Some((Format::TarGz, "x".into())));
+        assert_eq!(f("x.7z"), Some((Format::SevenZip, "x".into())));
+        assert_eq!(f("x.zip"), Some((Format::Zip, "x".into())));
+        assert_eq!(f("x.rar"), None);
+        assert_eq!(f(".tar"), None);
+    }
 
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = std::fs::File::create(path).unwrap();

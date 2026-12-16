@@ -62,10 +62,38 @@ pub(super) struct TabDrag {
     pub(super) tab: usize,
     pub(super) label: String,
     pub(super) folder: bool,
+    /// The tab's size where it was drawn: the tab itself is lifted and
+    /// carried, at the spot it was grabbed, rather than a label.
+    pub(super) size: Option<Size<Pixels>>,
 }
 impl Render for TabDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::ActiveTheme;
+        if let Some(size) = self.size {
+            return div()
+                .w(size.width)
+                .h(size.height)
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(6.))
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .text_size(px(13.))
+                .child(
+                    Icon::new(if self.folder {
+                        gpui_component::IconName::Folder
+                    } else {
+                        gpui_component::IconName::Search
+                    })
+                    .size(px(14.)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(self.label.clone()));
+        }
         div()
             .h(px(28.))
             .px_2()
@@ -97,9 +125,13 @@ pub(super) fn tab_drag_source(
     drag: TabDrag,
     target: PaneId,
     position: usize,
+    vertical: bool,
     cx: &mut Context<Seek>,
 ) -> Stateful<Div> {
     tab.on_drag(drag, |drag, offset, _, cx| {
+        // A full-size tab stays where it was grabbed (no padding); a label
+        // is pulled in under the pointer.
+        let offset = if drag.size.is_some() { super::drag_preview::HOLD } else { offset };
         super::drag_preview::near_cursor(drag.clone(), offset, cx)
     })
     .on_drag_move(
@@ -108,24 +140,77 @@ pub(super) fn tab_drag_source(
             if !bounds.contains(&event.event.position) {
                 return;
             }
-            let after = event.event.position.x > bounds.center().x;
+            // Across a row of tabs or down a column of them.
+            let after = if vertical {
+                event.event.position.y > bounds.center().y
+            } else {
+                event.event.position.x > bounds.center().x
+            };
             let slot = (target, position + usize::from(after));
+            this.tab_dragged = Some(event.drag(cx).tab);
+            if this.tab_drop.is_none() {
+                this.tab_lift = this.tab_drop_moves + 1;
+            }
             if this.tab_drop != Some(slot) {
+                this.tab_drop_from = this.tab_drop;
                 this.tab_drop = Some(slot);
+                this.tab_drop_moves += 1;
+                this.tab_drop_at = Instant::now();
                 cx.notify();
             }
         }),
     )
 }
 
-/// Insertion line shown between tabs while a tab is dragged.
-pub(super) fn tab_insertion(p: crate::appearance::Palette) -> Div {
-    div()
-        .w(px(2.))
-        .h(px(22.))
-        .flex_shrink_0()
-        .rounded(px(1.))
-        .bg(p.accent)
+/// Where a dragged tab would land: a space that opens there as the tabs
+/// beside it slide apart, and closes where it was before.
+pub(super) fn tab_gaps(
+    this: &Seek,
+    pane: PaneId,
+    position: usize,
+    vertical: bool,
+    p: crate::appearance::Palette,
+) -> Vec<AnyElement> {
+    // As wide (or tall) as the tab being carried: the tabs beside it slide
+    // apart to make its room, with nothing drawn in it.
+    let carried = this
+        .tab_dragged
+        .and_then(|id| this.tab_rects.borrow().get(&id).copied());
+    let size = match (vertical, carried) {
+        (true, _) => 32.,
+        (false, Some(bounds)) => f32::from(bounds.size.width),
+        (false, None) => 120.,
+    };
+    let _ = p;
+    let gap = move |amount: f32| {
+        let d = div().flex_shrink_0();
+        if vertical { d.w_full().h(px(size * amount)) } else { d.h(px(28.)).w(px(size * amount)) }
+    };
+    let mut gaps = Vec::new();
+    let moving = this.motion_enabled && this.tab_drop_at.elapsed() < crate::motion::SPRING;
+    if this.tab_drop_from == Some((pane, position)) && this.tab_drop != Some((pane, position)) && moving {
+        gaps.push(
+            div()
+                .flex_shrink_0()
+                .with_animation(
+                    ("tab-gap-close", this.tab_drop_moves),
+                    crate::motion::reversible(),
+                    move |_, t| gap(1. - t),
+                )
+                .into_any_element(),
+        );
+    }
+    if this.tab_drop == Some((pane, position)) {
+        gaps.push(if moving {
+            div()
+                .flex_shrink_0()
+                .with_animation(("tab-gap-open", this.tab_drop_moves), crate::motion::reversible(), move |_, t| gap(t))
+                .into_any_element()
+        } else {
+            gap(1.).into_any_element()
+        });
+    }
+    gaps
 }
 
 /// Fit the five list columns to the width a pane actually has, only when that
@@ -190,7 +275,7 @@ impl Seek {
     }
     /// Browsing panes in on-screen order; document panes are not focusable
     /// browsers and are skipped by pane commands.
-    fn browser_leaves(&self) -> Vec<PaneId> {
+    pub(super) fn browser_leaves(&self) -> Vec<PaneId> {
         self.layout
             .leaves()
             .into_iter()
@@ -754,7 +839,7 @@ impl Seek {
             let data = self.table.read(cx).delegate();
             if data.selected_many.is_empty() {
                 self.selected(cx)
-                    .map(|row| row.file.path)
+                    .map(|row| row.file.path.clone())
                     .into_iter()
                     .collect()
             } else {
@@ -1442,14 +1527,14 @@ impl Seek {
             let active = position == slot.active_tab;
             let label = tab.label();
             let folder = !tab.is_all_locations();
-            if self.tab_drop == Some((pane, position)) {
-                tabs = tabs.child(tab_insertion(p));
-            }
+            tabs = tabs.children(tab_gaps(self, pane, position, false, p));
+            let carried = self.tab_drop.is_some() && self.tab_dragged == Some(tab.id);
             let drag = TabDrag {
                 pane,
                 tab: tab.id,
                 label: label.clone(),
                 folder,
+                size: None,
             };
             tabs = tabs.child(tab_drag_source(
                 div()
@@ -1462,6 +1547,7 @@ impl Seek {
                     .items_center()
                     .overflow_hidden()
                     .rounded(px(6.))
+                    .when(carried, |tab| tab.opacity(0.4))
                     .bg(p.text.opacity(if active { 0.08 } else { 0.03 }))
                     .hover(move |d| d.bg(p.text.opacity(0.07)))
                     .text_color(if active { p.text } else { p.muted })
@@ -1528,12 +1614,11 @@ impl Seek {
                 drag,
                 pane,
                 position,
+                false,
                 cx,
             ));
         }
-        if self.tab_drop == Some((pane, slot.tabs.len())) {
-            tabs = tabs.child(tab_insertion(p));
-        }
+        tabs = tabs.children(tab_gaps(self, pane, slot.tabs.len(), false, p));
         tabs = tabs.child(
             gpui_base::Button::new(("pane-new-tab", pane.0 as usize))
                 .accessibility_label("New tab in this pane")
@@ -1620,5 +1705,125 @@ mod tests {
         let narrow = divider_fraction(10., 300., 260.);
         assert!((1000..=9000).contains(&narrow));
         assert!(divider_fraction(f32::MAX, 1006., 260.) <= 9000);
+    }
+}
+
+/// Where the other pane goes when the focused one moves `from` → `to` while
+/// they browse together: into the same subfolder below its own folder, or up
+/// as many levels. A jump elsewhere leaves it where it is.
+pub(super) fn follow_target(from: &std::path::Path, to: &std::path::Path, other: &std::path::Path) -> Option<PathBuf> {
+    let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let (from_l, to_l) = (lower(from), lower(to));
+    if let Ok(rel) = to_l.strip_prefix(&from_l) {
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        // Take the real spelling of the new part from `to`.
+        let depth = from.components().count();
+        let mut target = other.to_path_buf();
+        for part in to.components().skip(depth) {
+            target.push(part);
+        }
+        return Some(target);
+    }
+    if let Ok(rel) = from_l.strip_prefix(&to_l) {
+        let mut target = other.to_path_buf();
+        for _ in rel.components() {
+            if !target.pop() {
+                return None;
+            }
+        }
+        return Some(target);
+    }
+    None
+}
+
+impl Seek {
+    pub(super) fn toggle_browse_together(&mut self, cx: &mut Context<Self>) {
+        self.browse_together = !self.browse_together && self.split_mode();
+        self.message = Some(
+            if self.browse_together {
+                "Panes browse together: subfolders and going up follow in the other pane"
+            } else {
+                "Panes browse on their own"
+            }
+            .into(),
+        );
+        cx.notify();
+    }
+
+    /// Browse together: move the other pane the way the focused one moved.
+    pub(super) fn follow_in_other_pane(
+        &mut self,
+        from: Option<&std::path::Path>,
+        to: Option<&std::path::Path>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browse_together {
+            return;
+        }
+        if !self.split_mode() {
+            self.browse_together = false;
+            return;
+        }
+        let (Some(from), Some(to)) = (from, to) else {
+            return;
+        };
+        let leaves = self.browser_leaves();
+        let Some(position) = leaves.iter().position(|id| *id == self.pane_identity) else {
+            return;
+        };
+        let Some(next) = leaves
+            .get((position + 1) % leaves.len())
+            .copied()
+            .filter(|id| *id != self.pane_identity)
+        else {
+            return;
+        };
+        let Some(index) = self.panes.iter().position(|slot| slot.id == next) else {
+            return;
+        };
+        let slot = &self.panes[index];
+        let Some(other) = slot.tabs[slot.active_tab].scope.clone() else {
+            return;
+        };
+        let Some(target) = follow_target(from, to, &other).filter(|t| t.is_dir()) else {
+            return;
+        };
+        let slot = &mut self.panes[index];
+        let current = slot.tabs[slot.active_tab].clone();
+        let mut tab = tabs::folder_tab(&current, target);
+        tab.id = current.id;
+        tab.history = current.history.clone();
+        tab.history.truncate(current.history_position + 1);
+        tab.history.push((String::new(), tab.scope.clone()));
+        tab.history_position = tab.history.len() - 1;
+        slot.tabs[slot.active_tab] = tab;
+        self.load_inactive(index, cx);
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::follow_target;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_other_pane_follows_into_subfolders_and_up() {
+        let other = Path::new(r"E:\Backup\Photos");
+        assert_eq!(
+            follow_target(Path::new(r"C:\Pics"), Path::new(r"C:\Pics\2026\Dec"), other),
+            Some(PathBuf::from(r"E:\Backup\Photos\2026\Dec"))
+        );
+        assert_eq!(
+            follow_target(
+                Path::new(r"C:\Pics\2026\Dec"),
+                Path::new(r"c:\pics"),
+                Path::new(r"E:\Backup\Photos\2026\Dec")
+            ),
+            Some(PathBuf::from(r"E:\Backup\Photos"))
+        );
+        assert_eq!(follow_target(Path::new(r"C:\Pics"), Path::new(r"D:\Music"), other), None);
+        assert_eq!(follow_target(Path::new(r"C:\Pics"), Path::new(r"C:\Pics"), other), None);
     }
 }

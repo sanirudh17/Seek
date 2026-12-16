@@ -54,6 +54,13 @@ foreach($key in @('Directory\shell','Drive\shell')){
  $shell=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\'+$key,$true)
  if($shell){if($shell.GetValue('') -eq 'SeekOpen' -and -not $shell.OpenSubKey('SeekOpen')){$shell.DeleteValue('',$false)};$shell.Close()}
 }
+# Seek in other apps' Open and Save dialogs (its DLL, written by Seek to
+# %LOCALAPPDATA%\Seek\Dialog): Windows' own dialogs come back.
+foreach($clsid in @('{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}','{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}')){
+ $server='HKCU:\Software\Classes\CLSID\'+$clsid
+ $dll=(Get-ItemProperty -LiteralPath ($server+'\InprocServer32') -ErrorAction SilentlyContinue).'(default)'
+ if($dll -and ([IO.Path]::GetFileName($dll) -like 'seek_dialog*.dll')){Remove-Item -LiteralPath $server -Recurse -Force}
+}
 # Delete only known package files; never recursively remove a program directory.
 foreach($file in @('seek.exe','seek-helper.exe','seek.ico','README.md','LICENSE','THIRD-PARTY-NOTICES.txt','Install.ps1','Install.cmd','Uninstall.ps1','Uninstall.cmd','Update.ps1','install-manifest.json')){
  $path=Join-Path $install $file

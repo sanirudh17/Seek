@@ -35,7 +35,7 @@ def fetch_missing(package, packages):
     expression = package['license'] or ''
     if 'Apache-2.0' in expression and ' AND ' not in expression:
         return [('Apache-2.0 (selected permissive alternative)',
-                 (ROOT / 'vendor/gpui-windows/LICENSE-APACHE').read_text())]
+                 (ROOT / 'vendor/gpui-platform-windows/LICENSE-APACHE').read_text())]
     folder = pathlib.Path(package['manifest_path']).parent
     vcs_file = folder / '.cargo_vcs_info.json'
     vcs = json.loads(vcs_file.read_text()) if vcs_file.exists() else {}

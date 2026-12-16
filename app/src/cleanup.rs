@@ -123,10 +123,17 @@ use Base::*;
 use Group::*;
 const SPOTS: &[Spot] = &[
     // Package managers and build tools: re-downloaded when needed.
-    spot(Developer, Local, r"npm-cache"),
+    // npm's download cache only. Never all of npm-cache: its _npx folder is
+    // where `npx` installs tools and MCP servers and runs them from. Clearing
+    // it while they ran left package folders missing files, so servers
+    // started with `npx -y …` crashed (ERR_MODULE_NOT_FOUND) until repaired.
+    spot(Developer, Local, r"npm-cache\_cacache"),
+    // Not offered, for the same reason: installs that tools run from, not
+    // caches. pnpm\store (projects' node_modules link into it),
+    // ms-playwright, .cache\puppeteer and Cypress\Cache (the browsers and
+    // binaries that browser MCP servers and test runners start).
     spot(Developer, Home, r".npm\_cacache"),
     spot(Developer, Local, r"pnpm-cache"),
-    spot(Developer, Local, r"pnpm\store"),
     spot(Developer, Local, r"Yarn\Cache"),
     spot(Developer, Home, r".yarn\berry\cache"),
     spot(Developer, Home, r".bun\install\cache"),
@@ -155,8 +162,6 @@ const SPOTS: &[Spot] = &[
     spot(Developer, Local, r"go-build"),
     spot(Developer, Local, r"deno"),
     spot(Developer, Local, r"Composer"),
-    spot(Developer, Local, r"ms-playwright"),
-    spot(Developer, Home, r".cache\puppeteer"),
     spot(Developer, Local, r"electron\Cache"),
     spot(Developer, Local, r"electron-builder\Cache"),
     spot(Developer, Local, r"node-gyp\Cache"),
@@ -174,10 +179,8 @@ const SPOTS: &[Spot] = &[
     spot(Developer, Local, r"Microsoft\TypeScript"),
     spot(Developer, Local, r"node\corepack"),
     spot(Developer, Home, r".dotnet\toolResolverCache"),
-    spot(Developer, Local, r"npm-cache\_npx"),
     spot(Developer, Local, r"Yarn\Berry\cache"),
     spot(Developer, Local, r"Yarn\Data\cache"),
-    spot(Developer, Local, r"Cypress\Cache"),
     spot(Developer, Local, r"Pub\Cache"),
     spot(Developer, Local, r"Vcpkg\archives"),
     spot(Developer, Local, r"sccache"),
@@ -1025,8 +1028,30 @@ pub struct Progress {
     pub skipped: std::sync::atomic::AtomicU64,
 }
 
-/// Deletes each path in place: files at once, folders by deleting what they
-/// hold (several at a time) and then the emptied folders, deepest first.
+/// Prefix of a folder renamed aside for deletion.
+pub const STAGED_PREFIX: &str = ".seek-cleanup-";
+
+/// Renames a folder aside, beside itself, before its contents are deleted.
+/// Windows refuses to rename a folder while a file in it is open or a program
+/// runs from it, so a folder in use is left exactly as it was. Deleting in
+/// place instead removed what it could and skipped open files, leaving package
+/// caches and tool folders half deleted: npm's cache then reported missing
+/// content and tools launched with npx failed to start.
+fn stage(folder: &Path) -> Option<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = folder.parent()?;
+    let name = folder.file_name()?.to_string_lossy();
+    let staged = parent.join(format!(
+        "{STAGED_PREFIX}{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::rename(folder, &staged).ok().map(|()| staged)
+}
+
+/// Deletes each path: files at once; a folder all or nothing, by renaming it
+/// aside (skipped whole if it's in use) and then deleting what it holds
+/// (several at a time) and the emptied folders, deepest first.
 /// Links and junctions are removed themselves, never followed; a file in use
 /// or protected is skipped and counted; `cancel` stops it between files.
 pub fn delete(paths: &[PathBuf], cancel: &AtomicBool, progress: &Progress) {
@@ -1038,7 +1063,20 @@ pub fn delete(paths: &[PathBuf], cancel: &AtomicBool, progress: &Progress) {
     let mut files: Vec<(PathBuf, u64)> = vec![];
     let mut dirs: Vec<(PathBuf, usize)> = vec![];
     let mut links: Vec<PathBuf> = vec![];
-    for root in paths {
+    // Folders a stopped or interrupted cleanup renamed aside: finish them.
+    let mut paths = paths.to_vec();
+    let parents: std::collections::BTreeSet<PathBuf> =
+        paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+    for parent in parents {
+        for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(STAGED_PREFIX)
+                && !paths.contains(&entry.path())
+            {
+                paths.push(entry.path());
+            }
+        }
+    }
+    for root in &paths {
         let Ok(meta) = std::fs::symlink_metadata(root) else { continue };
         if meta.file_attributes() & REPARSE != 0 {
             links.push(root.clone());
@@ -1048,7 +1086,15 @@ pub fn delete(paths: &[PathBuf], cancel: &AtomicBool, progress: &Progress) {
             files.push((root.clone(), meta.len()));
             continue;
         }
-        let mut stack = vec![(root.clone(), 0usize)];
+        let staged = root
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(STAGED_PREFIX))
+            .then(|| root.clone());
+        let Some(root) = staged.or_else(|| stage(root)) else {
+            progress.skipped.fetch_add(1, Relaxed);
+            continue;
+        };
+        let mut stack = vec![(root, 0usize)];
         while let Some((dir, depth)) = stack.pop() {
             if cancel.load(Relaxed) {
                 progress.listing.store(false, Relaxed);
@@ -1431,6 +1477,86 @@ mod tests {
             !all.iter().any(|p| home.join(r".cache\huggingface\token").starts_with(p)),
             "the token must never be offered: {all:?}"
         );
+    }
+
+    #[test]
+    fn tool_installs_are_never_offered() {
+        for rel in [r"pnpm\store", "ms-playwright", r".cache\puppeteer", r"Cypress\Cache", r"npm-cache\_npx"] {
+            assert!(!SPOTS.iter().any(|s| s.rel.eq_ignore_ascii_case(rel)), "{rel}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_cleanup_is_finished_next_time() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a"), b"a").unwrap();
+        let left = root.path().join(format!("{STAGED_PREFIX}cache-1-0"));
+        std::fs::create_dir_all(left.join("deep")).unwrap();
+        std::fs::write(left.join("deep").join("b"), b"b").unwrap();
+        delete(std::slice::from_ref(&cache), &AtomicBool::new(false), &Progress::default());
+        assert!(!cache.exists());
+        assert!(!left.exists(), "the half-deleted leftover is finished");
+    }
+
+    #[test]
+    fn npx_installs_are_never_offered_only_the_download_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let write = |rel: &str, bytes: usize| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![7u8; bytes]).unwrap();
+        };
+        write(r"AppData\Local\npm-cache\_cacache\content-v2\a.bin", 2 << 20);
+        write(r"AppData\Local\npm-cache\_npx\abc\node_modules\x\index.mjs", 4 << 20);
+        let report = suggest(None, home, &[], &AtomicBool::new(false), |_| {});
+        let all: Vec<&PathBuf> =
+            report.suggestions.iter().flat_map(|s| s.items.iter().map(|(p, _)| p)).collect();
+        assert!(all.iter().any(|p| p.ends_with(r"npm-cache\_cacache")), "{all:?}");
+        let npx = home.join(r"AppData\Local\npm-cache\_npx");
+        assert!(
+            !all.iter().any(|p| npx.starts_with(p) || p.starts_with(&npx)),
+            "npx installs must never be offered: {all:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_in_use_is_left_whole_and_others_go_completely() {
+        let root = tempfile::tempdir().unwrap();
+        let busy = root.path().join("busy");
+        let idle = root.path().join("idle");
+        for dir in [&busy, &idle] {
+            std::fs::create_dir_all(dir.join("pkg").join("dist")).unwrap();
+            std::fs::write(dir.join("pkg").join("dist").join("a.mjs"), b"a").unwrap();
+            std::fs::write(dir.join("pkg").join("index.js"), b"b").unwrap();
+        }
+        // An open file, as a running tool holds: no FILE_SHARE_DELETE.
+        let open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(busy.join("pkg").join("index.js"))
+                .unwrap()
+        };
+        let progress = Progress::default();
+        delete(&[busy.clone(), idle.clone()], &AtomicBool::new(false), &progress);
+        drop(open);
+        assert!(!idle.exists(), "an idle folder goes completely");
+        assert!(
+            busy.join("pkg").join("dist").join("a.mjs").exists(),
+            "nothing may be removed from a folder in use"
+        );
+        assert!(busy.join("pkg").join("index.js").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(STAGED_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     /// Read-only: prints what a look finds on this PC.

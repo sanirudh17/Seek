@@ -207,16 +207,17 @@ A copy run with `--data` never changes Explorer's menu entries or default-app se
 ## Project structure
 
 ```text
-app/                    Native GPUI app, Windows resources and icon
-crates/engine/          Filename index, search and Windows file system drivers
-crates/seek-helper/     Optional indexing service and its install commands
-crates/seek-cli/        Developer verifier and benchmark tools
-vendor/gpui-component/  Pinned GPUI Kit source with documented local patches
-vendor/gpui-windows/    Pinned Windows backend with documented local patches
-packaging/              Installer, uninstaller and supplemental notices
-scripts/                Build, packaging and validation tools
-docs/                   Design notes, measurements and reference documents
-THIRD-PARTY-NOTICES.txt Full redistribution notices and license texts
+app/                          Native GPUI app, Windows resources and icon
+crates/engine/                Filename index, search and Windows file system drivers
+crates/seek-helper/           Optional indexing service and its install commands
+crates/seek-cli/              Developer verifier and benchmark tools
+vendor/gpui-component/        GPUI Kit 1.0 source with documented local patches
+vendor/gpui-platform-windows/ GPUI 0.3 Windows backend with documented local patches
+vendor/gpui-renderer-d3d11/   GPUI 0.3 Direct3D 11 renderer with documented local patches
+packaging/                    Installer, uninstaller and supplemental notices
+scripts/                      Build, packaging and validation tools
+docs/                         Design notes, measurements and reference documents
+THIRD-PARTY-NOTICES.txt       Full redistribution notices and license texts
 ```
 
 ## Known limits
@@ -230,4 +231,4 @@ THIRD-PARTY-NOTICES.txt Full redistribution notices and license texts
 
 ## License and credits
 
-Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. The filename engine derives from [fsearch-crossplatform](https://github.com/threehymns/fsearch-crossplatform) (MIT). The interface uses [GPUI](https://github.com/zed-industries/zed) and [GPUI Kit](https://github.com/longbridge/gpui-component) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.
+Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. The filename engine derives from [fsearch-crossplatform](https://github.com/threehymns/fsearch-crossplatform) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.

@@ -569,7 +569,12 @@ impl Seek {
                 )
                 .child(div().flex_shrink_0().child(control))
         };
-        let mut folders = div().px_4().pb_4().flex().flex_col().gap_1();
+        // No list, and no padding below the row, until a folder is added.
+        let mut folders = div()
+            .when(!self.preferences.agent_folders.is_empty(), |d| d.px_4().pb_4())
+            .flex()
+            .flex_col()
+            .gap_1();
         for (index, folder) in self.preferences.agent_folders.iter().enumerate() {
             folders = folders.child(
                 div()

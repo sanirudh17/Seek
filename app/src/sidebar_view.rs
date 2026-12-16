@@ -471,17 +471,20 @@ impl Seek {
             .cursor_pointer()
             .bg(if moving_into {
                 p.accent.opacity(0.22)
-            } else if selected && !use_sliding_pill {
+            } else if selected && !use_sliding_pill && !self.vertical_tabs() {
                 p.hover
             } else {
                 rgba(0).into()
             })
             .text_color(p.text)
-            .when(!selected || !use_sliding_pill, |d| {
+            .when(!selected || !use_sliding_pill || self.vertical_tabs(), |d| {
                 d.hover(move |s| s.bg(p.hover))
             })
             .child(icon)
             .child(div().flex_1().min_w_0().truncate().child(label))
+            // With tabs in the sidebar the open tab is the one filled row;
+            // its place is only set a little heavier.
+            .when(selected && self.vertical_tabs(), |d| d.font_weight(FontWeight::MEDIUM))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if matches!(place, Place::Favorites) {
                     let prev = this.active_favorites_row();
@@ -530,6 +533,7 @@ impl Seek {
                         owner.clone(),
                         Some(path.clone()),
                         true,
+                        window,
                         cx,
                     )
                     .separator(),
@@ -664,7 +668,7 @@ impl Seek {
         let mut est_rows = 1 + layout.favorites.len();
         let active_fav = self.active_favorites_row();
         let mut fav_list = div().relative().flex().flex_col().gap(px(ROW_GAP));
-        if let Some(active_idx) = active_fav {
+        if let Some(active_idx) = active_fav.filter(|_| !self.vertical_tabs()) {
             let max_idx = layout.favorites.len();
             let slide = self
                 .segment_motion
@@ -678,6 +682,8 @@ impl Seek {
                 .h(px(ROW))
                 .rounded(crate::tokens::RADIUS_ROW)
                 .bg(p.hover);
+            // With glass controls the selected place catches a faint top light.
+            let pill = if p.glass.on { crate::liquid::sheen(pill, &p.glass) } else { pill };
             let pill: AnyElement = match slide {
                 Some((from, generation)) if self.motion_enabled => {
                     let from_y = from as f32 * ROW_STRIDE;
@@ -898,13 +904,14 @@ impl Seek {
             .rounded(crate::tokens::RADIUS_ROW)
             .cursor_pointer()
             .text_color(p.text)
-            .when(!all, |d| d.hover(move |s| s.bg(p.hover)))
+            .when(!all || self.vertical_tabs(), |d| d.hover(move |s| s.bg(p.hover)))
             .child(
                 Icon::new(Glyph::Search)
                     .size(px(16.))
                     .text_color(sidebar_icon(p, all)),
             )
-            .child("All locations")
+            .child(div().flex_1().child("All locations"))
+            .when(all && self.vertical_tabs(), |d| d.font_weight(FontWeight::MEDIUM))
             .on_click(cx.listener(|this, _, window, cx| {
                 if let Some(from) = this.active_favorites_row() {
                     this.slide_segment("sidebar-fav", from, 0);
@@ -1009,14 +1016,12 @@ impl Seek {
                 let moved = drag.id;
                 this.change_sidebar(cx, |layout| layout.move_group(moved, slot));
             }))
-            .drag_over::<PlaceDrag>(move |style, _, _, _| style.bg(p.accent.opacity(0.12)))
+            // The group area around the header already tints under a drag;
+            // a second tint here would stack.
             .on_drop(cx.listener(move |this, drag: &PlaceDrag, _, cx| {
                 this.sidebar_state.drop = None;
                 this.drop_on_place(drag, place, cx)
             }))
-            .drag_over::<super::daily::FilesDrag>(move |style, _, _, _| {
-                style.bg(p.accent.opacity(0.12))
-            })
             .on_drop(
                 cx.listener(move |this, drag: &super::daily::FilesDrag, window, cx| {
                     this.add_dragged_folders(&drag.paths, place, window, cx)

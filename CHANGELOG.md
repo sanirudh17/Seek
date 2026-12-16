@@ -1,5 +1,68 @@
 # Changelog
 
+## 1.3.0
+
+#### Updated
+
+- GPUI 0.3 and GPUI Kit 1.0 (Rust 1.100). Seek's Windows backend changes are carried over: idle windows use no CPU, windows appear only once drawn, glass, and the DirectX prewarm.
+
+#### New
+
+- Photos view (Ctrl+5): a folder's pictures and videos as square tiles showing whole pictures, grouped by month with a rail to jump between months. "Crop pictures in Photos" (Settings > Previews) fills the tiles instead.
+- Compare panes: with two folders split side by side, items tagged "Only here", "Newer" or "Different size".
+- Browse panes together (command palette): opening a subfolder or going up in one pane does the same in the other.
+- Shelf: gather files from several folders in the sidebar, then move or copy them all into the open folder. Files, tabs and sidebar places can be dropped on it. While something is dragged it opens as a quiet outline to drop onto; holding items, it is one row with Move, Copy and Clear and the list beneath.
+- Moves leave drives, your user folder and Windows' own folders (Documents, Desktop, Downloads, Pictures, Videos, Music, wherever they are redirected, OneDrive included) where they are, whether moved from the shelf, by dragging or by cut and paste. They can still be copied.
+- Layout editor (Settings > Appearance > Layout): reorder and hide the toolbar's buttons and the sidebar's sections.
+- Each folder remembers its own view and sort.
+- Folder sizes in the list, from the index.
+- Extract 7z and tar archives as well as ZIP.
+- Keep running in the background: closing hides the window, so Seek reopens in about 70 ms; Quit Seek from the command palette.
+- Glass controls: subtle glass on the toolbar, tabs and selection.
+- Right-click menus laid out like Windows 11's: icons, shortcuts on the right, the less-used actions under More, and View, Sort by and New submenus on empty space. Properties opens with Alt+Enter.
+- Show more options: the full Windows context menu, in the app's theme, and an option for right-click to open it directly.
+- Seek as other apps' Open and Save dialogs, part of Default file manager: the dialog opens in a Seek tab with an Open or Save bar, with the file types, name and overwrite question the app asked for. Apps that add their own controls, apps running as administrator and 32-bit apps keep Windows' dialog, as does the button beside Cancel. The dialog's DLL travels inside seek.exe and is written to the data folder per version, so updates never have to replace a DLL an app has loaded. Adapted from rustyfiles (MIT).
+- Swipe with two fingers on a touchpad to go back (fingers to the right) or forward (to the left). As in browsers, an arrow slides in from the edge, follows the fingers either way, and lifting decides.
+- Tabs: the highlight slides to the tab you switch to, a dragged tab is lifted and carried with a gap where it will land, and vertical tabs open and close with the same motion as horizontal ones.
+- Photos: filter by year or month from the date chip beside the month heading. A timeline beside the grid has a tick per month and the years beside them; point at it for the month and its counts, click or drag to go there. Each month starts its own row, so a jump lands on that month, and the oldest month can scroll to the top. Videos carry a small play mark.
+- Open and Save dialogs in other apps: press Ctrl+G to jump the dialog to the folder open in Seek. Windows draws those dialogs inside each app, so no file manager can replace them; Seek holds Ctrl+G only while one is in front.
+- Tab layout (Settings > Appearance): Horizontal, a row above the files, or Vertical, listed in the sidebar.
+- Settings groups Files and search (Browsing, Seek and Windows, Search) and Previews (Information panel, Pictures and video) under subheadings.
+- Glass and background settings: Hue, Saturation, Darkness and both opacities are single label, slider and value rows; the glass reach is one choice (Sidebar and toolbar, Also controls, Everything), and Grain has its own row.
+
+#### Faster
+
+- A 100,000-file folder opens in about 0.28 s (release build, launch to list on screen; 0.52 s in 1.2.2). It is read once at start-up instead of two or three times, and re-checking unchanged rows no longer holds up the window.
+- Start-up no longer waits about 0.5 s on a font lookup: every folder opens in 0.2 to 0.3 s.
+- A large folder is held in memory once instead of three times: with 100,000 files open Seek uses about 82 MB (private working set, settled; 181 MB before), with 10,000 files about 39 MB. Numbers: `docs/benchmarks/release-1.3.0-open-folder.json`.
+- DirectX starts on a background thread during start-up.
+- Opening files no longer waits on the search thread; Quick Look scrolls long Markdown as a virtual list.
+
+#### Removed
+
+- Fewer switches in Files and search: folder sizes, remembering each folder's view and reopening panes and tabs are always on; hidden files are toggled from the toolbar; the drag-open delay is fixed at 650 ms.
+
+#### Fixed
+
+- Palette Intensity now visibly colours the frame in the dark theme too: grey at 0, the palette's colour at 100.
+- With "Windows menu on right-click" on, Seek's own menu no longer flashes up before the Windows one.
+- Windows' menu is built ahead for the selection and the open folder, so right-click (with Windows menu on right-click) and Show more options open without the shell extensions' 0.2-0.7 s wait.
+- Settings: Grain has its own row; buttons are smaller with their text centred; "Choose..." on Glass and background no longer shows garbled characters.
+- The open place in the sidebar is set in medium weight instead of a dot beside it.
+- Photos: the month highlight slides between months; picking one of the last months keeps it marked.
+- Show more options opens at once and where Seek's menu was, not off to the side; Windows' menu is built while Seek's is open.
+- The view switcher's highlight stays centred on its button; it drifted on Columns and Photos.
+- Columns: hover and selection span the column with the chevron at its edge, instead of a box around the name.
+- The information panel shows a folder's size, measured from the index, instead of "See selection totals".
+- Photos with nothing to show explains why and offers Show all files (or Show all dates).
+- Settings: a compact, centred Done; the Agents folder row no longer leaves empty space below it.
+- With vertical tabs, hiding the sidebar puts the tabs back above the files instead of hiding them.
+- The path bar folds middle folders into one ellipsis instead of cutting every name; long file names end in an ellipsis.
+- Light themes: secondary text now meets 4.5:1 contrast on every palette.
+- Details and program previews no longer hang on a fresh download.
+- The file list is guarded against stale or misplaced rows after a restore; folder icons stay cached when their size fills in.
+- Storage cleanup never offers tool installs, never breaks npx tools, deletes a folder all or nothing and finishes interrupted cleanups.
+
 ## 1.2.2 - 2026-12-06
 
 Seek 1.2.2 makes deleting reliable and immediate everywhere, including thousands of files at once, fixes multi-word searches that behaved as if only the last word counted, keeps the best name matches from being cut from results, restores Enter in the search box, and stops Seek from using CPU while it is minimized. Saved data from earlier versions is kept.

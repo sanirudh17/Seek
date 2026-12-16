@@ -1,4 +1,4 @@
-use crate::settings::{Appearance, Settings};
+﻿use crate::settings::{Appearance, Settings};
 use gpui::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 static SYSTEM_GLASS: AtomicBool = AtomicBool::new(false);
@@ -10,6 +10,48 @@ fn sidebar_tint_strength(value: u8) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// Intensity visibly colours the frame in every theme: grey at 0, the
+    /// palette's colour at 100, more at each step.
+    #[test]
+    fn intensity_colours_the_frame_in_every_theme() {
+        use gpui::Hsla;
+        fn over(top: Hsla, under: gpui::Rgba) -> gpui::Rgba {
+            let t = top.to_rgb();
+            let a = top.a;
+            gpui::Rgba {
+                r: t.r * a + under.r * (1. - a),
+                g: t.g * a + under.g * (1. - a),
+                b: t.b * a + under.b * (1. - a),
+                a: 1.,
+            }
+        }
+        // Colourfulness in 0-255 levels: the spread between channels.
+        let chroma = |c: gpui::Rgba| (c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)) * 255.;
+        let desktop = gpui::Rgba { r: 0.25, g: 0.25, b: 0.25, a: 1. };
+        for named in super::PALETTES {
+            for (dark, glass) in [(true, true), (true, false), (false, false)] {
+                let sidebar = |k: u8| {
+                    let mut settings = crate::settings::Settings::default();
+                    super::apply_palette(&mut settings, named.id);
+                    settings.palette_intensity = k;
+                    let p = super::surfaces(&settings, dark, glass);
+                    chroma(over(p.sidebar, over(p.canvas, desktop)))
+                };
+                let steps = [0, 25, 55, 80, 100].map(sidebar);
+                assert!(
+                    steps.windows(2).all(|w| w[1] >= w[0] - 0.5),
+                    "{} dark={dark} glass={glass}: {steps:?}",
+                    named.id
+                );
+                assert!(
+                    steps[4] - steps[0] >= 6.,
+                    "{} dark={dark} glass={glass}: {steps:?}",
+                    named.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn sidebar_tint_is_gentle_monotonic_and_can_still_be_opaque() {
         assert_eq!(super::sidebar_tint_strength(0), 0.);
@@ -257,6 +299,81 @@ pub struct Palette {
     pub edge: Hsla,
     /// Colour, used sparingly: kinds, places, chips, bars and badges.
     pub tints: Tints,
+    /// The material of raised controls; see [`Glass`].
+    pub glass: Glass,
+}
+
+/// Glass on the controls themselves, following the window's preset. Over a
+/// see-through window (Clear, Frost, Tinted) it is liquid: a clear body that
+/// is brighter at the top, a light rim and a soft lift. Over Solid it is
+/// solid glass: an opaque body with the same bevel and light, so the look
+/// holds without the desktop showing through. Tinted colours it with the
+/// accent. Light themes get a pale, frosted version.
+#[derive(Clone, Copy)]
+pub struct Glass {
+    /// Off (the setting, or high contrast): controls keep flat fills.
+    pub on: bool,
+    pub dark: bool,
+    /// The body, top to bottom.
+    pub top: Hsla,
+    pub bottom: Hsla,
+    /// The 1px rim catching the light.
+    pub rim: Hsla,
+    /// How far raised glass lifts off the window: shadow strength, 0 to 1.
+    pub lift: f32,
+}
+
+impl Glass {
+    fn new(settings: &Settings, dark: bool, see_through: bool, accent: Hsla) -> Glass {
+        let white = |a: f32| hsla(0., 0., 1., a);
+        let black = |a: f32| hsla(0., 0., 0., a);
+        let on = settings.glass_controls && !HIGH_CONTRAST.load(Ordering::Relaxed);
+        if !dark {
+            // Frosted white over light surfaces.
+            return Glass {
+                on,
+                dark,
+                top: white(0.6),
+                bottom: white(0.45),
+                rim: black(0.05),
+                lift: 0.45,
+            };
+        }
+        if !see_through {
+            // Solid glass: opaque, in the frame's hue, lit from above.
+            let tint = shell_tint(settings, 1.);
+            let body = |l: f32| hsla(tint.h, (tint.s * 0.5).min(0.3), l, 1.);
+            return Glass {
+                on,
+                dark,
+                top: body(0.132),
+                bottom: body(0.118),
+                rim: white(0.05),
+                lift: 1.,
+            };
+        }
+        // Liquid: Clear is the clearest, Frost milkier; custom sliders land
+        // between them by how opaque the window is.
+        let frost = ((settings.glass_opacity as f32 - 40.) / 34.).clamp(0., 1.);
+        if Preset::current(settings) == Some(Preset::Tinted) {
+            return Glass {
+                on,
+                dark,
+                top: Hsla { a: 0.075, ..accent },
+                bottom: Hsla { a: 0.04, ..accent },
+                rim: Hsla { l: (accent.l + 0.2).min(0.92), a: 0.11, ..accent },
+                lift: 0.8,
+            };
+        }
+        Glass {
+            on,
+            dark,
+            top: white(0.05 + 0.025 * frost),
+            bottom: white(0.028 + 0.02 * frost),
+            rim: white(0.06 + 0.025 * frost),
+            lift: 0.85,
+        }
+    }
 }
 
 /// Six tints and a neutral, each at least 3:1 against the theme's panes
@@ -503,10 +620,28 @@ pub fn contrast(a: Hsla, b: Hsla) -> f32 {
 /// Highest combined opacity of the window tint and the sidebar's: glass
 /// stays glass, however the sliders are set.
 const GLASS_CAP: f32 = 0.92;
+/// Replaced by `palette` once the surfaces are known.
+const GLASS_PLACEHOLDER: Glass = Glass {
+    on: false,
+    dark: true,
+    top: Hsla { h: 0., s: 0., l: 0., a: 0. },
+    bottom: Hsla { h: 0., s: 0., l: 0., a: 0. },
+    rim: Hsla { h: 0., s: 0., l: 0., a: 0. },
+    lift: 0.,
+};
 
 pub fn palette(settings: &Settings, cx: &App) -> Palette {
+    let mut palette = base_palette(settings, cx);
+    let dark = palette.text.l > 0.5;
+    palette.glass = Glass::new(settings, dark, glass_enabled(settings, dark), palette.accent);
+    palette
+}
+fn base_palette(settings: &Settings, cx: &App) -> Palette {
     let dark = gpui_component::Theme::global(cx).mode.is_dark();
-    let glass = glass_enabled(settings, dark);
+    surfaces(settings, dark, glass_enabled(settings, dark))
+}
+/// The theme's surfaces for these settings, dark or light, over glass or not.
+fn surfaces(settings: &Settings, dark: bool, glass: bool) -> Palette {
     let color = |value| Hsla::from(rgb(value));
     let named = named(&settings.palette);
     // The palette owns the accent, one for each theme.
@@ -531,13 +666,16 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
     let k = settings.palette_intensity.min(100) as f32 / 100.;
     if dark {
         let text = color(named.dark_text);
+        // Intensity is how much colour the frame takes: near grey at 0, the
+        // palette's colour well saturated at 100.
+        let chroma = (tint.s * (0.15 + 2.35 * k)).min(0.6);
         // Hue-aware solid steps for when glass is off: never pure black.
-        let solid = |l: f32| hsla(tint.h, tint.s * 0.6 * k, l, 1.);
+        let solid = |l: f32| hsla(tint.h, chroma * 0.8, l + 0.012 * k, 1.);
         // The frame's colour; the file list takes a faint share of it so the
         // step from sidebar to list is gentle, not abrupt.
         let frame = Hsla {
-            s: (tint.s * 1.3).min(0.6),
-            l: (tint.l + 0.06 * k).min(0.2),
+            s: chroma,
+            l: (tint.l + 0.04 + 0.06 * k).min(0.2),
             ..tint
         };
         let soft = glass && settings.blur == crate::settings::Blur::Soft;
@@ -570,25 +708,25 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             // than the frame, so the file list stays the calm surface.
             pane: if glass && settings.main_pane_glass {
                 Hsla {
-                    a: if soft { 0. } else { 0.16 * k },
+                    a: if soft { 0. } else { 0.06 + 0.14 * k },
                     ..frame
                 }
             } else if glass {
                 Hsla {
                     h: frame.h,
-                    s: (tint.s * (0.6 + 0.9 * k)).min(0.42),
+                    s: (chroma * 0.8).min(0.42),
                     l: tint.l * 0.7 + 0.02 + 0.025 * k,
                     a: 0.94,
                 }
             } else {
-                hsla(tint.h, (tint.s * (0.6 + 0.6 * k)).min(0.45), 0.06 + 0.012 * k, 1.)
+                hsla(tint.h, (chroma * 0.75).min(0.45), 0.06 + 0.012 * k, 1.)
             },
             // The frame (toolbar, tabs, status bar) and the sidebar carry the
             // palette's colour, a step lighter than the window tint so the
             // hue reads; the file list stays clear.
             chrome: if glass {
                 Hsla {
-                    a: if soft { 0.04 * k } else { 0.28 * k },
+                    a: if soft { 0.04 * k } else { 0.1 + 0.24 * k },
                     ..frame
                 }
             } else {
@@ -596,12 +734,12 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             },
             sidebar: if glass {
                 Hsla {
-                    s: (tint.s * 1.4).min(0.65),
-                    l: (tint.l + 0.08 * k).min(0.22),
+                    s: (chroma * 1.15).min(0.65),
+                    l: (tint.l + 0.04 + 0.07 * k).min(0.22),
                     a: if soft {
                         (side * 0.25).max(0.06 * k)
                     } else {
-                        side.max(0.42 * k)
+                        side.max(0.2 + 0.3 * k)
                     },
                     ..tint
                 }
@@ -637,6 +775,7 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             control_selected: Hsla::from(rgba(0xffffff2e)),
             edge: Hsla::from(rgba(if glass { 0xffffff1c } else { 0xffffff14 })),
             tints: Tints::new(true),
+            glass: GLASS_PLACEHOLDER,
         }
     } else {
         let text = color(named.light_text);
@@ -647,7 +786,7 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
         let surface = {
             let raw = color(named.light_sidebar);
             Hsla {
-                s: raw.s * (0.25 + 0.75 * k),
+                s: raw.s * (0.1 + 1.1 * k).min(1.),
                 ..raw
             }
         };
@@ -657,7 +796,7 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
         };
         Palette {
             text,
-            muted: hsla(text.h, text.s * 0.3, text.l + (1. - text.l) * 0.27, 1.),
+            muted: hsla(text.h, text.s * 0.3, text.l + (1. - text.l) * 0.22, 1.),
             // The frame (toolbar, tabs, status bar) shares the sidebar's
             // colour; the file list is a pale wash of it, never plain white.
             canvas: Hsla {
@@ -689,6 +828,7 @@ pub fn palette(settings: &Settings, cx: &App) -> Palette {
             control_selected: Hsla::from(rgba(0x00000018)),
             edge: Hsla::from(rgba(0x00000014)),
             tints: Tints::new(false),
+            glass: GLASS_PLACEHOLDER,
         }
     }
 }
@@ -704,6 +844,7 @@ pub fn apply(settings: &Settings, window: Option<&mut Window>, cx: &mut App) {
         Appearance::Dark => gpui_component::ThemeMode::Dark,
     };
     gpui_component::Theme::change(mode, None, cx);
+    crate::shell_menu::set_dark(mode.is_dark());
     let p = palette(settings, cx);
     gpui_component::Theme::update(cx, |t| {
         t.font_family = crate::tokens::FONT_UI.into();

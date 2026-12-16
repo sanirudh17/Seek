@@ -38,3 +38,19 @@ pub const BUTTON_HEIGHT: Pixels = px(28.);
 pub const FIELD_HEIGHT: Pixels = px(32.);
 /// Padding inside floating surfaces.
 pub const FLOAT_PADDING: Pixels = px(5.);
+
+thread_local! {
+    static SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+/// The window's scale (device pixels per pixel), set each frame.
+pub fn set_scale(scale: f32) {
+    SCALE.with(|s| s.set(scale));
+}
+/// `height` grown, by under a device pixel, to an even number of device
+/// pixels: text, whose capitals cover an even number of rows at the usual
+/// scales, can then sit exactly in its middle.
+pub fn even_device_height(height: f32) -> f32 {
+    let scale = SCALE.with(|s| s.get()).max(0.5);
+    let rows = (height * scale).round() as i64;
+    if rows % 2 == 0 { height } else { (rows + 1) as f32 / scale }
+}

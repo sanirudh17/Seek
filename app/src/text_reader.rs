@@ -1067,7 +1067,7 @@ impl Seek {
                     .rounded(crate::tokens::RADIUS_CONTROL)
                     .border_1()
                     .border_color(p.line)
-                    .on_scroll_wheel(|_, _, cx| {
+                    .on_scroll(|_, _, cx| {
                         // Keep trackpad scrolling over the code preview isolated
                         // so horizontal/vertical swipes never yank the Info panel.
                         cx.stop_propagation();
@@ -1893,14 +1893,18 @@ impl Seek {
                 .into_any_element()
         } else {
             let syntax = crate::appearance::SyntaxPalette::from_palette(p);
+            // The TextView scrolls itself as a virtual list, so only the
+            // blocks on screen are laid out and painted. Inside an outer
+            // scrolling div it laid out the whole document every frame, and a
+            // 70 KB note scrolled at about 30 FPS.
             div()
                 .id("markdown-reader")
                 .size_full()
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .items_center()
-                .p_6()
+                .pt_6()
+                .px_6()
                 .context_menu(|menu, window, _| {
                     super::daily::menu_style(menu, window).item(
                         PopupMenuItem::new("Copy").on_click(|_, window, cx| {
@@ -1908,16 +1912,28 @@ impl Seek {
                         }),
                     )
                 })
+                .children(self.front_matter_block(&document.text, p).map(|block| {
+                    div()
+                        .w_full()
+                        .max_w(px(900.))
+                        .flex_shrink_0()
+                        .line_height(px(27.))
+                        .text_size(px(16.))
+                        .child(block)
+                }))
                 .child(
                     div()
                         .w_full()
                         .max_w(px(900.))
+                        .flex_1()
+                        .min_h_0()
                         .line_height(px(27.))
                         .text_size(px(16.))
-                        .children(self.front_matter_block(&document.text, p))
                         .child(
                             gpui_base::TextView::new(self.text_reader.rendered.as_ref().unwrap())
                                 .selectable(true)
+                                .scrollable(true)
+                                .size_full()
                                 .code_block_highlighter(move |block| {
                                     let lang =
                                         block.lang().map(|l| fence_language(&l)).unwrap_or("text");
@@ -2014,7 +2030,11 @@ impl Seek {
                                 })
                                 .on_task_toggle({
                                     let owner = cx.entity().downgrade();
-                                    move |start, end, checked, window, cx| {
+                                    move |event, window, cx| {
+                                        let range = event.item_range();
+                                        let (start, end) = (range.start, range.end);
+                                        // The event carries the new state; Seek's toggle takes the shown one.
+                                        let checked = !event.checked();
                                         let _ = owner.update(cx, |this, cx| {
                                             this.with_reader(target, |this| {
                                                 this.toggle_rendered_task(start, end, checked, window, cx)
@@ -2043,7 +2063,19 @@ impl Seek {
                                 }),
                         ),
                 )
-                .children(task_controls)
+                .children(task_controls.map(|tasks| {
+                    div()
+                        .id("markdown-task-controls")
+                        .w_full()
+                        .max_h(px(240.))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pb_6()
+                        .child(tasks)
+                }))
                 .into_any_element()
         };
         let mut view = div().size_full().flex().flex_col().child(controls);

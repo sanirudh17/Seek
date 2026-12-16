@@ -225,9 +225,43 @@ pub fn hwnd(window: &gpui::Window) -> Option<HWND> {
         _ => None,
     }
 }
+/// Set while the window is hidden by "Keep running in the background".
+static HIDDEN_TO_STAY_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Whether Seek's window is on screen (not hidden to the background).
+pub fn is_visible(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0 })
+}
+/// Whether Seek's window is minimized to the taskbar.
+pub fn is_minimized(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) != 0 })
+}
+/// Closing with "Keep running in the background": hide, don't exit.
+pub fn hide(window: &gpui::Window) {
+    if let Some(h) = hwnd(window) {
+        HIDDEN_TO_STAY_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                h,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
+}
 pub fn restore(window: &mut gpui::Window) {
-    // The backend restores minimized windows and defers startup activation
-    // until the first painted frame. A direct ShowWindow here bypassed that.
+    // A window hidden to keep running is shown again first. Otherwise the
+    // backend restores minimized windows and defers startup activation
+    // until the first painted frame; a direct ShowWindow would bypass that.
+    if HIDDEN_TO_STAY_RUNNING.swap(false, std::sync::atomic::Ordering::Relaxed)
+        && let Some(h) = hwnd(window)
+    {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                h,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
+            );
+        }
+    }
     window.activate_window();
 }
 pub fn round(window: &gpui::Window) {

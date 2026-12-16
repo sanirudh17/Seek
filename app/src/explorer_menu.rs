@@ -210,9 +210,11 @@ pub fn refresh() {
     if unregistered || KEYS.iter().any(|key| stale(key) || read(&format!(r"{key}\command"), None).is_none()) {
         let _ = install();
     }
-    if is_default() && (stale(&format!(r"{}\{VERB}", DEFAULT_PARENTS[0])) || stale(WIN_E)) {
+    let default = is_default();
+    if default && (stale(&format!(r"{}\{VERB}", DEFAULT_PARENTS[0])) || stale(WIN_E)) {
         let _ = set_default(true);
     }
+    crate::dialog_reg::sync(default);
 }
 
 /// A seek.exe built by cargo and run from its `target` folder.

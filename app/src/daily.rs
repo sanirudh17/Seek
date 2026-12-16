@@ -41,6 +41,10 @@ pub(super) enum Action {
     GroupSelection,
     BatchRename,
     Properties,
+    /// The full Windows menu for the selection ("Show more options").
+    MoreOptions,
+    /// The full Windows menu for the folder's empty space.
+    FolderMoreOptions,
     Organize,
     NewFile,
     SuggestNames,
@@ -115,22 +119,52 @@ pub(super) fn menu_style(menu: PopupMenu, window: &Window) -> PopupMenu {
         .item_height(crate::tokens::MENU_ROW)
         .max_h((window.viewport_size().height - px(24.)).max(px(120.)))
 }
+/// Shows Windows' menu for `target` (with the selection it belongs to) when
+/// the setting asks for it, flipped by Shift. Returns whether it did.
+pub(super) fn windows_menu_instead(
+    owner: &WeakEntity<Seek>,
+    target: &std::path::Path,
+    window: &gpui::Window,
+    cx: &App,
+) -> bool {
+    let Some(view) = owner.upgrade() else {
+        return false;
+    };
+    let this = view.read(cx);
+    if this.preferences.windows_context_menu == window.modifiers().shift {
+        return false;
+    }
+    let selected = &this.table.read(cx).delegate().selected_many;
+    let paths = if selected.contains(target) {
+        selected.iter().cloned().collect()
+    } else {
+        vec![target.to_path_buf()]
+    };
+    crate::shell_menu::show(crate::shell_menu::Target::Items(paths), window.modifiers().shift);
+    true
+}
+
 pub(super) fn actions_menu(
     menu: PopupMenu,
     owner: WeakEntity<Seek>,
     target: Option<PathBuf>,
     target_is_folder: bool,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> PopupMenu {
-    actions_menu_selection(menu, owner, target, target_is_folder, None, cx)
+    actions_menu_selection(menu, owner, target, target_is_folder, None, window, cx)
 }
+/// A file's menu, laid out like Windows 11's: the everyday commands with
+/// their icons and shortcuts, the rest under More, and Windows' own full
+/// menu last.
 pub(super) fn actions_menu_selection(
     mut menu: PopupMenu,
     owner: WeakEntity<Seek>,
     target: Option<PathBuf>,
     target_is_folder: bool,
     selection: Option<Vec<PathBuf>>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> PopupMenu {
     let (selected, destination) = owner
         .upgrade()
@@ -148,131 +182,125 @@ pub(super) fn actions_menu_selection(
             }
         })
         .unwrap_or_default();
-    let tab_owner = owner.clone();
-    let tab_target = target.clone();
+    // Row delegates supply a snapshot, so this does not borrow TableState
+    // while the table's context-menu callback is already using it.
+    let multiple = selection.as_ref().is_some_and(|paths| paths.len() > 1);
+    // Windows' menu for the same items starts building now, so Show more
+    // options opens at once.
+    let menu_items = selection
+        .clone()
+        .filter(|paths| !paths.is_empty())
+        .or_else(|| target.clone().map(|path| vec![path]));
+    if let Some(paths) = menu_items {
+        crate::shell_menu::prepare(crate::shell_menu::Target::Items(paths));
+    }
+    let archive = target.as_ref().is_some_and(|p| crate::archive::extractable(p));
+    let cloud = target.as_ref().is_some_and(|p| crate::cloud::is_placeholder(p));
+    let act = |item: PopupMenuItem, action: Action, enabled: bool| {
+        let owner = owner.clone();
+        let target = target.clone();
+        item.disabled(!enabled).on_click(move |_, window, cx| {
+            let _ = owner.update(cx, |this, cx| this.file_action(action, target.clone(), window, cx));
+        })
+    };
+    let open_icon = if target_is_folder { "icons/folder-open.svg" } else { "icons/external-link.svg" };
+    menu = menu.item(act(keyed("Open", "Enter").icon(icon(open_icon)), Action::Open, selected));
     if target_is_folder {
-        menu = menu.item(PopupMenuItem::new("Open folder in new tab").on_click(
+        let tab_owner = owner.clone();
+        let tab_target = target.clone();
+        menu = menu.item(keyed("Open in new tab", "").icon(icon("icons/plus.svg")).on_click(
             move |_, window, cx| {
-                let _ = tab_owner.update(cx, |this, cx| {
-                    this.new_tab(tab_target.clone(), window, cx);
-                });
+                let _ = tab_owner.update(cx, |this, cx| this.new_tab(tab_target.clone(), window, cx));
             },
         ));
         let pane_owner = owner.clone();
         let pane_target = target.clone();
-        menu = menu.item(PopupMenuItem::new("Open folder in new pane").on_click(
+        menu = menu.item(keyed("Open in new pane", "").icon(icon("icons/columns-3.svg")).on_click(
             move |_, window, cx| {
                 let _ = pane_owner.update(cx, |this, cx| {
-                    this.split_pane(
-                        crate::pane_layout::Axis::Horizontal,
-                        pane_target.clone(),
-                        window,
-                        cx,
-                    );
+                    this.split_pane(crate::pane_layout::Axis::Horizontal, pane_target.clone(), window, cx);
                 });
             },
         ));
-    }
-    // Row delegates supply a snapshot, so this does not borrow TableState
-    // while the table's context-menu callback is already using it.
-    let multiple = selection.as_ref().is_some_and(|paths| paths.len() > 1);
-    // Less common actions and saved programs remain searchable in Jump.
-    for (label, action, enabled) in [
-        ("Open", Action::Open, selected),
-        ("Quick Look", Action::QuickLook, selected),
-        (
-            "Open in document pane",
-            Action::DocumentPane,
-            selected && !target_is_folder,
-        ),
-        ("Open with...", Action::OpenWith, selected),
-        (
-            "Show in folder",
-            Action::ShowInFolder,
-            selected
-                && target
-                    .as_ref()
-                    .is_none_or(|p| p.parent().is_some()),
-        ),
-        ("Reveal in Explorer", Action::Reveal, selected),
-        ("Copy", Action::Copy, selected),
-        ("Cut", Action::Cut, selected),
-        ("Paste", Action::Paste, destination),
-        ("Copy path", Action::Path, selected),
-        (
-            if multiple {
-                "Batch rename..."
-            } else {
-                "Rename"
-            },
-            if multiple {
-                Action::BatchRename
-            } else {
-                Action::Rename
-            },
+    } else {
+        menu = menu.item(act(
+            keyed("Open with…", "").icon(icon("icons/app-window.svg")),
+            Action::OpenWith,
             selected,
-        ),
-        (
-            "Suggest names...",
-            Action::SuggestNames,
-            selected && !target_is_folder,
-        ),
-        (
-            "Organize folder...",
-            Action::Organize,
-            selected && target_is_folder && !multiple,
-        ),
-        (
-            "Add to sidebar",
-            Action::AddToSidebar,
-            selected && target_is_folder && !multiple,
-        ),
-        (
-            "Extract here",
-            Action::Extract,
-            selected
-                && target
-                    .as_ref()
-                    .is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))),
-        ),
-        ("Compress to ZIP", Action::Compress, selected),
-        (
-            "Download from the cloud",
+        ));
+    }
+    menu = menu
+        .item(act(keyed("Quick Look", "Space").icon(icon("icons/eye.svg")), Action::QuickLook, selected))
+        .separator()
+        .item(act(keyed("Cut", "Ctrl+X").icon(icon("icons/scissors.svg")), Action::Cut, selected))
+        .item(act(keyed("Copy", "Ctrl+C").icon(icon("icons/copy.svg")), Action::Copy, selected))
+        .item(act(keyed("Paste", "Ctrl+V").icon(icon("icons/clipboard-paste.svg")), Action::Paste, destination))
+        .item(if multiple {
+            act(keyed("Rename…", "F2").icon(icon("icons/pencil.svg")), Action::BatchRename, selected)
+        } else {
+            act(keyed("Rename", "F2").icon(icon("icons/pencil.svg")), Action::Rename, selected)
+        })
+        .item(act(keyed("Copy as path", "Ctrl+Shift+C").icon(icon("icons/link.svg")), Action::Path, selected))
+        .item(act(keyed("Delete", "Delete").icon(icon("icons/trash.svg")), Action::Recycle, selected))
+        .separator();
+    if archive {
+        menu = menu.item(act(keyed("Extract here", "").icon(icon("icons/archive.svg")), Action::Extract, selected));
+    }
+    menu = menu.item(act(
+        keyed("Compress to ZIP", "").icon(icon("icons/file-archive.svg")),
+        Action::Compress,
+        selected,
+    ));
+    if cloud {
+        menu = menu.item(act(
+            keyed("Download from the cloud", "").icon(icon("icons/cloud-download.svg")),
             Action::Download,
-            selected && target.as_ref().is_some_and(|p| crate::cloud::is_placeholder(p)),
-        ),
-        ("Move to Recycle Bin", Action::Recycle, selected),
-        ("New folder", Action::NewFolder, destination),
-        ("Properties", Action::Properties, selected),
-    ] {
-        if matches!(
-            action,
-            Action::Copy | Action::Rename | Action::BatchRename | Action::NewFolder
-        ) {
-            menu = menu.separator();
-        }
+            selected,
+        ));
+    }
+    let more = {
         let owner = owner.clone();
         let target = target.clone();
-        menu = menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
-            move |_, window, cx| {
-                let _ = owner.update(cx, |this, cx| {
-                    this.file_action(action, target.clone(), window, cx)
-                });
-            },
-        ));
-    }
-    let commands = owner.clone();
-    menu = menu
-        .separator()
-        .item(
-            PopupMenuItem::new("More actions in Jump...").on_click(move |_, window, cx| {
+        PopupMenu::build(window, cx, move |more, window, _| {
+            let act = |item: PopupMenuItem, action: Action, enabled: bool| {
+                let owner = owner.clone();
+                let target = target.clone();
+                item.disabled(!enabled).on_click(move |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.file_action(action, target.clone(), window, cx));
+                })
+            };
+            let in_folder = selected && target.as_ref().is_none_or(|p| p.parent().is_some());
+            let mut more = menu_style(more, window)
+                .accessibility_label("More")
+                .item(act(keyed("Show in folder", "Ctrl+Shift+O"), Action::ShowInFolder, in_folder))
+                .item(act(keyed("Reveal in Explorer", ""), Action::Reveal, selected));
+            if !target_is_folder {
+                more = more
+                    .item(act(keyed("Open in document pane", ""), Action::DocumentPane, selected))
+                    .item(act(keyed("Suggest names…", ""), Action::SuggestNames, selected));
+            } else if !multiple {
+                more = more
+                    .item(act(keyed("Organize folder…", ""), Action::Organize, selected))
+                    .item(act(keyed("Add to sidebar", ""), Action::AddToSidebar, selected));
+            }
+            let commands = owner.clone();
+            more.separator().item(keyed("More actions in Jump…", "").on_click(move |_, window, cx| {
                 let commands = commands.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = commands.update(cx, |this, cx| this.open_command_palette(window, cx));
                 });
-            }),
-        );
-    menu
+            }))
+        })
+    };
+    menu.item(PopupMenuItem::submenu("More", more).icon(icon("icons/ellipsis.svg")))
+        .separator()
+        .item(act(keyed("Properties", "Alt+Enter").icon(icon("icons/wrench.svg")), Action::Properties, selected))
+        .separator()
+        .item(act(
+            keyed("Show more options", "").icon(icon("icons/panel-top.svg")),
+            Action::MoreOptions,
+            selected,
+        ))
 }
 /// What the empty-space menu shows, read before it is built: list menus open
 /// while the table is borrowed, so the menu must not read the table itself.
@@ -283,114 +311,150 @@ pub(super) struct Background {
     pub sort: Option<(usize, gpui_component::table::ColumnSort)>,
     pub hidden: bool,
 }
-/// A menu row with its shortcut aligned on the right.
+fn icon(path: &'static str) -> gpui_component::Icon {
+    // Windows 11's menu icons are 16 px.
+    gpui_component::Icon::empty().path(path).size(px(16.))
+}
+/// A menu row with its shortcut aligned on the right, as Windows shows them.
 fn keyed(label: &'static str, keys: &'static str) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         use gpui_component::ActiveTheme;
         div()
             .flex()
             .flex_1()
-            .min_w(px(168.))
+            .min_w(px(176.))
             .items_center()
-            .gap_4()
+            .gap_6()
             .child(div().flex_1().child(label))
             .when(!keys.is_empty(), |row| {
                 row.child(
                     div()
-                        .font_family(crate::tokens::FONT_MONO)
-                        .text_size(crate::tokens::TEXT_CAPTION)
+                        .text_size(crate::tokens::TEXT_CAPTION + px(1.))
                         .text_color(cx.theme().muted_foreground)
                         .child(keys),
                 )
             })
     })
+    .accessibility_label(label)
 }
-/// Right-click on empty space in a folder: create, organize, paste, and the
-/// folder's view and sort. The current view and sort are checked.
+/// Right-click on empty space in a folder, like Windows 11's: paste, the
+/// view and sort, new items, properties, and Windows' own full menu.
 pub(super) fn background_menu(
     mut menu: PopupMenu,
     owner: WeakEntity<Seek>,
     state: Background,
+    window: &mut Window,
+    cx: &mut App,
 ) -> PopupMenu {
     use gpui_component::table::ColumnSort;
+    // The Windows menu instead when the setting asks for it (Shift flips it).
+    let windows = owner
+        .upgrade()
+        .is_some_and(|view| view.read(cx).preferences.windows_context_menu != window.modifiers().shift);
+    if windows && let Some(folder) = state.folder.clone().filter(|folder| folder.is_dir()) {
+        crate::shell_menu::show(crate::shell_menu::Target::Background(folder), window.modifiers().shift);
+        return menu.handled();
+    }
+    if let Some(folder) = state.folder.clone() {
+        crate::shell_menu::prepare(crate::shell_menu::Target::Background(folder));
+    }
     let has_folder = state.folder.is_some();
-    let act = |menu: PopupMenu, item: PopupMenuItem, action: Action, enabled: bool| {
+    let act = {
         let owner = owner.clone();
         let folder = state.folder.clone();
-        menu.item(item.disabled(!enabled).on_click(move |_, window, cx| {
-            let _ = owner.update(cx, |this, cx| {
-                this.file_action(action, folder.clone(), window, cx)
-            });
-        }))
+        move |item: PopupMenuItem, action: Action, enabled: bool| {
+            let owner = owner.clone();
+            let folder = folder.clone();
+            item.disabled(!enabled).on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |this, cx| this.file_action(action, folder.clone(), window, cx));
+            })
+        }
     };
-    menu = act(
-        menu,
-        keyed("New Folder", "Ctrl+Shift+N"),
-        Action::NewFolder,
-        has_folder,
-    );
-    menu = act(menu, keyed("New File", ""), Action::NewFile, has_folder);
-    menu = act(
-        menu,
-        keyed("Organize Folder", ""),
-        Action::Organize,
-        has_folder,
-    );
-    menu = act(
-        menu,
-        keyed("Properties", ""),
-        Action::Properties,
-        has_folder,
-    );
-    menu = menu.separator();
-    menu = act(menu, keyed("Paste", "Ctrl+V"), Action::Paste, has_folder);
-    menu = menu.separator();
-    for (label, keys, view) in [
-        ("As List", "Ctrl+1", View::List),
-        ("As Grid", "Ctrl+2", View::Icons),
-        ("As Columns", "Ctrl+4", View::Columns),
-    ] {
+    menu = menu
+        .item(act(keyed("Paste", "Ctrl+V").icon(icon("icons/clipboard-paste.svg")), Action::Paste, has_folder))
+        .separator();
+    let view = {
         let owner = owner.clone();
-        menu = menu.item(keyed(label, keys).checked(state.view == view).on_click(
-            move |_, window, cx| {
-                let _ = owner.update(cx, |this, cx| {
-                    this.set_view(view, cx);
-                    this.save_preferences(window, cx);
-                });
-            },
-        ));
-    }
-    let options_owner = owner.clone();
-    menu = menu.item(keyed("Icon View Options…", "Ctrl+J").on_click(move |_, window, cx| {
-        let _ = options_owner.update(cx, |this, cx| this.toggle_icon_options(window, cx));
-    }));
-    menu = menu.separator();
+        let current = state.view;
+        PopupMenu::build(window, cx, move |view_menu, window, _| {
+            let mut view_menu = menu_style(view_menu, window).accessibility_label("View");
+            for (label, keys, view) in [
+                ("List", "Ctrl+1", View::List),
+                ("Grid", "Ctrl+2", View::Icons),
+                ("Columns", "Ctrl+4", View::Columns),
+                ("Photos", "Ctrl+5", View::Photos),
+            ] {
+                let owner = owner.clone();
+                view_menu = view_menu.item(keyed(label, keys).checked(current == view).on_click(
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.set_view(view, cx);
+                            this.save_preferences(window, cx);
+                        });
+                    },
+                ));
+            }
+            let options_owner = owner.clone();
+            view_menu.separator().item(keyed("Icon view options…", "Ctrl+J").on_click(
+                move |_, window, cx| {
+                    let _ = options_owner.update(cx, |this, cx| this.toggle_icon_options(window, cx));
+                },
+            ))
+        })
+    };
+    let sort = {
+        let owner = owner.clone();
+        let current = state.sort;
+        PopupMenu::build(window, cx, move |sort_menu, window, _| {
+            let mut sort_menu = menu_style(sort_menu, window).accessibility_label("Sort by");
+            for (label, column, direction) in [
+                ("Name", 0, ColumnSort::Ascending),
+                ("Date modified", 1, ColumnSort::Descending),
+                ("Size", 2, ColumnSort::Descending),
+                ("Kind", 3, ColumnSort::Ascending),
+            ] {
+                let owner = owner.clone();
+                sort_menu = sort_menu.item(
+                    keyed(label, "")
+                        .checked(current.is_some_and(|(c, _)| c == column))
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| this.sort_by(column, direction, window, cx));
+                        }),
+                );
+            }
+            sort_menu
+        })
+    };
+    let new = {
+        let act = act.clone();
+        PopupMenu::build(window, cx, move |new_menu, window, _| {
+            menu_style(new_menu, window)
+                .accessibility_label("New")
+                .item(act(keyed("Folder", "Ctrl+Shift+N").icon(icon("icons/folder.svg")), Action::NewFolder, has_folder))
+                .item(act(keyed("File", "").icon(icon("icons/file-plus.svg")), Action::NewFile, has_folder))
+        })
+    };
     let hidden_owner = owner.clone();
-    menu = menu.item(
-        keyed("Show Hidden Files", "")
-            .checked(state.hidden)
-            .on_click(move |_, window, cx| {
-                let _ = hidden_owner.update(cx, |this, cx| this.toggle_hidden(window, cx));
-            }),
-    );
-    menu = menu.separator();
-    for (label, column, direction) in [
-        ("Sort by Name", 0, ColumnSort::Ascending),
-        ("Sort by Date Modified", 1, ColumnSort::Descending),
-        ("Sort by Size", 2, ColumnSort::Descending),
-        ("Sort by Kind", 3, ColumnSort::Ascending),
-    ] {
-        let owner = owner.clone();
-        menu = menu.item(
-            keyed(label, "")
-                .checked(state.sort.is_some_and(|(c, _)| c == column))
+    menu.item(PopupMenuItem::submenu("View", view).icon(icon("icons/layout-grid.svg")))
+        .item(PopupMenuItem::submenu("Sort by", sort).icon(icon("icons/arrow-down-up.svg")))
+        .item(
+            keyed("Show hidden files", "")
+                .icon(icon("icons/eye.svg"))
+                .checked(state.hidden)
                 .on_click(move |_, window, cx| {
-                    let _ =
-                        owner.update(cx, |this, cx| this.sort_by(column, direction, window, cx));
+                    let _ = hidden_owner.update(cx, |this, cx| this.toggle_hidden(window, cx));
                 }),
-        );
-    }
-    menu
+        )
+        .separator()
+        .item(PopupMenuItem::submenu("New", new).icon(icon("icons/plus.svg")).disabled(!has_folder))
+        .item(act(keyed("Organize folder…", "").icon(icon("icons/folder-tree.svg")), Action::Organize, has_folder))
+        .item(act(keyed("Properties", "Alt+Enter").icon(icon("icons/wrench.svg")), Action::Properties, has_folder))
+        .separator()
+        .item(act(
+            keyed("Show more options", "").icon(icon("icons/panel-top.svg")),
+            Action::FolderMoreOptions,
+            has_folder,
+        ))
 }
 pub(super) fn kind_menu(mut menu: PopupMenu, owner: WeakEntity<Seek>) -> PopupMenu {
     menu = menu
@@ -463,7 +527,7 @@ impl Seek {
         let path = target.cloned().or_else(|| {
             self.selected(cx)
                 .filter(|r| r.file.kind & 3 == seek_engine::walk::KIND_DIR)
-                .map(|r| r.file.path)
+                .map(|r| r.file.path.clone())
         });
         path.filter(|p| {
             self.table
@@ -572,7 +636,7 @@ impl Seek {
         }
         if matches!(action, Action::AddToSidebar) {
             let folder = target
-                .or_else(|| self.selected(cx).map(|r| r.file.path))
+                .or_else(|| self.selected(cx).map(|r| r.file.path.clone()))
                 .filter(|path| path.is_dir());
             if let Some(folder) = folder {
                 self.pin_folder_to_sidebar(folder, window, cx);
@@ -582,6 +646,19 @@ impl Seek {
         if matches!(action, Action::Organize) {
             let folder = target.filter(|path| path.is_dir());
             self.open_organize(folder, window, cx);
+            return;
+        }
+        if matches!(action, Action::MoreOptions) {
+            let paths = self.command_selection(target.as_ref(), cx);
+            if !paths.is_empty() {
+                crate::shell_menu::show_more(crate::shell_menu::Target::Items(paths));
+            }
+            return;
+        }
+        if matches!(action, Action::FolderMoreOptions) {
+            if let Some(folder) = target.filter(|path| path.is_dir()) {
+                crate::shell_menu::show_more(crate::shell_menu::Target::Background(folder));
+            }
             return;
         }
         if matches!(action, Action::SaveSearch) {
@@ -669,14 +746,14 @@ impl Seek {
             return;
         }
         if matches!(action, Action::ShowInFolder) {
-            let path = target.or_else(|| self.selected(cx).map(|row| row.file.path));
+            let path = target.or_else(|| self.selected(cx).map(|row| row.file.path.clone()));
             if let Some(path) = path {
                 self.show_in_folder(path, window, cx);
             }
             return;
         }
         if matches!(action, Action::DocumentPane) {
-            let path = target.or_else(|| self.selected(cx).map(|row| row.file.path));
+            let path = target.or_else(|| self.selected(cx).map(|row| row.file.path.clone()));
             if let Some(path) = path {
                 self.open_document_pane(path, window, cx);
             }
@@ -684,7 +761,7 @@ impl Seek {
         }
         let path = target
             .clone()
-            .or_else(|| self.selected(cx).map(|r| r.file.path));
+            .or_else(|| self.selected(cx).map(|r| r.file.path.clone()));
         let selected_paths = {
             let data = self.table.read(cx).delegate();
             if !data.selected_many.is_empty()
@@ -969,6 +1046,23 @@ impl Seek {
     }
     pub(super) fn run_file_op(&mut self, op: Operation, window: &Window, cx: &mut Context<Self>) {
         let owner = self.next_op_owner.take();
+        // Drives, the user's folders and Windows' known folders are never
+        // moved, however the move was asked for: a drop, cut and paste, or
+        // the shelf. They can still be copied.
+        if let Operation::Move { paths, .. } = &op
+            && let Some(kept) = crate::file_ops::kept_in_place(paths)
+        {
+            let name = kept
+                .file_name()
+                .map_or_else(|| kept.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+            let error = format!("{name} stays where it is. Copy it instead.");
+            if let Some(job) = &owner {
+                crate::mcp::owner::started(job, Some(error.clone()));
+            }
+            self.message = Some(error);
+            cx.notify();
+            return;
+        }
         let pending_toast = if owner.is_none() {
             self.toast_for_op(&op)
         } else {

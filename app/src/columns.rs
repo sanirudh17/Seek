@@ -225,7 +225,7 @@ impl Seek {
         match key {
             "right" => {
                 if let Some(row) = self.selected(cx).filter(is_dir) {
-                    self.column_enter(row.file.path, None, window, cx);
+                    self.column_enter(row.file.path.clone(), None, window, cx);
                 }
                 true
             }
@@ -457,7 +457,7 @@ impl Seek {
             .flex()
             .size_full()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 if !active {
                     return;
                 }
@@ -547,9 +547,11 @@ impl Seek {
         atlas: &Atlas,
         cache: &Arc<Mutex<media::Cache>>,
     ) -> Div {
+        // The full width of the column (the list insets it), so hover and
+        // selection are one even band with the chevron at its right edge.
         div()
+            .w_full()
             .h(px(ROW))
-            .mx_1()
             .px_2()
             .flex()
             .items_center()
@@ -557,6 +559,7 @@ impl Seek {
             // The list's cell size (gpui-component text_sm, 0.875 rem), so split
             // panes in different views show the same type.
             .text_size(rems(0.875))
+            .line_height(px(20.))
             .text_color(p.text)
             .rounded(crate::tokens::RADIUS_ROW)
             .bg(if chosen {
@@ -570,6 +573,9 @@ impl Seek {
                 div()
                     .size(px(16.))
                     .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .child(super::interface::file_image(row, 16., atlas, cache, false)),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
@@ -577,6 +583,7 @@ impl Seek {
                 d.child(
                     Icon::new(Glyph::ChevronRight)
                         .size(px(12.))
+                        .flex_shrink_0()
                         .text_color(p.muted),
                 )
             })
@@ -720,6 +727,7 @@ impl Seek {
         )
         .track_scroll(&scroll)
         .size_full()
+        .px_1()
         .py_1();
         frame
             .child(div().flex_1().min_h_0().child(list))
@@ -879,6 +887,7 @@ impl Seek {
                                     context_owner.clone(),
                                     Some(context_path.clone()),
                                     dir,
+                                    window,
                                     cx,
                                 )
                             })
@@ -895,6 +904,7 @@ impl Seek {
             list.track_focus(&table.read(cx).focus_handle(cx))
         })
         .size_full()
+        .px_1()
         .py_1();
         frame
             .child(div().flex_1().min_h_0().child(list))
@@ -956,9 +966,9 @@ impl Seek {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(row.name.clone()),
             )
-            .child(line("Kind", row.kind.clone()))
+            .child(line("Kind", row.kind.to_string()))
             .child(line("Size", row.size.clone()))
-            .child(line("Modified", row.modified.clone()))
+            .child(line("Modified", row.modified.to_string()))
             .into_any_element()
     }
 }

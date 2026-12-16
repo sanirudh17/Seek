@@ -2022,7 +2022,7 @@ mod tests {
         assert!(got > 0, "expected decoded PCM bytes from MP4 audio stream");
         assert_eq!(got % AUDIO_FRAME_BYTES, 0);
         let non_zero = pcm[..got]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .any(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > 100);
         assert!(non_zero, "expected audible sine-wave PCM samples, got silence");
 
@@ -2032,7 +2032,7 @@ mod tests {
         assert!(muted_pcm.iter().all(|&b| b == 0));
 
         let mut ramp_out = vec![0u8; AUDIO_FRAME_BYTES * 200];
-        for frame in ramp_out.chunks_exact_mut(AUDIO_FRAME_BYTES) {
+        for frame in ramp_out.as_chunks_mut::<AUDIO_FRAME_BYTES>().0 {
             let s = 10_000i16.to_le_bytes();
             frame[0..2].copy_from_slice(&s);
             frame[2..4].copy_from_slice(&s);

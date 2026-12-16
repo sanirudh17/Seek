@@ -1,23 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["app", "crates/engine", "crates/seek-cli", "crates/seek-helper"]
-exclude = ["vendor/gpui-component", "vendor/gpui-windows"]
+members = ["app", "crates/engine", "crates/seek-cli", "crates/seek-helper", "crates/seek-dialog"]
+exclude = ["vendor/gpui-component", "vendor/gpui-platform-windows", "vendor/gpui-renderer-d3d11"]
 
 [workspace.package]
 edition = "2024"
-version = "1.2.2"
+version = "1.3.0"
 license = "MIT"
 
 [workspace.dependencies]
-gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed", rev = "279fe070bb389b79652e52065b2f001edcc0b11b", default-features = false, features = ["windows-manifest"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui-component = { path = "vendor/gpui-component/crates/component" }
 anyhow = "1"
 
+# Seek's Windows backend and renderer changes; see each crate's SEEK-PATCHES.md.
 [patch.crates-io]
-gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed", rev = "279fe070bb389b79652e52065b2f001edcc0b11b" }
-
-[patch."https://github.com/zed-industries/zed"]
-gpui_windows = { path = "vendor/gpui-windows" }
+gpui_platform_windows = { path = "vendor/gpui-platform-windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui-renderer-d3d11" }
 
 [profile.release]
 opt-level = 3
@@ -35,3 +34,12 @@ debug = 0
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Optimized like release, but quick to rebuild: for measuring start-up and
+# folder loads while working on them. Ship builds always use `release`.
+[profile.profiling]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

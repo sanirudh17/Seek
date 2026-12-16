@@ -1,7 +1,7 @@
 //! Opt-in benchmark diagnostics; disk writes run on their own blocking worker.
 #[cfg(feature = "benchmarks")]
 mod enabled {
-    use gpui_windows::seek_observer::{SeekFrameEvent, install_seek_frame_observer};
+    use gpui_platform_windows::seek_observer::{SeekFrameEvent, install_seek_frame_observer};
     use std::{
         io::Write,
         path::PathBuf,
@@ -155,6 +155,7 @@ mod enabled {
             let _ = state.tx.send(serde_json::json!({
                 "interaction": name, "detail": detail,
                 "entry_ms": state.boot.elapsed().as_secs_f64() * 1000.,
+                "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() * 1000.,
             }));
         }
     }
@@ -176,7 +177,10 @@ mod enabled {
             state.pending = Some(Pending {
                 record: serde_json::json!({ "generation": generation, "query": query, "native_input": native_input && started.is_some(),
                     "accessibility_active":accessibility_active, "applied_entry_ms": state.boot.elapsed().as_secs_f64() * 1000.,
-                    "rows": rows.iter().map(|r| &r.name).collect::<Vec<_>>(), "status": status }),
+                    // Names for checks that look for a file; capped, so a 100,000-row
+                    // folder doesn't time this serialisation instead of Seek.
+                    "rows": rows.iter().take(1000).map(|r| &r.name).collect::<Vec<_>>(),
+                    "row_count": rows.len(), "status": status }),
                 started,
             });
         }

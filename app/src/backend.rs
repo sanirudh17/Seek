@@ -9,10 +9,7 @@ use std::{
     thread,
     time::Instant,
 };
-use windows_sys::Win32::{
-    Storage::FileSystem::*,
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-};
+use windows_sys::Win32::Storage::FileSystem::*;
 
 /// The longest a changed index waits before the current view refreshes during catch-up.
 const REFRESH_COALESCE: std::time::Duration = std::time::Duration::from_millis(750);
@@ -22,14 +19,33 @@ const IDLE_REFRESH_COALESCE: std::time::Duration = std::time::Duration::from_sec
 /// Free tens of MB of search scratch pools once searching has been idle.
 const SEARCH_CACHE_IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// One listed item. Its data is shared: copying a row, as every view and
+/// re-sort does, only counts a reference, and changing a field copies it
+/// first if another view still holds it.
 #[derive(Clone)]
-pub struct Row {
+pub struct Row(std::sync::Arc<RowData>);
+impl std::ops::Deref for Row {
+    type Target = RowData;
+    fn deref(&self) -> &RowData {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Row {
+    fn deref_mut(&mut self) -> &mut RowData {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+#[derive(Clone)]
+pub struct RowData {
     pub file: Found,
     pub name: String,
-    pub folder: String,
-    pub modified: String,
+    /// Shared by the rows of one folder: a listing holds its path once.
+    pub folder: Arc<str>,
+    /// Shared by the rows modified in the same minute.
+    pub modified: Arc<str>,
     pub size: String,
-    pub kind: String,
+    /// Mostly one of a few fixed names, never copied per row.
+    pub kind: std::borrow::Cow<'static, str>,
     pub highlights: Vec<std::ops::Range<usize>>,
     pub sort_name: Vec<u8>,
     pub snippet: Option<String>,
@@ -71,7 +87,12 @@ pub enum Command {
     CancelContent(u64),
     ClearDocumentCache(u64),
     BrowseFinished(PathBuf, u64, Result<Vec<Found>, String>),
+    /// The start-up folder, read once for the first window and handed over,
+    /// with the rows the window shows, so the backend shares them.
+    BrowseSeeded(PathBuf, Result<Vec<Found>, String>, Vec<Row>),
     Open(PathBuf, bool),
+    /// The launch thread finished opening (or revealing) a file.
+    OpenFinished(PathBuf, bool, Result<(), String>),
     Stop,
     HelperStatus,
     HelperAction(bool),
@@ -108,6 +129,36 @@ pub struct Update {
     pub children: std::collections::HashMap<PathBuf, Vec<Row>>,
     pub cache_epoch: u64,
     pub progress_only: bool,
+    /// What these rows answer: folder, query and whether it was a search
+    /// inside files. The window shows them only for that same view, so rows
+    /// meant for one view can never land in another even if a generation
+    /// number were to line up.
+    pub view: Option<AnsweredView>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnsweredView {
+    pub scope: Option<PathBuf>,
+    pub text: String,
+    pub content: bool,
+}
+impl AnsweredView {
+    fn of(request: &Request) -> Option<Self> {
+        Some(Self {
+            scope: request.scope.clone(),
+            text: request.text.clone(),
+            content: request.content,
+        })
+    }
+    /// Whether a window showing this folder, query and mode may take the rows.
+    pub fn matches(&self, scope: Option<&std::path::Path>, text: &str, content: bool) -> bool {
+        self.content == content
+            && self.text.trim() == text.trim()
+            && match (self.scope.as_deref(), scope) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+                _ => false,
+            }
+    }
 }
 #[derive(Clone)]
 pub struct Backend {
@@ -134,7 +185,7 @@ pub fn start(
     async_channel::Receiver<Update>,
     thread::JoinHandle<()>,
 ) {
-    start_with_initial_scope(root, data, source, locations, None)
+    start_with_initial_scope(root, data, source, locations, None, false)
 }
 
 pub fn start_with_initial_scope(
@@ -143,6 +194,8 @@ pub fn start_with_initial_scope(
     source: seek_engine::SourceMode,
     locations: Vec<PathBuf>,
     initial_scope: Option<PathBuf>,
+    // The caller reads `initial_scope` itself and sends it as BrowseSeeded.
+    initial_seeded: bool,
 ) -> (
     Backend,
     async_channel::Receiver<Update>,
@@ -179,6 +232,7 @@ pub fn start_with_initial_scope(
                             ..Default::default()
                         },
                         generation: 0,
+                        view: None,
                         message: None,
                         started: None,
                         native_input: false,
@@ -231,7 +285,7 @@ pub fn start_with_initial_scope(
             let mut needs_cache_trim = false;
             let mut last_settled = false;
             let mut shown_ready = false;
-            let mut recent_files = Vec::<Found>::new();
+            let mut recent_files = Vec::<Row>::new();
             let mut cache_epoch=0u64;
             let mut content_cache: Option<(Vec<Row>, String)> = None;
             let mut content_failures = Vec::new();
@@ -242,7 +296,11 @@ pub fn start_with_initial_scope(
             let mut all_cache: Option<AllPage> = None;
             let mut browse = crate::browse::Cache::new(tx.clone());
             if let Some(folder) = initial_scope.as_ref() {
-                browse.refresh(folder);
+                if initial_seeded {
+                    browse.expect(folder);
+                } else {
+                    browse.refresh(folder);
+                }
             }
             let mut startup_locations=favorites.iter().filter(|(_,folder)|roots.iter().any(|root|crate::file_changes::under_any(folder,std::slice::from_ref(root)))).cloned().collect::<Vec<_>>();
             startup_locations.extend(roots.iter().map(|root|(root.display().to_string(),root.clone())));
@@ -289,11 +347,12 @@ pub fn start_with_initial_scope(
                             if (request.content_locations!=next.content_locations || request.remember_document_text!=next.remember_document_text || request.exclusions!=next.exclusions)
                                 && let Err(error)=crate::text_cache::maintain(&crate::text_cache::Config::new(&data,next.remember_document_text),&next.content_locations,&next.exclusions){eprintln!("Cannot maintain document cache: {error}");}
                             content_cache = None;
-                            if !next.content && next.text.trim().is_empty() && next.largest.is_none() && let Some(folder)=next.scope.as_ref(){browse.refresh(folder);}
+                            if !next.content && next.text.trim().is_empty() && next.largest.is_none() && let Some(folder)=next.scope.as_ref(){browse.revalidate(folder);}
                             if !request.same_view(&next) { recent_files.clear(); }
                             request = next;
                         },
                         Command::BrowseFinished(folder, revision, result) => { browse.finish(folder, revision, result); },
+                        Command::BrowseSeeded(folder, result, rows) => browse.seed(folder, result, &rows),
                         Command::Changed => {changed.store(false, Ordering::Relaxed); cache_epoch=cache_epoch.wrapping_add(1);if let Some(folder)=&request.scope{browse.refresh(folder);}},
                         Command::IndexChanged => {changed.store(false, Ordering::Relaxed); cache_epoch=cache_epoch.wrapping_add(1);},
                         Command::Rebuild => { engine.rebuild(); },
@@ -327,18 +386,26 @@ pub fn start_with_initial_scope(
                             helper.installed=seek_engine::helper::user_sid().and_then(|sid|seek_engine::helper::service_present(&sid)).unwrap_or(false);
                             helper.message=Some(match result{Ok(())=>if helper.installed{"Helper installed. Close and reopen Seek to enable fast indexing.".into()}else{"Helper removed. Standard indexing remains available.".into()},Err(e)=>e});
                         },
+                        Command::OpenFinished(path, reveal, result) => {
+                            #[cfg(feature = "benchmarks")]
+                            crate::metrics::interaction("shell_dispatch", serde_json::json!({"path": path, "reveal": reveal, "accepted": result.is_ok()}));
+                            if let Err(error) = result {
+                                message = Some(error);
+                            } else if !reveal {
+                                engine.record_open(&path);
+                                crate::media::record_open(&data, &path);
+                                cache_epoch=cache_epoch.wrapping_add(1);
+                            }
+                        }
                         Command::Open(path, reveal) => match std::fs::metadata(&path) {
                             Ok(_) => {
-                                let result = shell_open(&path, reveal);
-                                #[cfg(feature = "benchmarks")]
-                                crate::metrics::interaction("shell_dispatch", serde_json::json!({"path": path, "reveal": reveal, "accepted": result.is_ok()}));
-                                if let Err(error) = result {
-                                    message = Some(error);
-                                } else if !reveal {
-                                    engine.record_open(&path);
-                                    crate::media::record_open(&data, &path);
-                                    cache_epoch=cache_epoch.wrapping_add(1);
-                                }
+                                // Launch off this thread: Windows' security check of a large
+                                // download, or its prompt, must not stall searching.
+                                let reply = tx.clone();
+                                let target = path.clone();
+                                crate::launch::open(path, reveal, move |result| {
+                                    let _ = reply.send(Command::OpenFinished(target, reveal, result));
+                                });
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 #[cfg(feature = "benchmarks")]
@@ -388,12 +455,21 @@ pub fn start_with_initial_scope(
                 let mut rows = if !request.content && request.text.trim().is_empty() && request.largest.is_none() && let Some(folder)=request.scope.as_ref() {
                     // A direct folder listing is independent of a long catch-up index write lock.
                     // Keep its cached rows while a finite refresh validates this visit.
+                    let probe=Instant::now();
                     let files=browse.get(folder,request.show_hidden,&request.exclusions);
+                    let got_ms=probe.elapsed().as_secs_f64()*1000.;
                     match files {
                         Some(Ok(files))=>{
                             message=Some(if files.is_empty(){"This folder has no visible items.".into()}else{"Folder contents".into()});
-                            let mut files=files;files.sort_unstable_by(|a,b|b.mtime.cmp(&a.mtime).then(a.path.cmp(&b.path)));
-                            let stable=retain_browse_order(&recent_files,files);recent_files=stable.clone();stable.into_iter().map(|file| Row::with_dates(file, &mut dates)).collect()
+                            // The cache's own rows, shared: nothing is built again.
+                            let mut built=files;built.sort_unstable_by(|a,b|b.file.mtime.cmp(&a.file.mtime).then_with(|| a.file.path.as_os_str().cmp(b.file.path.as_os_str())));
+                            let sorted_ms=probe.elapsed().as_secs_f64()*1000.;
+                            let kept_ms=probe.elapsed().as_secs_f64()*1000.;
+                            let rows=retain_browse_order(&recent_files,built);recent_files=rows.clone();
+                            #[cfg(feature="benchmarks")]
+                            crate::metrics::interaction("browse_stages", serde_json::json!({"before_ms":work_started.elapsed().as_secs_f64()*1000.-probe.elapsed().as_secs_f64()*1000.,"get_ms":got_ms,"sorted_ms":sorted_ms,"kept_ms":kept_ms,"rows_ms":probe.elapsed().as_secs_f64()*1000.}));
+                            let _=(got_ms,sorted_ms,kept_ms);
+                            rows
                         },
                         Some(Err(error))=>{message=Some(format!("Folder unavailable: {error}"));vec![]},
                         None=>{message=Some("Indexing this folder...".into());vec![]},
@@ -412,7 +488,7 @@ pub fn start_with_initial_scope(
                             let update=Update {
                                 all_total:None,
                                 content_failures: partial.failures.clone(),
-                                rows: if progress_only {vec![]}else{partial.rows.clone()}, status: status.clone(), generation:request.generation,
+                                rows: if progress_only {vec![]}else{partial.rows.clone()}, status: status.clone(), generation:request.generation, view:AnsweredView::of(&request),
                                 message:Some(partial.message()),
                                 started:request.started, native_input:request.native_input,
                                 favorites:favorites.clone(), roots:roots.clone(), helper:helper.clone(),
@@ -469,7 +545,7 @@ pub fn start_with_initial_scope(
                                             .map(|file| Row::with_dates(file, &mut dates))
                                             .collect(),
                                         status: status.clone(),
-                                        generation: request.generation,
+                                        generation: request.generation, view: AnsweredView::of(&request),
                                         message: Some(format!("All locations · {total} items")),
                                         started: None,
                                         native_input: request.native_input,
@@ -500,7 +576,7 @@ pub fn start_with_initial_scope(
                                     };
                                     #[cfg(not(feature = "benchmarks"))]
                                     let mut files = engine.children(folder, request.show_hidden, &request.exclusions);
-                                    files.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
+                                    files.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.as_os_str().cmp(b.path.as_os_str())));
                                     Ok(files)
                                 })
                             } else { None };
@@ -518,21 +594,19 @@ pub fn start_with_initial_scope(
                                 engine.search(&query)
                             }) {
                                 Ok(files) => {
-                                    let files = if request.text.trim().is_empty() && request.largest.is_none() {
-                                        if request.scope.is_some() {
-                                            let stable = retain_browse_order(&recent_files, files);
-                                            recent_files = stable.clone();
-                                            stable
-                                        } else {
-                                        recent_files.clear();files
-                                        }
-                                    } else { recent_files.clear(); files };
+                                    if request.text.trim().is_empty() && request.largest.is_none() && request.scope.is_some() {
+                                        let rows = retain_browse_order(&recent_files, Row::reusing(&recent_files, files));
+                                        recent_files = rows.clone();
+                                        rows
+                                    } else {
+                                    recent_files.clear();
                                     files.into_iter().map(|file| {
                                         let mut row = Row::with_dates(file, &mut dates);
                                         if request.largest.is_some(){row.size=format!("≈ {}",if row.file.size>=1<<30{format!("{:.2} GB",row.file.size as f64/(1u64<<30)as f64)}else{format!("{:.1} KB",row.file.size as f64/1024.)});}
                                         row.highlights = crate::highlights::ranges(&row.name, &query);
                                         row
                                     }).collect()
+                                    }
                                 },
                                 Err(error) => {
                                     message = Some(error);
@@ -547,7 +621,7 @@ pub fn start_with_initial_scope(
                     }
                 } else if !request.content && request.text.trim().is_empty() && request.scope.is_none() && request.largest.is_none() {
                     message=Some("Recent files · indexing all locations...".into());
-                    browse.recent(&startup_locations,request.show_hidden,&request.exclusions).into_iter().map(|file|Row::with_dates(file,&mut dates)).collect()
+                    browse.recent(&startup_locations,request.show_hidden,&request.exclusions)
                 } else if !request.content && !request.text.trim().is_empty() && request.largest.is_none() {
                     // The index is still being built: walk the folder, or the
                     // person's own folders for All locations, with the same matching.
@@ -617,6 +691,7 @@ pub fn start_with_initial_scope(
                         rows,
                         status,
                         generation: request.generation,
+                        view: AnsweredView::of(&request),
                         message,
                         started: request.started.take(),
                         native_input: request.native_input,
@@ -643,22 +718,49 @@ pub fn start_with_initial_scope(
 /// while the person looks at them; what is new since (a finished download, a
 /// file saved by another app) goes first, newest first, where it is seen,
 /// and what is gone drops out. `files` comes newest first.
-fn retain_browse_order(previous: &[Found], files: Vec<Found>) -> Vec<Found> {
-    let known: std::collections::HashSet<&PathBuf> = previous.iter().map(|f| &f.path).collect();
-    let mut current: std::collections::HashMap<PathBuf, Found> = std::collections::HashMap::new();
-    let mut order = Vec::with_capacity(files.len());
-    for file in files {
-        if !known.contains(&file.path) {
-            order.push(file.path.clone());
-        }
-        current.insert(file.path.clone(), file);
+/// What browse ordering needs from a listed item: its path.
+trait Listed {
+    fn listed_path(&self) -> &std::ffi::OsStr;
+}
+impl Listed for Found {
+    fn listed_path(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
     }
-    for old in previous {
-        if current.contains_key(&old.path) {
-            order.push(old.path.clone());
-        }
+}
+impl Listed for Row {
+    fn listed_path(&self) -> &std::ffi::OsStr {
+        self.file.path.as_os_str()
     }
-    order.into_iter().filter_map(|path| current.remove(&path)).collect()
+}
+fn retain_browse_order<T: Listed>(previous: &[T], files: Vec<T>) -> Vec<T> {
+    // First visit, or nothing moved: the new order stands. Paths are keyed
+    // by their raw bytes, far cheaper to hash than path components.
+    if previous.is_empty()
+        || (previous.len() == files.len()
+            && previous.iter().zip(&files).all(|(a, b)| a.listed_path() == b.listed_path()))
+    {
+        return files;
+    }
+    let order: Vec<usize> = {
+        let known: std::collections::HashSet<&std::ffi::OsStr> =
+            previous.iter().map(|f| f.listed_path()).collect();
+        let mut current: std::collections::HashMap<&std::ffi::OsStr, usize> =
+            files.iter().enumerate().map(|(i, f)| (f.listed_path(), i)).collect();
+        let mut order: Vec<usize> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !known.contains(f.listed_path()))
+            .map(|(i, _)| i)
+            .collect();
+        for old in previous {
+            if let Some(i) = current.remove(old.listed_path()) {
+                order.push(i);
+            }
+        }
+        order
+    };
+    let mut slots: Vec<Option<T>> = files.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 fn helper_action(install: bool) -> Result<(), String> {
     use windows_sys::Win32::{System::Threading::*, UI::Shell::*};
@@ -709,24 +811,95 @@ fn helper_action(install: bool) -> Result<(), String> {
     }
 }
 
+/// A byte count as the Size column shows it.
+pub fn size_text(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024. * 1024. * 1024.))
+    }
+}
 impl Row {
     /// Whether two result lists show the same files with the same size,
     /// date and highlights, in the same order.
     pub fn same_rows(a: &[Row], b: &[Row]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| {
-                a.file.path == b.file.path
-                    && a.file.size == b.file.size
-                    && a.file.mtime == b.file.mtime
-                    && a.file.kind == b.file.kind
-                    && a.highlights == b.highlights
-                    && a.snippet == b.snippet
+                // Bytes, not Path's component-wise comparison: 100,000 of
+                // those took most of a frame.
+                std::sync::Arc::ptr_eq(&a.0, &b.0)
+                    || (a.file.path.as_os_str() == b.file.path.as_os_str()
+                        && a.file.size == b.file.size
+                        && a.file.mtime == b.file.mtime
+                        && a.file.kind == b.file.kind
+                        && a.highlights == b.highlights
+                        && a.snippet == b.snippet)
             })
+    }
+    /// Rows for `files`, sharing a row of `known` where it is the same file
+    /// unchanged (path, size, date and kind): a folder listed again then
+    /// holds one copy of its rows, the one the view already shows, rather
+    /// than a second copy of every name, path and date. Only new or changed
+    /// files get new rows. The order of `files` is kept.
+    pub(crate) fn reusing(known: &[Row], files: Vec<Found>) -> Vec<Row> {
+        fn same(row: &Row, file: &Found) -> bool {
+            row.file.path.as_os_str() == file.path.as_os_str()
+                && row.file.size == file.size
+                && row.file.mtime == file.mtime
+                && row.file.kind == file.kind
+                && row.file.score == file.score
+                && row.highlights.is_empty()
+                && row.snippet.is_none()
+        }
+        if known.is_empty() {
+            return Self::many(files);
+        }
+        // Most often nothing changed and the order is the same.
+        if known.len() == files.len() && known.iter().zip(&files).all(|(row, file)| same(row, file)) {
+            return known.to_vec();
+        }
+        let by_path: std::collections::HashMap<&std::ffi::OsStr, &Row> =
+            known.iter().map(|row| (row.file.path.as_os_str(), row)).collect();
+        let mut out: Vec<Option<Row>> = Vec::with_capacity(files.len());
+        let mut fresh = Vec::new();
+        let mut slots = Vec::new();
+        for file in files {
+            match by_path.get(file.path.as_os_str()) {
+                Some(row) if same(row, &file) => out.push(Some((*row).clone())),
+                _ => {
+                    slots.push(out.len());
+                    out.push(None);
+                    fresh.push(file);
+                }
+            }
+        }
+        for (slot, row) in slots.into_iter().zip(Self::many(fresh)) {
+            out[slot] = Some(row);
+        }
+        out.into_iter().flatten().collect()
+    }
+    /// Rows for many files at once, built on every core for a large folder.
+    /// The order of `files` is kept.
+    pub(crate) fn many(files: Vec<Found>) -> Vec<Row> {
+        use rayon::prelude::*;
+        if files.len() < 2_000 {
+            let mut dates = std::collections::HashMap::new();
+            return files.into_iter().map(|file| Row::with_dates(file, &mut dates)).collect();
+        }
+        files
+            .into_par_iter()
+            .with_min_len(1_024)
+            .map_init(std::collections::HashMap::new, |dates, file| Row::with_dates(file, dates))
+            .collect()
     }
     pub(crate) fn new(file: Found) -> Self {
         Self::with_date(file, None)
     }
-    fn date(mtime: u32) -> String {
+    fn date(mtime: u32) -> Arc<str> {
         chrono::DateTime::from_timestamp(mtime as i64, 0)
             .map(|d| {
                 d.with_timezone(&chrono::Local)
@@ -734,10 +907,27 @@ impl Row {
                     .to_string()
             })
             .unwrap_or_default()
+            .into()
+    }
+    /// The folder's text, shared with the row made just before on this
+    /// thread when it is in the same folder, as in a folder listing.
+    fn folder_of(path: &std::path::Path) -> Arc<str> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<Arc<str>>> = const { std::cell::RefCell::new(None) };
+        }
+        let text = path.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+        LAST.with_borrow_mut(|last| match last {
+            Some(shared) if **shared == *text => shared.clone(),
+            _ => {
+                let shared: Arc<str> = text.into();
+                *last = Some(shared.clone());
+                shared
+            }
+        })
     }
     pub(crate) fn with_dates(
         file: Found,
-        dates: &mut std::collections::HashMap<u32, String>,
+        dates: &mut std::collections::HashMap<u32, Arc<str>>,
     ) -> Self {
         if dates.len() >= 512 && !dates.contains_key(&file.mtime) {
             return Self::new(file);
@@ -748,7 +938,7 @@ impl Row {
             .clone();
         Self::with_date(file, Some(modified))
     }
-    fn with_date(file: Found, modified: Option<String>) -> Self {
+    fn with_date(file: Found, modified: Option<Arc<str>>) -> Self {
         use std::os::windows::ffi::OsStrExt;
         let sort_name = seek_engine::paths::encode(
             &file
@@ -764,11 +954,7 @@ impl Row {
             .unwrap_or(file.path.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let folder = file
-            .path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let folder = Self::folder_of(&file.path);
         let modified = modified.unwrap_or_else(|| Self::date(file.mtime));
         let kind = if file.kind & 3 == seek_engine::walk::KIND_DIR {
             "Folder".into()
@@ -794,21 +980,15 @@ impl Row {
                 "xls" | "xlsx" => "Excel workbook".into(),
                 "ppt" | "pptx" => "PowerPoint".into(),
                 "" => "File".into(),
-                ext => format!("{} file", ext.to_uppercase()),
+                ext => format!("{} file", ext.to_uppercase()).into(),
             }
         };
         let size = if file.kind & 3 == seek_engine::walk::KIND_DIR {
             "—".into()
-        } else if file.size < 1024 {
-            format!("{} B", file.size)
-        } else if file.size < 1024 * 1024 {
-            format!("{:.1} KB", file.size as f64 / 1024.)
-        } else if file.size < 1024 * 1024 * 1024 {
-            format!("{:.1} MB", file.size as f64 / (1024. * 1024.))
         } else {
-            format!("{:.2} GB", file.size as f64 / (1024. * 1024. * 1024.))
+            size_text(file.size)
         };
-        Self {
+        Self(std::sync::Arc::new(RowData {
             file,
             name,
             folder,
@@ -818,7 +998,7 @@ impl Row {
             highlights: vec![],
             sort_name,
             snippet: None,
-        }
+        }))
     }
 }
 
@@ -832,42 +1012,32 @@ pub(crate) fn drives() -> Vec<PathBuf> {
 pub(crate) fn favorites() -> Vec<(String, PathBuf)> {
     seek_engine::places::favorites()
 }
-fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<_>>();
-    let target = if reveal {
-        wide(std::ffi::OsStr::new("explorer.exe"))
-    } else {
-        wide(path.as_os_str())
-    };
-    let args = if reveal {
-        wide(std::ffi::OsStr::new(&format!(
-            "/select,\"{}\"",
-            path.display()
-        )))
-    } else {
-        vec![0]
-    };
-    let open: Vec<_> = "open".encode_utf16().chain(Some(0)).collect();
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            open.as_ptr(),
-            target.as_ptr(),
-            args.as_ptr(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if result <= 32 {
-        Err(format!(
-            "Windows could not open the file (shell error {result})"
-        ))
-    } else {
-        Ok(())
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    fn file(name: &str, size: u64) -> Found {
+        Found { path: PathBuf::from(format!(r"C:\Folder\{name}")), kind: 0, size, mtime: 1_700_000_000, score: 0 }
+    }
+    #[test]
+    fn a_folder_listed_again_shares_its_unchanged_rows() {
+        let first = Row::many(vec![file("a.txt", 1), file("b.txt", 2), file("c.txt", 3)]);
+        // The same files: every row is the one already held.
+        let same = Row::reusing(&first, vec![file("a.txt", 1), file("b.txt", 2), file("c.txt", 3)]);
+        assert!(first.iter().zip(&same).all(|(a, b)| Arc::ptr_eq(&a.0, &b.0)));
+        // Read in another order, b changed and d new: a and c are shared,
+        // b and d are new rows, and the new order is kept.
+        let next = Row::reusing(&first, vec![file("c.txt", 3), file("d.txt", 4), file("b.txt", 5), file("a.txt", 1)]);
+        let names: Vec<&str> = next.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["c.txt", "d.txt", "b.txt", "a.txt"]);
+        assert!(Arc::ptr_eq(&next[0].0, &first[2].0));
+        assert!(Arc::ptr_eq(&next[3].0, &first[0].0));
+        assert!(!Arc::ptr_eq(&next[2].0, &first[1].0));
+        assert_eq!(next[2].file.size, 5);
+        // Rows of one folder hold its path once.
+        assert!(Arc::ptr_eq(&first[0].folder, &first[1].folder));
+        assert_eq!(&*first[0].folder, r"C:\Folder");
     }
 }
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1556,5 +1726,25 @@ mod tests {
         assert_eq!(scoped[0].file.path, inside);
         backend.tx.send(Command::Stop).unwrap();
         worker.join().unwrap();
+    }
+}
+#[cfg(test)]
+mod answered_view {
+    use super::AnsweredView;
+    use std::path::{Path, PathBuf};
+    #[test]
+    fn rows_only_land_in_the_view_they_answer() {
+        let downloads = AnsweredView {
+            scope: Some(PathBuf::from(r"C:\Users\me\Downloads")),
+            text: String::new(),
+            content: false,
+        };
+        // Same folder, any letter case: taken.
+        assert!(downloads.matches(Some(Path::new(r"c:\users\me\downloads")), "  ", false));
+        // A search inside files, another folder, a query or All locations: refused.
+        assert!(!downloads.matches(Some(Path::new(r"C:\Users\me\Downloads")), "", true));
+        assert!(!downloads.matches(Some(Path::new(r"C:\Users\me\Documents")), "", false));
+        assert!(!downloads.matches(Some(Path::new(r"C:\Users\me\Downloads")), "pdf", false));
+        assert!(!downloads.matches(None, "", false));
     }
 }

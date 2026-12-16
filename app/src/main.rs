@@ -5,6 +5,9 @@ mod archive;
 mod appearance;
 mod assets;
 mod backend;
+mod photo_months;
+mod folder_looks;
+mod layout_prefs;
 mod background;
 mod batch_rename;
 mod browse;
@@ -12,7 +15,10 @@ mod bug_report;
 mod child_job;
 mod cleanup;
 mod cloud;
+mod dialog_jump;
 mod code_highlight;
+mod compare;
+mod liquid;
 mod content;
 #[cfg(feature = "benchmarks")]
 mod content_audit;
@@ -35,6 +41,7 @@ mod image_http;
 mod inspector;
 mod instance;
 mod kinds;
+mod launch;
 mod location;
 mod markdown_extra;
 mod markdown_images;
@@ -55,6 +62,7 @@ pub mod pane_layout;
 mod pane_session;
 mod pdf_session;
 mod pdf_text;
+mod swipe;
 mod picture_edit;
 mod prettify;
 mod preview_cache;
@@ -68,6 +76,8 @@ mod selection;
 mod settings;
 mod similar;
 mod shell;
+mod shell_menu;
+mod dialog_reg;
 mod shortcuts;
 mod sidebar_groups;
 mod spike;
@@ -143,6 +153,14 @@ fn main() {
         return;
     }
     let open_folder = open_argument.map(PathBuf::from);
+    // Another app's Open or Save dialog (seek_dialog.dll): its pipe is left
+    // for whichever Seek runs this profile, this one or the one running.
+    let pick = argument("--pick").filter(|pipe| shell::pick::is_pick_pipe(pipe));
+    let pick_file = shell::pick::request_file(&data);
+    if let Some(pipe) = &pick {
+        let _ = std::fs::create_dir_all(&data);
+        let _ = std::fs::write(&pick_file, pipe);
+    }
     let instance = match instance::acquire(&data, open_folder.as_deref()) {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
@@ -155,6 +173,13 @@ fn main() {
     let refresh_explorer_menu = data.as_os_str().eq_ignore_ascii_case(own_profile.as_os_str());
     let focus_requests = instance.focus.clone();
     let (open_tx, open_rx) = async_channel::unbounded::<PathBuf>();
+    let (pick_tx, pick_rx) = async_channel::unbounded::<(String, bool)>();
+    if pick.is_some()
+        && let Ok(pipe) = std::fs::read_to_string(&pick_file)
+    {
+        let _ = std::fs::remove_file(&pick_file);
+        let _ = pick_tx.try_send((pipe.trim().to_string(), true));
+    }
     if let Some(folder) = open_folder {
         let _ = open_tx.try_send(folder);
     }
@@ -194,30 +219,50 @@ fn main() {
                         })
                 })
                 .flatten();
-            if let Some(folder) = initial_scope.clone() {
-                let show_hidden = settings.show_hidden;
-                let exclusions = settings.exclusions.clone();
-                let tx = initial_rows_tx;
-                let _ = std::thread::Builder::new()
-                    .name("seek-initial-folder".into())
-                    .spawn(move || {
-                        if let Ok(files) = browse::listing(&folder, show_hidden, &exclusions) {
-                            let mut dates = std::collections::HashMap::new();
-                            let rows = files
-                                .into_iter()
-                                .map(|file| backend::Row::with_dates(file, &mut dates))
-                                .collect();
-                            let _ = tx.try_send((folder, rows));
-                        }
-                    });
-            }
             let (backend, updates, _worker) = backend::start_with_initial_scope(
                 startup_root,
                 startup_data,
                 source,
                 settings.indexed_locations.clone(),
-                initial_scope,
+                initial_scope.clone(),
+                initial_scope.is_some(),
             );
+            // The first window's folder is read once, here, and handed to both
+            // the window and the backend: two reads at once of a large folder
+            // each took about as long as one alone.
+            if let Some(folder) = initial_scope {
+                let show_hidden = settings.show_hidden;
+                let exclusions = settings.exclusions.clone();
+                let tx = initial_rows_tx;
+                let seed = backend.tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("seek-initial-folder".into())
+                    .spawn({
+                        let folder = folder.clone();
+                        move || match browse::read(&folder) {
+                            Ok(files) => {
+                                metrics::phase("initial_folder_read");
+                                let (shown, hidden) =
+                                    browse::visible(&folder, files, show_hidden, &exclusions);
+                                let rows = backend::Row::many(shown);
+                                metrics::phase("initial_rows_built");
+                                let kept = rows.clone();
+                                let _ = tx.try_send((folder.clone(), rows));
+                                let mut files: Vec<_> =
+                                    kept.iter().map(|row| row.file.clone()).collect();
+                                files.extend(hidden);
+                                let _ = seed.send(backend::Command::BrowseSeeded(folder, Ok(files), kept));
+                            }
+                            Err(error) => {
+                                let _ = seed.send(backend::Command::BrowseSeeded(folder, Err(error), vec![]));
+                            }
+                        }
+                    });
+                if spawned.is_err() {
+                    let read = browse::read(&folder);
+                    let _ = backend.tx.send(backend::Command::BrowseSeeded(folder, read, vec![]));
+                }
+            }
             metrics::phase("backend_spawned");
             let _ = startup_tx.send_blocking((settings, backend, updates, session));
             let atlas = icons::Atlas::bundled();
@@ -231,6 +276,7 @@ fn main() {
             let _ = shell_atlas_tx.send_blocking(atlas.with_shell());
         })
         .expect("startup assets");
+    dialog_jump::start();
     let application = gpui_platform::application();
     metrics::phase("gpui_application_created");
     application.with_assets(assets::Assets).run(move |cx| {
@@ -256,6 +302,11 @@ fn main() {
             cx.background_executor().clone(),
         )));
         gpui_component::init(cx);
+        // A steady caret: a blinking one repaints the window twice a second
+        // for as long as a field has focus.
+        gpui_component::Theme::update(cx, |theme| {
+            theme.cursor_blink = gpui_base::input::CursorBlink::steady()
+        });
         cx.bind_keys([
             KeyBinding::new("shift-left", shell::PanImageLeft, Some("SeekImagePreview")),
             KeyBinding::new(
@@ -377,7 +428,8 @@ fn main() {
                 // Establish saved theme tokens before constructing the native
                 // HWND; factory applies caption/backdrop while it is hidden.
                 appearance::apply(&settings, None, cx);
-                let handle = cx
+                // GPUI 0.3 opens windows from a task, on the next turn of the loop.
+                let opening = cx
                     .open_window(
                         WindowOptions {
                             window_bounds: Some(bounds),
@@ -416,6 +468,7 @@ fn main() {
                             }
                             instance::round(window);
                             app_icon::apply(window);
+                            launch::set_owner(window);
                             appearance::apply(&settings, Some(window), cx);
                             metrics::phase("saved_appearance_applied_while_hidden");
                             shell::root(
@@ -430,23 +483,29 @@ fn main() {
                                     media,
                                     media_updates,
                                     session,
-                                    initial_rows: initial_rows_rx.try_recv().ok(),
+                                    initial_rows: initial_rows_rx.clone(),
                                     open_requests: open_rx.clone(),
+                                    pick_requests: pick_rx.clone(),
                                 },
                                 window,
                                 cx,
                             )
                         },
                     )
-                    .expect("open Seek window");
-                if std::env::args().any(|a| a == "--background") {
-                    let _ = handle.update(cx, |_, window, _| window.minimize_window());
-                }
-                metrics::phase("window_opened");
-                cx.activate(true);
+                    ;
                 cx.spawn(async move |cx| {
+                    let handle = opening.await.expect("open Seek window");
+                    if std::env::args().any(|a| a == "--background") {
+                        let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                    }
+                    metrics::phase("window_opened");
+                    cx.update(|cx| cx.activate(true));
                     while focus_requests.recv().await.is_ok() {
                         let _ = handle.update(cx, |_, window, _| instance::restore(window));
+                        if let Ok(pipe) = std::fs::read_to_string(&pick_file) {
+                            let _ = std::fs::remove_file(&pick_file);
+                            let _ = pick_tx.try_send((pipe.trim().to_string(), false));
+                        }
                         if let Ok(text) = std::fs::read_to_string(&request_file) {
                             let _ = std::fs::remove_file(&request_file);
                             let target = PathBuf::from(text.trim());

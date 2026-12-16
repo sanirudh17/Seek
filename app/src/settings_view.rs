@@ -12,19 +12,19 @@ pub(super) const SETTINGS_PAGES: [(usize, &str, Glyph, &str); 11] = [
         0,
         "Appearance",
         Glyph::Sun,
-        "theme system dark light accent colour color palette graphite harbor moss ember orchid tidepool dune rosewood",
+        "theme system dark light tab layout horizontal vertical tabs intensity accent colour color palette graphite harbor moss ember orchid tidepool dune rosewood",
     ),
     (
         5,
         "Glass and background",
         Glyph::Moon,
-        "acrylic mica transparency opacity sidebar main pane tint hue saturation darkness preset clear frost tinted solid grain blur wallpaper image picture png jpeg effect dither ascii halftone scanlines haze empty",
+        "acrylic mica transparency opacity sidebar main pane tint hue saturation darkness preset clear frost tinted solid grain blur glass controls file list everything wallpaper image picture png jpeg effect dither ascii halftone scanlines haze empty",
     ),
     (
         1,
         "Files and search",
         Glyph::Search,
-        "hidden default view content document cache text explorer context menu open in seek show in seek default file manager win+e drag confirmations toast",
+        "default view windows menu right-click context menu keep running background content search locations document cache text default file manager win+e explorer ranking open save dialog ctrl+g upload picker file dialogs replace",
     ),
     (
         7,
@@ -83,7 +83,9 @@ pub(super) fn control(
     cx: &App,
 ) -> Button {
     let label = label.into();
-    // Pixel-identical idle, hover, active, and border recipe to Picture/Video Editor's "Save a Copy".
+    // Pixel-identical idle, hover, active, and border recipe to Picture/Video
+    // Editor's "Save a Copy"; compact like Done, its text centred on the
+    // letters (line boxes sit a pixel high for capitals).
     Button::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
@@ -93,9 +95,9 @@ pub(super) fn control(
                 .hover(p.accent.opacity(0.24))
                 .active(p.accent.opacity(0.32)),
         )
-        .with_size(px(32.))
-        .h(px(32.))
-        .px_3()
+        .with_size(px(26.))
+        .h(px(26.))
+        .px(px(10.))
         .py_0()
         .line_height(px(16.))
         .rounded(crate::tokens::RADIUS_CONTROL)
@@ -103,16 +105,26 @@ pub(super) fn control(
         .font_weight(FontWeight::MEDIUM)
         .when(!label.is_empty(), |b| {
             b.accessibility_label(label.clone()).child(
+                // Measured on screen at 125%: with 2 px of bottom padding
+                // (a 1 px lift) the capitals sat one device pixel above the
+                // box's centre. Padding moves the centre by half its size:
+                // 0.4 px lifts 0.2 px, which lands them on the centre.
                 div()
                     .h_full()
+                    .pb(px(0.4))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(px(12.5))
+                    .line_height(px(16.))
                     .child(label),
             )
         })
+}
+
+/// Settings' Done.
+fn done_button(p: Palette, cx: &App) -> Button {
+    control("close-settings", "Done", p, cx)
 }
 
 pub(super) fn choice_control(
@@ -123,6 +135,8 @@ pub(super) fn choice_control(
 ) -> Button {
     let label = label.into();
     control(id, "", p, cx)
+        .h(px(32.))
+        .px_3()
         .accessibility_label(label.clone())
         .child(
             div()
@@ -159,6 +173,8 @@ pub(super) fn card(
             | "Picture"
             | "Effect"
             | "Tint"
+            | "Opacity"
+            | "Glass on"
             | "Palette"
             | "Folders agents may change"
     );
@@ -380,7 +396,10 @@ pub(super) fn segmented(
         .id(id)
         .role(Role::RadioGroup)
         .min_w_0()
-        .h(px(36.))
+        // The pill inside (this less padding and border) is kept an even
+        // number of device pixels tall, so the capitals can be centred
+        // exactly; 28 px at 125% is 35 rows, which left them half a row off.
+        .h(px(crate::tokens::even_device_height(28.) + 8.))
         // Its natural width, but never wider than the space it is given.
         .w(px(segment * count as f32 + 8.))
         .max_w_full()
@@ -497,6 +516,17 @@ pub(super) fn segmented_compact(
         .bg(p.text.opacity(if dark { 0.045 } else { 0.05 }))
         .child(segments)
         .into_any_element()
+}
+
+/// A group's title within a page: the first sits under the page title, the
+/// rest leave room above.
+pub(super) fn subheading(title: &'static str, first: bool) -> Div {
+    div()
+        .when(!first, |d| d.mt_6())
+        .mb_3()
+        .text_size(crate::tokens::TEXT_TITLE)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
 }
 
 pub(super) fn section(title: &'static str) -> Div {
@@ -687,6 +717,14 @@ impl Seek {
                 this.preferences.gallery_preview = *checked;
                 this.save_preferences(window, cx);
             }));
+        let crop = Switch::new("photos-crop")
+            .color(p.accent)
+            .checked(self.preferences.photos_crop)
+            .accessibility_label("Crop pictures in Photos view")
+            .on_change(cx.listener(|this, checked, window, cx| {
+                this.preferences.photos_crop = *checked;
+                this.save_preferences(window, cx);
+            }));
         let hide_secrets = Switch::new("hide-env-secrets")
             .color(p.accent)
             .checked(self.preferences.hide_env_secrets)
@@ -704,17 +742,40 @@ impl Seek {
                 this.save_preferences(window, cx);
             }));
         section("Previews")
+            .child(subheading("Information panel", true))
             .child(card("Automatic previews", "Show file content in the information panel. Metadata and explicit Quick Look remain available when this is off.", automatic, p))
-            .child(card("Image and video thumbnails", "Show thumbnails while browsing. Quick Look and the gallery's enlarged preview remain available when this is off.", thumbnails, p))
-            .child(card("Gallery large preview", "Show the selected item large above the gallery's strip. The preview's × hides it; Show preview brings it back.", gallery, p))
             .child(card("Wrap long lines", "Soft-wrap long lines in text, code and env previews across the info panel, Quick Look and document panes.", wrap_lines, p))
             .child(card("Hide secrets in env previews", "Mask values in .env, .env.* and *.env previews until you reveal them. Hidden values are never copied.", hide_secrets, p))
-
+            .child(subheading("Pictures and video", false))
+            .child(card("Image and video thumbnails", "Show thumbnails while browsing. Quick Look and the gallery's enlarged preview remain available when this is off.", thumbnails, p))
+            .child(card("Gallery large preview", "Show the selected item large above the gallery's strip. The preview's × hides it; Show preview brings it back.", gallery, p))
+            .child(card("Crop pictures in Photos", "Fill each Photos tile edge to edge. Off shows every picture whole.", crop, p))
             .into_any_element()
     }
+    /// A slider on one line with its value: the control of a card.
     pub(super) fn opacity_choice(
         &self,
         kind: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.slider_line(kind, None, p, cx)
+    }
+    /// One of several sliders in a card: its name, the slider and its value
+    /// on one line, lined up with the others.
+    pub(super) fn slider_row(
+        &self,
+        kind: &'static str,
+        label: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.slider_line(kind, Some(label), p, cx)
+    }
+    fn slider_line(
+        &self,
+        kind: &'static str,
+        label: Option<&'static str>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -738,10 +799,11 @@ impl Seek {
             .focus_visible(|d| d.underline().text_color(p.text))
             .role(Role::Group)
             .aria_label(kind)
-            .w(px(210.))
+            .when(label.is_some(), |d| d.w_full())
+            .when(label.is_none(), |d| d.w(px(280.)))
             .flex()
-            .flex_col()
-            .gap_2()
+            .items_center()
+            .gap_4()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| this.opacity_focus[index].focus(window, cx)),
@@ -763,16 +825,20 @@ impl Seek {
                 });
                 cx.stop_propagation();
             }))
+            .when_some(label, |d, label| {
+                d.child(div().w(px(84.)).flex_none().text_size(px(13.)).child(label))
+            })
+            .child(div().flex_1().min_w_0().child(gpui_component::slider::Slider::new(&slider).h(px(24.))))
             .child(
                 div()
+                    .w(px(52.))
+                    .flex_none()
                     .flex()
-                    .justify_between()
+                    .justify_end()
                     .text_size(px(12.))
-                    // Sliders that share a card name themselves.
-                    .when((4..7).contains(&index), |d| d.child(kind))
-                    .child(div().font_family(crate::tokens::FONT_MONO).child(shown)),
+                    .font_family(crate::tokens::FONT_MONO)
+                    .child(shown),
             )
-            .child(gpui_component::slider::Slider::new(&slider).h(px(24.)))
             .into_any_element()
     }
     pub(super) fn refresh_background(&mut self, cx: &mut Context<Self>) {
@@ -830,6 +896,23 @@ impl Seek {
             )
         };
         // Theme, then the palette that colours it.
+        let side_tabs = {
+            let selected = self.preferences.vertical_tabs as usize;
+            segmented(
+                "tab-layout",
+                &["Horizontal", "Vertical"],
+                selected,
+                self.segment_motion.get("tab-layout").copied(),
+                self.motion_enabled,
+                p,
+                cx,
+                move |this, index, window, cx| {
+                    this.slide_segment("tab-layout", selected, index);
+                    this.preferences.vertical_tabs = index == 1;
+                    this.save_preferences(window, cx);
+                },
+            )
+        };
         let appearance = section("Appearance")
             .child(card(
                 "Theme",
@@ -837,6 +920,13 @@ impl Seek {
                 themes,
                 p,
             ))
+            .child(card(
+                "Tab layout",
+                "Horizontal: a row of tabs above the files. Vertical: tabs listed at the top of the sidebar. Split panes keep their own rows.",
+                side_tabs,
+                p,
+            ))
+            .child(self.layout_settings(p, cx))
             .child(
                 div()
                     .mt_3()
@@ -876,51 +966,15 @@ impl Seek {
                 p,
             ));
 
-        let owner = cx.entity().downgrade();
-        let show_hidden = self.show_hidden;
-        let hidden = choice_control(
-            "settings-hidden",
-            if show_hidden {
-                "Hidden files: shown"
-            } else {
-                "Hidden files: hidden"
-            },
-            p,
-            cx,
-        )
-        .w(px(188.))
-        .dropdown_menu(move |menu, window, _| {
-            let menu = super::daily::menu_style(menu, window);
-            let shown_owner = owner.clone();
-            let hidden_owner = owner.clone();
-            menu.item(PopupMenuItem::new("Shown").checked(show_hidden).on_click(
-                move |_, window, cx| {
-                    let _ = shown_owner.update(cx, |this, cx| {
-                        this.show_hidden = true;
-                        this.save_preferences(window, cx);
-                        this.submit(cx);
-                    });
-                },
-            ))
-            .item(PopupMenuItem::new("Hidden").checked(!show_hidden).on_click(
-                move |_, window, cx| {
-                    let _ = hidden_owner.update(cx, |this, cx| {
-                        this.show_hidden = false;
-                        this.save_preferences(window, cx);
-                        this.submit(cx);
-                    });
-                },
-            ))
-        });
         let views = {
-            let options = [View::List, View::Icons, View::Gallery, View::Columns];
+            let options = [View::List, View::Icons, View::Gallery, View::Columns, View::Photos];
             let selected = options
                 .iter()
                 .position(|view| *view == self.preferences.default_view)
                 .unwrap_or(0);
             segmented(
                 "default-view-options",
-                &["List", "Icons", "Gallery", "Columns"],
+                &["List", "Icons", "Gallery", "Columns", "Photos"],
                 selected,
                 self.segment_motion.get("default-view-options").copied(),
                 self.motion_enabled,
@@ -1086,21 +1140,24 @@ impl Seek {
         let editing=section("Text editing")
             .child(card("Auto-save", "Save text, code and Markdown one second after you stop typing. Conflicts pause auto-save and keep your draft.", auto_save, p))
             .child(card("Keep backups", "Keep a .bak copy after successful saves. When off, Undo saved change remains available for this session. Failed saves retain recovery copies.", keep_backups, p));
-        let restore_layout = Switch::new("restore-layout")
+        let windows_menu = Switch::new("windows-context-menu")
             .color(p.accent)
-            .checked(self.preferences.restore_layout)
-            .accessibility_label("Reopen panes and tabs as they were")
+            .checked(self.preferences.windows_context_menu)
+            .accessibility_label("Right-click opens the Windows menu")
             .on_change(cx.listener(|this, on: &bool, window, cx| {
-                this.preferences.restore_layout = *on;
+                this.preferences.windows_context_menu = *on;
+                this.save_preferences(window, cx);
+            }));
+        let keep_running = Switch::new("keep-running")
+            .color(p.accent)
+            .checked(self.preferences.keep_running)
+            .accessibility_label("Keep Seek running in the background")
+            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                this.preferences.keep_running = *on;
                 this.save_preferences(window, cx);
             }));
         let files = section("Files and search")
-            .child(card(
-                "Hidden and system files",
-                "Visibility toggle; items remain indexed.",
-                hidden,
-                p,
-            ))
+            .child(subheading("Browsing", true))
             .child(card(
                 "Default view",
                 "Layout mode when opening Seek.",
@@ -1108,32 +1165,37 @@ impl Seek {
                 p,
             ))
             .child(card(
-                "Reopen panes and tabs",
-                "Open Seek with the panes, tabs and folders you had when you closed it. When off, Seek opens with one pane.",
-                restore_layout,
+                "Windows menu on right-click",
+                "Right-clicking files opens the full Windows menu, as in File Explorer, instead of Seek's. Shift+right-click opens the other one; Seek's menu also offers it under Show more options.",
+                windows_menu,
+                p,
+            ))
+            .child(subheading("Seek and Windows", false))
+            .child(card(
+                "Keep running in the background",
+                "Closing the window hides it and Seek stays ready, so it opens instantly next time. Quit Seek from the command palette (Ctrl+K) to exit fully.",
+                keep_running,
                 p,
             ))
             .child(card(
                 "Default file manager",
-                "Folders and drives you open, from Explorer or any app, and Win+E open in Seek. Control Panel, the Recycle Bin and other system places still open in File Explorer. Turn off to give everything back to File Explorer.",
+                "Folders and drives you open, from Explorer or any app, and Win+E open in Seek. Control Panel, the Recycle Bin and other system places still open in File Explorer. Turn off to give everything back to File Explorer. Other apps\u{2019} Open and Save dialogs open in a Seek tab too, except in apps that add their own controls, run as administrator or are 32-bit; in Windows\u{2019} dialog there, Ctrl+G jumps to the folder open in Seek.",
                 Switch::new("default-file-manager")
                     .color(p.accent)
                     .checked(crate::explorer_menu::is_default())
                     .accessibility_label("Make Seek the default file manager")
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        // Folders and other apps' Open and Save dialogs go
+                        // together: Seek is the file manager for both.
                         this.message = crate::explorer_menu::set_default(*on)
+                            .and_then(|_| crate::dialog_reg::set_enabled(*on))
                             .err()
                             .map(|e| format!("Default file manager: {e}"));
                         cx.notify();
                     })),
                 p,
             ))
-            .child(card(
-                "Open while dragging",
-                "How long a drag rests on a folder or a tab before it opens.",
-                self.opacity_choice("Drag hover", p, cx),
-                p,
-            ))
+            .child(subheading("Search", false))
             .child(card(
                 "Search ranking",
                 "Folders whose files rank higher or lower, as a JSON list of names and weights. Changes apply the next time Seek starts.",
@@ -1299,7 +1361,6 @@ impl Seek {
                 p,
                 cx,
             )
-            .w(px(160.))
             .disabled(self.helper.busy)
             .on_click(cx.listener(|this, _, _, _| {
                 if !this.helper.busy {
@@ -1510,7 +1571,7 @@ impl Seek {
             .items_center()
             .justify_end()
             .px_6()
-            .child(control("close-settings", "Done", p, cx).on_click(cx.listener(
+            .child(done_button(p, cx).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.settings = false;
                     this.suggestions = None;

@@ -34,7 +34,9 @@ impl Key {
         Self {
             path: row.file.path.clone(),
             mtime: row.file.mtime,
-            size: row.file.size,
+            // A folder's size is its measured total, filled in later: it must
+            // not make its icon a different cache entry.
+            size: if row.file.kind & 3 == seek_engine::walk::KIND_DIR { 0 } else { row.file.size },
             edge,
             details,
             text_preview: true,
@@ -110,21 +112,35 @@ impl Fingerprint {
         Self { file, opened }
     }
 }
+/// Row icons, large previews and the Details panel each get their own thread.
+/// Details read only metadata and must never wait behind a large preview: a
+/// just-downloaded installer is held by the antivirus scan for seconds, and
+/// the Details panel used to show "Loading…" for that whole time.
+const LANES: usize = 3;
+fn lane_of(key: &Key) -> usize {
+    if key.details {
+        2
+    } else if key.edge >= PREVIEW_EDGE {
+        1
+    } else {
+        0
+    }
+}
 #[derive(Clone)]
 pub struct Worker {
     desired: Arc<Mutex<HashMap<Key, u64>>>,
-    tx: [async_channel::Sender<()>; 2],
+    tx: [async_channel::Sender<()>; LANES],
     epoch: Arc<std::sync::atomic::AtomicU64>,
-    revalidate: [Arc<std::sync::atomic::AtomicBool>; 2],
+    revalidate: [Arc<std::sync::atomic::AtomicBool>; LANES],
 }
 impl Worker {
     pub fn start(data: PathBuf) -> (Self, async_channel::Receiver<Reply>) {
         let desired = Arc::new(Mutex::new(HashMap::<Key, u64>::new()));
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let revalidate: [_; 2] =
+        let revalidate: [_; LANES] =
             std::array::from_fn(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        let channels: [_; 2] = std::array::from_fn(|_| async_channel::bounded(1));
-        let tx = [channels[0].0.clone(), channels[1].0.clone()];
+        let channels: [_; LANES] = std::array::from_fn(|_| async_channel::bounded(1));
+        let tx = std::array::from_fn(|lane| channels[lane].0.clone());
         let (result, updates) = async_channel::bounded(32);
         for (lane, (_, rx)) in channels.into_iter().enumerate() {
             let work = desired.clone();
@@ -132,14 +148,7 @@ impl Worker {
             let result = result.clone();
             let data = data.clone();
             std::thread::Builder::new()
-                .name(
-                    if lane == 0 {
-                        "seek-row-icons"
-                    } else {
-                        "seek-previews"
-                    }
-                    .into(),
-                )
+                .name(["seek-row-icons", "seek-previews", "seek-details"][lane].into())
                 .spawn(move || {
                     use windows::Win32::System::Com::*;
                     let initialized =
@@ -158,9 +167,7 @@ impl Worker {
                             .lock()
                             .unwrap()
                             .iter()
-                            .filter(|(k, _)| {
-                                usize::from(k.details || k.edge >= PREVIEW_EDGE) == lane
-                            })
+                            .filter(|(k, _)| lane_of(k) == lane)
                             .map(|(k, v)| (k.clone(), *v))
                             .collect();
                         completed.retain(|k, (stamp, _)| current.get(k) == Some(stamp));
@@ -412,7 +419,7 @@ fn original_image(key: &Key, cancelled: &impl Fn() -> bool) -> Result<Arc<Render
         if cancelled() {
             return Err("Image request cancelled".into());
         }
-        for pixel in chunk.chunks_exact_mut(4) {
+        for pixel in chunk.as_chunks_mut::<4>().0 {
             let alpha = u16::from(pixel[3]);
             let red = (u16::from(pixel[0]) * alpha + 127) / 255;
             pixel[0] = ((u16::from(pixel[2]) * alpha + 127) / 255) as u8;
@@ -869,10 +876,10 @@ fn bitmap_image_with_trim(
         return Err(windows::core::Error::from_thread());
     }
     // Some JPEG/video providers return RGB with an all-zero alpha channel.
-    let make_opaque = opaque.unwrap_or_else(|| bytes.chunks_exact(4).all(|p| p[3] == 0));
+    let make_opaque = opaque.unwrap_or_else(|| bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
     // RenderImage::new accepts BGRA, exactly the layout returned by GetDIBits.
     // Converting this to RGBA swaps red/blue again when GPUI uploads it.
-    for p in bytes.chunks_exact_mut(4) {
+    for p in bytes.as_chunks_mut::<4>().0 {
         if make_opaque {
             p[3] = 255;
         }
@@ -910,7 +917,7 @@ fn svg_preview(key: &Key) -> Option<Arc<RenderImage>> {
         &mut pixels.as_mut(),
     );
     let mut bytes = pixels.take();
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let pixels = image::RgbaImage::from_raw(edge, edge, bytes)?;
@@ -1082,7 +1089,7 @@ mod tests {
         bmp[22..26].copy_from_slice(&height.to_le_bytes());
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-        for pixel in bmp[54..].chunks_exact_mut(3) {
+        for pixel in bmp[54..].as_chunks_mut::<3>().0 {
             pixel[2] = 255;
         }
         let mut k = key(1);
@@ -1095,7 +1102,7 @@ mod tests {
             gpui::DevicePixels(PREVIEW_EDGE as i32)
         );
         assert_eq!(preview.size(0).height, gpui::DevicePixels(512));
-        for pixel in preview.as_bytes(0).unwrap().chunks_exact(4) {
+        for pixel in preview.as_bytes(0).unwrap().as_chunks::<4>().0 {
             assert_eq!(
                 pixel,
                 &[0, 0, 255, 255],

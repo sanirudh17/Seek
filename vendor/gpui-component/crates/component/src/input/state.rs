@@ -2,6 +2,7 @@ use crate::root::WindowState;
 use gpui::{App, Bounds, Entity, FocusHandle, Focusable as _, Pixels, SharedString, Window};
 use gpui_base::OtpState;
 use ropey::Rope;
+use std::rc::Rc;
 
 use super::{EditorState, InputState, TextareaState};
 
@@ -76,6 +77,18 @@ impl TextInputState {
             .install_token_hover_presentation(hover_listener)))
     }
 
+    /// Reads the misspelled word the context menu was opened on. It holds the
+    /// state weakly, so a handler the state keeps can own it without keeping
+    /// the state alive.
+    pub(crate) fn context_menu_misspelling(
+        &self,
+    ) -> Rc<dyn Fn(&App) -> Option<gpui_base::input::Misspelling>> {
+        dispatch!(self, |state| {
+            let state = state.downgrade();
+            Rc::new(move |cx: &App| state.upgrade()?.read(cx).context_menu_misspelling(cx))
+        })
+    }
+
     pub(crate) fn entity_id(&self) -> gpui::EntityId {
         dispatch!(self, |state| state.entity_id())
     }
@@ -126,6 +139,14 @@ impl TextInputState {
             .update(cx, |state, _| state.set_editor_style(style)))
     }
 
+    pub(crate) fn set_accessibility(
+        &self,
+        accessibility: gpui_base::input::InputAccessibility,
+        cx: &mut App,
+    ) {
+        dispatch!(self, |state| state
+            .update(cx, |state, _| state.set_accessibility(accessibility)))
+    }
     pub(crate) fn set_editor_paddings(&self, paddings: gpui::Edges<gpui::Pixels>, cx: &mut App) {
         dispatch!(self, |state| state
             .update(cx, |state, _| state.set_editor_paddings(paddings)))
@@ -219,9 +240,20 @@ impl TextInputState {
         ))
     }
 
-    pub(crate) fn replace_all(&self, value: String, window: &mut Window, cx: &mut App) {
-        dispatch!(self, |state| state
-            .update(cx, |state, cx| state.replace_all(value, window, cx)))
+    /// Clicks the search panel's Replace button. Returns `false` unless the
+    /// panel is open in replace mode.
+    pub(super) fn replace_next(&self, window: &mut Window, cx: &mut App) -> bool {
+        dispatch!(self, |state| super::overlay::replace_panel(state, cx)
+            .map(|panel| panel.update(cx, |panel, cx| panel.replace_next(window, cx)))
+            .is_some())
+    }
+
+    /// Clicks the search panel's Replace All button. Returns `false` unless
+    /// the panel is open in replace mode.
+    pub(super) fn replace_all(&self, window: &mut Window, cx: &mut App) -> bool {
+        dispatch!(self, |state| super::overlay::replace_panel(state, cx)
+            .map(|panel| panel.update(cx, |panel, cx| panel.replace_all(window, cx)))
+            .is_some())
     }
 
     /// The text element itself, as a child to place in the frame.

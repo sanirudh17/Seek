@@ -230,7 +230,7 @@ pub fn run(invocation: Invocation, started: impl FnOnce(u32)) -> Result<RunOutpu
     use std::sync::atomic::{AtomicUsize, Ordering};
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     ACTIVE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < 4).then_some(count + 1)
         })
         .map_err(|_| {

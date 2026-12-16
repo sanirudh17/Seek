@@ -83,7 +83,7 @@ pub(super) fn decode(
             for (unit, bytes) in wide.iter_mut().zip(
                 b.get(n + 24..n + 24 + len)
                     .ok_or_else(|| bad("NTFS layout name bounds"))?
-                    .chunks_exact(2),
+                    .as_chunks::<2>().0,
             ) {
                 *unit = u16::from_le_bytes([bytes[0], bytes[1]]);
             }

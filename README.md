@@ -15,7 +15,7 @@ Find a file, look inside it, tidy your folders, and get back to work.</p>
 
 ## Overview
 
-Seek is a native Windows file manager built around a local filename index. It browses folders in split panes and tabs, searches names and contents, previews documents and pictures, renames and organizes files, and shows where your disk space goes. Everything runs on your PC under your ordinary Windows account: there is no sign-in, cloud service, telemetry, tray icon or background updater. An optional helper service speeds up indexing on NTFS drives and is only installed when you ask for it.
+Seek is a native Windows file manager built around a local filename index. It browses folders in split panes and tabs, searches names and contents, previews documents, pictures and video, renames and organizes files, and shows where your disk space goes. It is quick and light: a folder of 100,000 files opens in about 0.3 seconds, using about 80 MB of memory. Everything runs on your PC under your ordinary Windows account: there is no sign-in, cloud service, telemetry, tray icon or background updater. An optional helper service speeds up indexing on NTFS drives and is only installed when you ask for it.
 
 Release notes for each version are on the [Releases](https://github.com/sanirudh17/Seek/releases) page.
 
@@ -29,7 +29,6 @@ Release notes for each version are on the [Releases](https://github.com/sanirudh
 - [Update and uninstall](#update-and-uninstall)
 - [Building from source](#building-from-source)
 - [Project structure](#project-structure)
-- [Known limits](#known-limits)
 - [License and credits](#license-and-credits)
 
 ## Download and install
@@ -53,13 +52,18 @@ Get-FileHash .\Seek-<version>-Setup-x64.exe -Algorithm SHA256
 
 ### Browse
 
-- **Split panes and tabs.** Split right or down, drag dividers, zoom one pane, and move or copy files between panes. Each pane has its own tabs, and clicking a pane focuses it.
-- **Four views.** List (with inline folder expansion), Icons (size, spacing and label position are adjustable), Gallery (with an optional large preview) and Columns.
+- **Split panes and tabs.** Split right or down, drag dividers, zoom one pane, and move or copy files between panes. Each pane has its own tabs, and clicking a pane focuses it. Tabs sit in a row above the files or in the sidebar, and slide smoothly as you switch and reorder them.
+- **Five views.** List (with inline folder expansion), Icons (size, spacing and label position are adjustable), Gallery (with an optional large preview), Columns and Photos. Each folder remembers its own view and sort.
+- **Photos.** A folder's pictures and videos as tiles, grouped by month, with a timeline beside the grid: point at it to see a month and its counts, click or drag to go there, and filter by year or month.
+- **Compare and browse together.** With two folders side by side, items are tagged "Only here", "Newer" or "Different size". Link the panes and opening a subfolder or going up in one does the same in the other.
+- **Shelf.** Drop files, tabs or sidebar places on the shelf as you move around, then move or copy them all into the folder you end up in.
+- **Swipe to go back.** Swipe with two fingers on a touchpad to go back or forward, as in a browser.
 - **Live folders.** A folder on screen updates the moment something changes on disk: a finished download, a file saved by another app, or a change made by a coding agent. New items appear at the top.
 - **Sidebar.** Your Windows folders (including OneDrive-redirected ones), drives, saved searches and your own groups, with icons in your accent colour. Drag folders onto it to pin them.
 - **Addresses.** Press `Ctrl+L` to focus and pre-fill the current folder path, press `Tab` for live disk path completion, or type `%TEMP%`, `~` or `cd <folder>` and press Enter (entering a file path reveals it in its parent folder).
+- **Folder sizes** in the list, straight from the index.
 - **Information panel.** Details, dates, size on disk, ownership and a preview of the selection, in a resizable panel.
-- **Reopen as you left it.** Panes, tabs and folders come back when you start Seek (can be turned off).
+- **Reopen as you left it.** Panes, tabs and folders come back when you start Seek. Optionally, Seek keeps running when you close it and reopens in about 70 ms.
 
 ### Search
 
@@ -79,6 +83,9 @@ Get-FileHash .\Seek-<version>-Setup-x64.exe -Algorithm SHA256
 ### Work with files
 
 - **Everyday actions:** open, open with, reveal, copy, cut, paste, rename, new folder, Recycle Bin, permanent delete and properties, from menus, the keyboard or drag and drop.
+- **Right-click menus laid out like Windows 11's,** with icons, shortcuts and View, Sort by and New submenus. **Show more options** opens the full Windows menu instantly, in Seek's theme, or on every right-click if you prefer.
+- **Safe moves.** Drives, your user folder and Windows' own folders (Documents, Desktop, Downloads and the rest, OneDrive included) are never moved by accident; they can still be copied.
+- **Archives.** Extract ZIP, 7z and tar archives.
 - **Undo and redo** for file operations, with an operation history that can recover from interrupted work.
 - **Multi-select** with Ctrl and Shift; consecutive selected rows show as one block.
 
@@ -108,12 +115,13 @@ Seek is an MCP server (`seek.exe --mcp`), so coding agents such as Claude Code, 
 ### Windows integration
 
 - **Default file manager** (optional): folders and drives you open from anywhere, and Win+E, open in Seek. Turning it off gives everything back to File Explorer.
+- **Open and Save dialogs** (part of Default file manager): other apps' Open and Save dialogs open in a Seek tab, with the file types, name and overwrite question the app asked for. In any standard dialog, press Ctrl+G to jump it to the folder open in Seek.
 - **Explorer menu:** "Open in Seek" on folders and drives, and "Show in Seek" on files.
 - **Open with:** Seek is listed when Windows asks which app to use.
 
 ### Appearance
 
-Light, dark or system theme; Windows glass (Mica or Acrylic) with adjustable tint and intensity, or a picture background; an accent colour used sparingly across the window.
+Light, dark or system theme; Windows glass (Mica or Acrylic) with adjustable hue, saturation, darkness and grain, or a picture background; subtle glass on the toolbar, tabs and selection; an accent colour used sparingly across the window. The layout editor reorders and hides toolbar buttons and sidebar sections.
 
 ## Keyboard shortcuts
 
@@ -127,7 +135,7 @@ Shortcuts work inside Seek's window, not system-wide. Press **F1** in Seek for t
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Enter | Open folder in a new tab |
 | Alt+0 / Alt+1-9 | All locations / sidebar items |
-| Ctrl+1 / 2 / 3 / 4 | List / Icons / Gallery / Columns |
+| Ctrl+1 / 2 / 3 / 4 / 5 | List / Icons / Gallery / Columns / Photos |
 | Ctrl+J | Icon view options |
 | Ctrl+B | Toggle sidebar |
 | Ctrl+I | Toggle information panel |
@@ -143,6 +151,7 @@ Shortcuts work inside Seek's window, not system-wide. Press **F1** in Seek for t
 | Ctrl+Shift+C | Copy path |
 | Ctrl+Shift+N | New folder |
 | F2 | Rename |
+| Alt+Enter | Properties |
 | Delete / Shift+Delete | Recycle / delete permanently |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | Space | Quick Look |
@@ -150,11 +159,12 @@ Shortcuts work inside Seek's window, not system-wide. Press **F1** in Seek for t
 | Left / Right (Quick Look) | Previous / next page |
 | Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+1 | Zoom in / out / fit / actual size |
 | Ctrl+F / Ctrl+S | Find / save in a document pane |
+| Ctrl+G (in another app's Open or Save dialog) | Jump the dialog to Seek's folder |
 | F1 | Keyboard shortcuts |
 
 ## Settings and saved data
 
-Settings are grouped into Appearance, Glass and background, Files and search, Text editing, Previews, Keyboard shortcuts, Saved commands, Locations, Helper, Agents and Updates. Among them: hidden and system files, the default view, reopening panes and tabs, Seek as the default file manager, search ranking, indexed and excluded locations, content search locations, auto-save and backups, preview options and update checks.
+Settings are grouped into Appearance, Glass and background, Files and search, Text editing, Previews, Keyboard shortcuts, Saved commands, Locations, Helper, Agents and Updates. Among them: the default view, tab layout, Seek as the default file manager, keeping Seek running in the background, search ranking, indexed and excluded locations, content search locations, auto-save and backups, preview options and update checks.
 
 Saved data lives in `%LOCALAPPDATA%\Seek`: the filename index, settings, window and pane layout, opened-item records and, if enabled, saved document text for faster content search. Saved document text is compressed, encrypted for your Windows account and capped in size. Nothing in your profile is part of a download, and each Windows account has its own data.
 
@@ -178,13 +188,13 @@ Uninstall from **Windows Settings > Apps > Installed apps > Seek**, or run `Unin
 
 ## Building from source
 
-Requirements: Rust **1.96.0 x86_64-pc-windows-msvc**, Visual Studio 2022 Build Tools with **Desktop development with C++**, Windows SDK **10.0.26100.0** (for `rc.exe` and `fxc.exe`), and [NSIS 3](https://nsis.sourceforge.io/) to build the Setup EXE. The toolchain and framework revisions are pinned.
+Requirements: Rust **1.100.0 x86_64-pc-windows-msvc**, Visual Studio 2022 Build Tools with **Desktop development with C++**, Windows SDK **10.0.26100.0** (for `rc.exe` and `fxc.exe`), and [NSIS 3](https://nsis.sourceforge.io/) to build the Setup EXE. The toolchain and framework revisions are pinned.
 
 ```powershell
 git clone https://github.com/sanirudh17/Seek.git
 cd Seek
 
-rustup toolchain install 1.96.0-x86_64-pc-windows-msvc --component rustfmt --component clippy
+rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --component rustfmt --component clippy
 
 cargo build --workspace --locked
 cargo test --workspace --locked
@@ -220,15 +230,6 @@ docs/                         Design notes, measurements and reference documents
 THIRD-PARTY-NOTICES.txt       Full redistribution notices and license texts
 ```
 
-## Known limits
-
-- The first index of a whole drive takes a while without the helper. Cached results appear first and the status bar shows progress.
-- Folders your account can't read stay unreadable; Seek never elevates to reach them.
-- Content search covers only the folders you choose, supported formats and files up to 4 MiB. Scanned PDFs without a text layer are not read.
-- Cloud placeholders (files not downloaded to this PC) are never downloaded by search, previews, duplicates or similar images.
-- Glass appearance depends on Windows transparency settings, the GPU driver and display scaling.
-- Managed PCs may block unsigned installers; don't run Seek as administrator to work around a policy.
-
 ## License and credits
 
-Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. The filename engine derives from [fsearch-crossplatform](https://github.com/threehymns/fsearch-crossplatform) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.
+Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. The filename engine derives from [fsearch-crossplatform](https://github.com/threehymns/fsearch-crossplatform) (MIT). Seek's Open and Save dialog is adapted from [rustyfiles](https://github.com/gelenmedya/rustyfiles) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.

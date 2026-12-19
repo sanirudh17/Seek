@@ -26,12 +26,14 @@ mod content_catalog;
 #[cfg(feature = "benchmarks")]
 mod document_audit;
 mod document_preview;
+mod docx_layout;
 mod duplicates;
 mod env_secrets;
 mod explorer_menu;
 mod file_changes;
 mod file_info;
 mod file_ops;
+mod unlock;
 mod file_progress;
 mod highlights;
 mod icon_view;
@@ -63,6 +65,8 @@ mod pane_session;
 mod pdf_session;
 mod pdf_text;
 mod swipe;
+mod git_status;
+mod terminal;
 mod picture_edit;
 mod prettify;
 mod preview_cache;
@@ -119,6 +123,15 @@ fn main() {
         preview_diagnostics::host_stage("host_entry", serde_json::json!({}));
         std::process::exit(document_preview::host());
     }
+    // The installer, once the program files are replaced: what Seek does as it
+    // starts (Explorer's menu, and other apps' Open and Save dialogs moved to
+    // this version's DLL), without a window. WHY: until Seek next ran, apps
+    // kept getting the old version's dialog DLL (Edge then showed Windows'
+    // dialog, as 1.3.0 did for it).
+    if std::env::args().any(|a| a == "--refresh-integration") {
+        explorer_menu::refresh();
+        return;
+    }
     if std::env::args().any(|a| a == "--mcp") {
         let data = argument("--data").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Seek")
@@ -135,6 +148,7 @@ fn main() {
     let data = argument("--data").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Seek")
     });
+    launch::set_log(&data);
     let saved_window = window_state::load(data.clone());
     // "Open in Seek" / "Show in Seek" from Explorer, and folders opened while
     // Seek is the default file manager: seek.exe --open <folder or file>.
@@ -277,6 +291,14 @@ fn main() {
         })
         .expect("startup assets");
     dialog_jump::start();
+    // The window's thread runs a step above the PC's other work. WHY (arrow keys crawled and the
+    // list lagged when the PC was under heavy load): at normal priority the thread that draws Seek
+    // queued behind every busy program; its frames are short, so the rest of the PC hardly notices.
+    // Seek's own indexing and preview work stays below normal (engine qos, media).
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let application = gpui_platform::application();
     metrics::phase("gpui_application_created");
     application.with_assets(assets::Assets).run(move |cx| {
@@ -352,6 +374,7 @@ fn main() {
                 shell::RedoFile,
                 Some("DataTable || SeekFiles"),
             ),
+            KeyBinding::new("ctrl-y", shell::RedoFile, Some("DataTable || SeekFiles")),
             KeyBinding::new(
                 "shift-delete",
                 shell::DeletePermanently,

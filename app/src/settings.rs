@@ -133,6 +133,9 @@ pub struct Settings {
     /// Tabs listed at the top of the sidebar instead of in a row above the
     /// files (single pane; split panes keep their own rows).
     pub vertical_tabs: bool,
+    /// In vertical tabs, a new tab goes to the top of the list instead of
+    /// the bottom, as some browsers do.
+    pub new_tabs_on_top: bool,
     /// Folders show their total size, summed from the index.
     pub folder_sizes: bool,
     /// Right-click opens the Windows (Explorer) menu instead of Seek's.
@@ -208,6 +211,7 @@ impl Default for Settings {
             favorites_collapsed: false,
             locations_collapsed: false,
             vertical_tabs: false,
+            new_tabs_on_top: false,
             folder_sizes: true,
             windows_context_menu: false,
             keep_running: false,

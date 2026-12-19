@@ -11,6 +11,26 @@ pub const ALL: &[Shortcut] = &[
     },
     Shortcut {
         group: "Browse",
+        keys: "Tab (in an address)",
+        action: "Complete the folder name",
+    },
+    Shortcut {
+        group: "Browse",
+        keys: "Alt+Left / Alt+Right",
+        action: "Back / forward",
+    },
+    Shortcut {
+        group: "Browse",
+        keys: "Alt+Up",
+        action: "Up to the parent folder",
+    },
+    Shortcut {
+        group: "Browse",
+        keys: "Backspace",
+        action: "Back",
+    },
+    Shortcut {
+        group: "Browse",
         keys: "Enter",
         action: "Open",
     },
@@ -36,8 +56,13 @@ pub const ALL: &[Shortcut] = &[
     },
     Shortcut {
         group: "Browse",
-        keys: "Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4",
-        action: "List / icons / gallery / columns",
+        keys: "Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 / Ctrl+5",
+        action: "List / icons / gallery / columns / photos",
+    },
+    Shortcut {
+        group: "Browse",
+        keys: "Ctrl+H",
+        action: "Show or hide hidden files",
     },
     Shortcut {
         group: "Browse",
@@ -126,6 +151,11 @@ pub const ALL: &[Shortcut] = &[
     },
     Shortcut {
         group: "Files",
+        keys: "Ctrl+Alt+T",
+        action: "Open in Terminal",
+    },
+    Shortcut {
+        group: "Files",
         keys: "Ctrl+Shift+N",
         action: "New folder",
     },
@@ -136,12 +166,17 @@ pub const ALL: &[Shortcut] = &[
     },
     Shortcut {
         group: "Files",
+        keys: "Alt+Enter",
+        action: "Properties",
+    },
+    Shortcut {
+        group: "Files",
         keys: "Delete / Shift+Delete",
         action: "Recycle / delete permanently",
     },
     Shortcut {
         group: "Files",
-        keys: "Ctrl+Z / Ctrl+Shift+Z",
+        keys: "Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z",
         action: "Undo / redo",
     },
     Shortcut {

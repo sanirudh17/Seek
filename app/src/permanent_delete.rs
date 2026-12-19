@@ -145,7 +145,7 @@ impl Seek {
                 ),
                 "Empty Recycle Bin",
             ),
-            None => ("Delete permanently?", description, "Delete permanently"),
+            None => ("Delete permanently?", description, "Delete"),
         };
         let selection_label = match confirm.empty_recycle_bin {
             Some(_) => title.to_string(),

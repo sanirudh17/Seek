@@ -1425,7 +1425,10 @@ impl PopupMenu {
             None => item_height.into(),
         };
 
+        // Rows keep their height in a long scrolling menu; shrinking to fit
+        // its height packed every row tight.
         let this = MenuItemElement::new(ix)
+            .flex_shrink_0()
             .relative()
             .text_size(px(13.))
             .py_0()

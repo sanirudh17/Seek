@@ -620,13 +620,26 @@ impl WindowsWindowInner {
                 .get(),
         };
 
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+        let notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let wheel_distance = notches * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        // Seek: a whole notch glides over the next frames (smooth_wheel.rs).
+        let lines = match modifiers.shift {
+            true => Point { x: wheel_distance, y: 0.0 },
+            false => Point { x: 0.0, y: wheel_distance },
+        };
+        if crate::smooth_wheel::SmoothWheel::eases(lines, &modifiers, notches) {
+            let position = logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+            let first = self.state.smooth_wheel.push(lines, position, modifiers);
+            let handled = !func(PlatformInput::Scroll(first)).propagate;
+            self.state.callbacks.input.set(Some(func));
+            self.frame_demand.request();
+            return if handled { Some(0) } else { Some(1) };
+        }
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
             delta: ScrollDelta::Lines(match modifiers.shift {
@@ -1471,6 +1484,16 @@ impl WindowsWindowInner {
             self.frame_demand.request();
         }
 
+        // Seek: the mouse wheel's glide hands out its next share each frame.
+        if let Some(event) = self.state.smooth_wheel.step() {
+            if let Some(mut func) = self.state.callbacks.input.take() {
+                func(PlatformInput::Scroll(event));
+                self.state.callbacks.input.set(Some(func));
+            }
+            if self.state.smooth_wheel.active() {
+                self.frame_demand.request();
+            }
+        }
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
             if let Some(mut func) = self.state.callbacks.input.take() {

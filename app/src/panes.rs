@@ -1335,6 +1335,17 @@ impl Seek {
                             this.drop_on_pane(id, drag, window, cx)
                         },
                     ))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(p.accent).bg(p.accent.opacity(0.08))
+                    })
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        let folder = this
+                            .panes
+                            .iter()
+                            .find(|slot| slot.id == id)
+                            .and_then(|slot| slot.tabs[slot.active_tab].scope.clone());
+                        this.drop_external(paths, folder, window, cx)
+                    }))
             })
             .child(body)
             .children(overlay);
@@ -1553,6 +1564,7 @@ impl Seek {
                     .text_color(if active { p.text } else { p.muted })
                     .child(
                         gpui_base::Button::new(("pane-switch-tab", tab.id))
+                            .overflow_hidden()
                             .accessibility_label(format!(
                                 "Switch to tab {}: {}",
                                 position + 1,
@@ -1603,6 +1615,7 @@ impl Seek {
                     .child(
                         gpui_base::Button::new(("pane-close-tab", tab.id))
                             .accessibility_label(format!("Close tab {}", position + 1))
+                            .flex_shrink_0()
                             .size(px(24.))
                             .child(Icon::new(gpui_component::IconName::Close).size(px(12.)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1622,6 +1635,7 @@ impl Seek {
         tabs = tabs.child(
             gpui_base::Button::new(("pane-new-tab", pane.0 as usize))
                 .accessibility_label("New tab in this pane")
+                .flex_shrink_0()
                 .size(px(28.))
                 .rounded(px(6.))
                 .bg(p.text.opacity(0.04))

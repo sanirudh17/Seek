@@ -31,6 +31,10 @@ are marked `Seek:` in the source.
 - **Fonts**: a missed font lookup refreshes the system font collection at most
   once every 10 s, and not within 10 s of start-up. The refresh takes about
   0.5 s.
+- **Smooth wheel** (`smooth_wheel.rs`, `events.rs`, `window.rs`): a whole
+  mouse-wheel notch is sent a quarter at once and the rest over the next
+  frames, easing out (τ 32 ms). Ctrl/Alt, a touchpad and fine-grained wheels
+  keep their own deltas.
 - **Cursors**: OpenHand and ClosedHand map to the native hand.
 - **DirectX prewarm**: `WindowsPlatform::new` starts creating the D3D11
   devices on another thread (see the renderer crate).
@@ -40,3 +44,11 @@ are marked `Seek:` in the source.
 
 When built on its own, the manifest's `[patch.crates-io]` uses the vendored
 renderer.
+- **Virtual-file drops** (`virtual_drop.rs`, `window.rs`): a drag with no
+  `CF_HDROP` but a `FileGroupDescriptorW` (browser pictures and links,
+  Outlook attachments and emails) or a `UniformResourceLocatorW` (a bare
+  link, saved as a `.url` shortcut) is offered to GPUI as paths in a fresh
+  folder under `%TEMP%\Seek drops`. The contents (`FileContents` as
+  HGLOBAL, stream or storage) are written there on drop, before GPUI's
+  `Submit`. Names are kept inside that folder; staging folders older than a
+  day are removed.

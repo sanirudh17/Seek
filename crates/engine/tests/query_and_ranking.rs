@@ -233,6 +233,86 @@ fn typos_recover_embedded_filename_words_in_base_and_live_overlay() {
 }
 
 #[test]
+fn typos_reach_camel_case_words_and_words_after_brackets_or_dots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["MyReport.docx", "(Budget).xlsx", "notes.Quarterly.txt", "receipt.pdf"] {
+        std::fs::write(root.join(name), b"x").unwrap();
+    }
+    let engine = start_walker(Options {
+        dir: temp.path().join("index"),
+        roots: vec![root.clone()],
+    })
+    .unwrap();
+    engine.wait_ready(Duration::from_secs(30)).unwrap();
+    for (query, name) in [
+        ("reprot", "MyReport.docx"),
+        ("budgte", "(Budget).xlsx"),
+        ("quaterly", "notes.Quarterly.txt"),
+    ] {
+        let hits = engine.search(&Query::parse(query, "").unwrap()).unwrap();
+        assert!(hits.iter().take(5).any(|h| h.path == root.join(name)), "{query}: {name}");
+    }
+    // Two letters off is another word, not a typo.
+    let hits = engine.search(&Query::parse("recipe", "").unwrap()).unwrap();
+    assert!(!hits.iter().any(|h| h.path == root.join("receipt.pdf")));
+}
+
+#[test]
+fn wildcards_match_whole_names() {
+    let hit = |q: &str, name: &str| {
+        Query::parse(q, "")
+            .unwrap()
+            .match_path(name.as_bytes(), 0, 1, 0)
+            .is_some()
+    };
+    assert!(hit("*.pdf", "/C:/a/report.pdf"));
+    assert!(hit("*.PDF", "/C:/a/report.pdf"));
+    assert!(!hit("*.pdf", "/C:/a/report.pdf.bak"));
+    assert!(hit("report*.docx", "/C:/a/report-final.docx"));
+    assert!(!hit("report*.docx", "/C:/a/old report.docx"));
+    assert!(hit("img_??.jpg", "/C:/a/IMG_12.jpg"));
+    assert!(!hit("img_??.jpg", "/C:/a/IMG_123.jpg"));
+    assert!(hit("*.pdf|*.docx", "/C:/a/notes.docx"));
+    assert!(!hit("*.pdf|*.docx", "/C:/a/notes.txt"));
+    // With other words, every one must match.
+    assert!(hit("budget *.xlsx", "/C:/a/budget-2026.xlsx"));
+    assert!(!hit("budget *.xlsx", "/C:/a/sales-2026.xlsx"));
+    assert!(Query::parse("*.pdf re:x", "").is_err() || Query::parse("re:x *.pdf", "").is_err());
+}
+
+#[test]
+fn a_wildcard_search_finds_its_files_through_the_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["a.pdf", "b.PDF", "c.docx", "report-01.docx", "report-final.docx"] {
+        std::fs::write(root.join(name), b"x").unwrap();
+    }
+    let engine = start_walker(Options {
+        dir: temp.path().join("index"),
+        roots: vec![root.clone()],
+    })
+    .unwrap();
+    engine.wait_ready(Duration::from_secs(30)).unwrap();
+    let names = |q: &str| {
+        let mut found: Vec<String> = engine
+            .search(&Query::parse(q, "").unwrap())
+            .unwrap()
+            .iter()
+            .filter(|h| h.path.starts_with(&root))
+            .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(names("*.pdf"), ["a.pdf", "b.PDF"]);
+    assert_eq!(names("report-??.docx"), ["report-01.docx"]);
+    assert_eq!(names("report*.docx"), ["report-01.docx", "report-final.docx"]);
+}
+
+#[test]
 fn recent_top200_uses_newest_timestamp_before_truncating() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("files");

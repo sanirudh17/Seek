@@ -852,9 +852,15 @@ impl Seek {
             tab.history = vec![(String::new(), tab.scope.clone())];
             tab.history_position = 0;
         }
-        self.tabs.push(tab);
+        // Vertical tabs can take new ones at the top (Settings, Appearance).
+        let index = if self.vertical_tabs() && self.preferences.new_tabs_on_top {
+            0
+        } else {
+            self.tabs.len()
+        };
+        self.tabs.insert(index, tab);
         self.trim_tab_snapshots();
-        self.activate_tab(self.tabs.len() - 1, window, cx);
+        self.activate_tab(index, window, cx);
     }
     pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
@@ -889,6 +895,20 @@ impl Seek {
             self.input.update(cx, |input, cx| input.focus(window, cx));
             self.remember_session(cx);
             cx.notify();
+        }
+    }
+    /// Closes every tab but the one at `index`, which becomes the open one.
+    pub(super) fn close_other_tabs(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.active_tab != index {
+            self.switch_tab(index, window, cx);
+        }
+        for other in (0..self.tabs.len()).rev() {
+            if other != self.active_tab && self.tabs.len() > 1 {
+                self.close_tab(other, window, cx);
+            }
         }
     }
     pub(super) fn restore_tab_viewport(&mut self, cx: &mut Context<Self>) {
@@ -1053,7 +1073,9 @@ impl Seek {
             .id("tab-column")
             .flex()
             .flex_col()
-            .gap(px(2.))
+            // The sidebar's own row gap, so tabs breathe like the places
+            // and tools below them.
+            .gap(px(4.))
             .overflow_y_scroll()
             .on_drop(
                 cx.listener(move |this, drag: &super::panes::TabDrag, window, cx| {
@@ -1155,12 +1177,17 @@ impl Seek {
                     },
                 ));
             let row = super::panes::tab_drag_source(row, drag, pane, index, true, cx);
+            let menu_owner = cx.entity().downgrade();
+            let showing = active && self.related_visible;
             let row = div()
+                .id(("side-tab-menu", saved.id))
                 .relative()
                 .flex_shrink_0()
                 .when(!carried, |d| d.child(tab_measure(self.tab_rects.clone(), saved.id)))
                 .children(active.then(|| self.tab_pill(saved.id, crate::tokens::RADIUS_ROW, p)).flatten())
-                .child(row);
+                .child(row)
+                .context_menu(move |menu, window, _| tab_menu(menu, menu_owner.clone(), index, showing, window))
+                .into_any_element();
             // A new tab opens its row from nothing, as in the tab strip.
             let row = if carried {
                 lifted_slot(row, true, 32., self.tab_lift, self.motion_enabled)
@@ -1284,6 +1311,7 @@ impl Seek {
                 .child(
                     gpui_base::Button::new(("switch-tab", saved.id))
                         .accessibility_label(format!("Switch to tab {}: {}", index + 1, label))
+                        .overflow_hidden()
                         .flex_1()
                         .min_w_0()
                         .h_full()
@@ -1324,6 +1352,7 @@ impl Seek {
                 .child(
                     gpui_base::Button::new(("close-tab", saved.id))
                         .accessibility_label(format!("Close tab {}", index + 1))
+                        .flex_shrink_0()
                         .size(px(24.))
                         .child(Icon::new(gpui_component::IconName::Close).size(px(12.)))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1385,27 +1414,13 @@ impl Seek {
             let tab = div()
                 .id(("tab-menu", saved.id))
                 .flex()
-                .min_w(px(0.))
+                // The tab's own 96px floor: with 0 here a narrow pane
+                // squeezed this wrapper and its tab spilled over the next.
+                // A carried tab's place closes, so it may reach 0.
+                .min_w(px(if carried { 0. } else { 96. }))
                 .flex_shrink_1()
                 .child(tab)
-                .context_menu(move |menu, window, _| {
-                    let owner = owner.clone();
-                    super::daily::menu_style(menu, window).item(
-                        PopupMenuItem::new(if showing {
-                            "Hide related folders"
-                        } else {
-                            "Show related folders"
-                        })
-                        .on_click(move |_, window, cx| {
-                            let _ = owner.update(cx, |this, cx| {
-                                if this.active_tab != index {
-                                    this.switch_tab(index, window, cx);
-                                }
-                                this.toggle_related(cx);
-                            });
-                        }),
-                    )
-                });
+                .context_menu(move |menu, window, _| tab_menu(menu, owner.clone(), index, showing, window));
             tabs = tabs.child(tab);
         }
         tabs = tabs.children(super::panes::tab_gaps(self, pane, self.tabs.len(), false, p));
@@ -1527,6 +1542,51 @@ fn active_tab_fill(p: crate::appearance::Palette) -> Hsla {
 fn glass_tab<E: Styled>(tab: E, p: crate::appearance::Palette) -> E {
     crate::liquid::sheen(tab.bg(active_tab_fill(p)), &p.glass)
 }
+/// A tab's own menu, in the strip and in the vertical list: its related
+/// folders, a copy of it, and closing it or the others.
+fn tab_menu(
+    menu: gpui_component::menu::PopupMenu,
+    owner: gpui::WeakEntity<Seek>,
+    index: usize,
+    showing_related: bool,
+    window: &mut Window,
+) -> gpui_component::menu::PopupMenu {
+    use super::daily::icon_item;
+    let on = |item: PopupMenuItem, run: fn(&mut Seek, usize, &mut Window, &mut Context<Seek>)| {
+        let owner = owner.clone();
+        item.on_click(move |_, window, cx| {
+            let _ = owner.update(cx, |this, cx| run(this, index, window, cx));
+        })
+    };
+    super::daily::menu_style(menu, window)
+        .item(on(
+            icon_item(
+                if showing_related { "Hide related folders" } else { "Show related folders" },
+                "menu/related.svg",
+            ),
+            |this, index, window, cx| {
+                if this.active_tab != index {
+                    this.switch_tab(index, window, cx);
+                }
+                this.toggle_related(cx);
+            },
+        ))
+        .item(on(icon_item("Duplicate tab", "menu/new-tab.svg"), |this, index, window, cx| {
+            if this.active_tab != index {
+                this.switch_tab(index, window, cx);
+            }
+            let scope = this.scope.clone();
+            this.new_tab(scope, window, cx);
+        }))
+        .separator()
+        .item(on(icon_item("Close tab", "menu/close.svg"), |this, index, window, cx| {
+            this.close_tab(index, window, cx)
+        }))
+        .item(on(icon_item("Close other tabs", "menu/close-others.svg"), |this, index, window, cx| {
+            this.close_other_tabs(index, window, cx)
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::adjacent;

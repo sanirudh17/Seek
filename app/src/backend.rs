@@ -170,6 +170,47 @@ pub struct Backend {
     pub hidden: Arc<AtomicBool>,
 }
 
+impl Backend {
+    /// Opens or reveals a file at once, on a thread of its own. WHY (an installer opened seconds late,
+    /// and pressing Enter again meanwhile queued more launches and made Seek lag): the open used to
+    /// wait its turn behind searches on the backend's thread, so under load it started late; and every
+    /// Enter started another. The backend still records the open, or reports a file that is gone.
+    pub fn open(&self, path: PathBuf, reveal: bool) {
+        let tx = self.tx.clone();
+        crate::launch::trace("backend open asked");
+        let spawned = std::thread::Builder::new().name("seek-open".into()).spawn(move || {
+            crate::launch::trace("open thread started");
+            if !reveal && !crate::launch::begin(&path) {
+                crate::launch::trace("already opening: ignored");
+                // This file is still being opened: a repeated Enter or double-click.
+                return;
+            }
+            match std::fs::metadata(&path) {
+                Ok(_) => {
+                    let target = path.clone();
+                    let reply = tx.clone();
+                    crate::launch::open(path, reveal, move |result| {
+                        if !reveal {
+                            crate::launch::end(&target);
+                        }
+                        let _ = reply.send(Command::OpenFinished(target, reveal, result));
+                    });
+                }
+                Err(_) => {
+                    if !reveal {
+                        crate::launch::end(&path);
+                    }
+                    // The backend refreshes the folder and says why.
+                    let _ = tx.send(Command::Open(path, reveal));
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            eprintln!("cannot start open thread: {error}");
+        }
+    }
+}
+
 /// The running index, for bounded read-only reports on other threads
 /// (Storage overview). Set once the engine has started.
 pub static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();

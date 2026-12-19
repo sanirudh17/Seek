@@ -1,5 +1,5 @@
 Hugeicons artwork
-Source: https://github.com/donnes/monodrive and https://github.com/hardbeat920/monocode
+Source: https://github.com/donnes/monodrive, https://github.com/hardbeat920/monocode and the @hugeicons/core-free-icons package (4.5.0)
 Only needed icons are embedded. Eye-off, information and music include same-stroke Seek adaptations.
 
 MIT License

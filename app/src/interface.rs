@@ -1155,7 +1155,7 @@ impl Seek {
         let loc_motion = self
             .sidebar_state
             .locations_motion
-            .filter(|(_, at, _)| at.elapsed() < crate::motion::SPRING);
+            .filter(|(expanding, at, _)| super::sidebar_view::folding(*expanding, *at));
         if !locations_collapsed || loc_motion.is_some() {
             let mut loc_body = div().flex().flex_col().gap(px(4.));
             if !self.show_hidden_locations && !editing_locations {
@@ -1202,11 +1202,16 @@ impl Seek {
                                 style
                             }
                         })
-                        .on_drop(cx.listener(
+                        .on_drop(cx.listener({
+                            let drop_path = drop_path.clone();
                             move |this, drag: &super::daily::FilesDrag, window, cx| {
                                 this.drop_files(drag, drop_path.clone(), window, cx)
-                            },
-                        ))
+                            }
+                        }))
+                        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.accent.opacity(0.22)))
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                            this.drop_external(paths, Some(drop_path.clone()), window, cx)
+                        }))
                         // Drop one location on another to put it there.
                         .drag_over::<super::drag_split::PlaceDrag>(move |style, drag, _, _| {
                             if drag.item.is_none() && drag.path.is_some() {
@@ -1394,31 +1399,25 @@ impl Seek {
                                 this.scope_to(Some(click_path.clone()), window, cx)
                             }
                         }))
-                        .context_menu(move |menu, window, cx| {
+                        .context_menu(move |menu, window, _| {
                             let owner = menu_owner.clone();
                             let path = menu_path.clone();
-                            let menu = super::daily::menu_style(menu, window)
+                            // A drive's menu: where it opens, then whether
+                            // the sidebar lists it.
+                            super::daily::place_menu(menu, tab_owner.clone(), tab_path.clone(), window)
+                                .separator()
                                 .item(
-                                    gpui_component::menu::PopupMenuItem::new(if hidden {
-                                        "Show in sidebar"
+                                    if hidden {
+                                        super::daily::icon_item("Show in sidebar", "icons/eye.svg")
                                     } else {
-                                        "Hide from sidebar"
-                                    })
+                                        super::daily::icon_item("Hide from sidebar", "menu/hide.svg")
+                                    }
                                     .on_click(move |_, window, cx| {
                                         let _ = owner.update(cx, |this, cx| {
                                             this.toggle_location_hidden(path.clone(), window, cx)
                                         });
                                     }),
                                 )
-                                .separator();
-                            super::daily::actions_menu(
-                                menu,
-                                tab_owner.clone(),
-                                Some(tab_path.clone()),
-                                true,
-                                window,
-                                cx,
-                            )
                         }),
                 );
             }
@@ -1448,24 +1447,11 @@ impl Seek {
                         })),
                 );
             }
-            let est_height = (total_roots.max(1) as f32) * 44.
-                + if hidden_count > 0 && !editing_locations {
-                    26.
-                } else {
-                    0.
-                };
+            let _ = total_roots;
             let loc_el = match loc_motion {
-                Some((expanding, _, generation)) => loc_body
-                    .overflow_hidden()
-                    .with_animation(
-                        ("locations-fold", generation as usize),
-                        crate::motion::reversible(),
-                        move |d, t| {
-                            let shown = if expanding { t } else { 1. - t };
-                            d.h(px(est_height * shown)).opacity(shown)
-                        },
-                    )
-                    .into_any_element(),
+                Some((expanding, _, generation)) => {
+                    super::sidebar_view::fold(loc_body, "locations-fold", expanding, generation)
+                }
                 None => loc_body.into_any_element(),
             };
             locations_part.push(loc_el);
@@ -1877,7 +1863,7 @@ impl Seek {
                         } else {
                             Glyph::EyeOff
                         },
-                        "Show hidden and system files",
+                        "Show hidden and system files (Ctrl+H)",
                     )
                     .w(px(30.))
                     .h(px(28.))
@@ -2351,7 +2337,7 @@ impl Seek {
                                     )
                                     .on_mouse_up(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.release_selection(i, cx)))
                                     .on_drag(drag,|drag,offset,_,cx| super::drag_preview::near_cursor(drag.clone(), offset, cx))
-                                    .when(row.file.kind&3==seek_engine::walk::KIND_DIR,|tile|tile.drag_over::<super::daily::FilesDrag>(move|style,drag,_,_|if super::daily::drop_allowed(&drag.paths,&feedback_path){style.bg(p.accent.opacity(0.22))}else{style}).on_drop(cx.listener(move|this,drag:&super::daily::FilesDrag,window,cx|this.drop_files(drag,drop_path.clone(),window,cx))))
+                                    .when(row.file.kind&3==seek_engine::walk::KIND_DIR,|tile|tile.drag_over::<super::daily::FilesDrag>(move|style,drag,_,_|if super::daily::drop_allowed(&drag.paths,&feedback_path){style.bg(p.accent.opacity(0.22))}else{style}).on_drop(cx.listener({let drop_path=drop_path.clone();move|this,drag:&super::daily::FilesDrag,window,cx|this.drop_files(drag,drop_path.clone(),window,cx)})).drag_over::<ExternalPaths>(move|style,_,_,_|style.bg(p.accent.opacity(0.22))).on_drop(cx.listener(move|this,paths:&ExternalPaths,window,cx|this.drop_external(paths,Some(drop_path.clone()),window,cx))))
                                     .context_menu(move|menu,window,cx|if super::daily::windows_menu_instead(&context_owner,&context_path,window,cx){menu.handled()}else{super::daily::actions_menu(super::daily::menu_style(menu,window),context_owner.clone(),Some(context_path.clone()),context_folder,window,cx)}),
                             );
                         }
@@ -2522,6 +2508,8 @@ impl Seek {
         };
         div()
             .id("photos-empty")
+            .key_context("SeekFiles")
+            .track_focus(&self.table.read(cx).focus_handle(cx))
             .size_full()
             .flex()
             .flex_col()
@@ -3056,6 +3044,67 @@ impl Seek {
         self.submit(cx);
         cx.notify();
     }
+    /// A Word document's layout, read by the Markdown reader: the same type,
+    /// headings, lists and tables as a .md file, in a page-width column, and
+    /// the reader's virtual list, so only what is on screen is laid out.
+    fn word_layout_view(&self, markdown: String, p: crate::appearance::Palette, window: &Window) -> AnyElement {
+        use std::hash::{Hash, Hasher};
+        let mut id = std::collections::hash_map::DefaultHasher::new();
+        if let Some(key) = &self.document_key {
+            key.file.path.hash(&mut id);
+            key.file.size.hash(&mut id);
+        }
+        markdown.len().hash(&mut id);
+        let id = id.finish() as usize;
+        let enlarged = self.preview_enlarged;
+        let syntax = crate::appearance::SyntaxPalette::from_palette(p);
+        let reader = gpui_base::TextView::markdown(
+            (if enlarged { "word-layout-enlarged" } else { "word-layout" }, id),
+            markdown,
+        )
+        .selectable(true)
+        .scrollable(true)
+        .size_full()
+        .code_block_highlighter(move |block| {
+            crate::code_highlight::highlight_text("text", &block.code(), &syntax)
+        });
+        if enlarged {
+            let height = (f32::from(window.viewport_size().height) - 120.).max(200.);
+            div()
+                .id("word-reader")
+                .w_full()
+                .h(px(height))
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt_6()
+                .px_6()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(860.))
+                        .flex_1()
+                        .min_h_0()
+                        .text_size(px(16.))
+                        .line_height(px(27.))
+                        .text_color(p.text)
+                        .child(reader),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("word-layout-preview")
+                .w_full()
+                .h(px(420.))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .text_size(px(13.))
+                .line_height(px(21.))
+                .text_color(p.text)
+                .child(reader)
+                .into_any_element()
+        }
+    }
     pub(super) fn document_view(
         &self,
         p: crate::appearance::Palette,
@@ -3075,6 +3124,9 @@ impl Seek {
                 return self.document_loading(label, detail, state.is_some(), p, window, cx);
             }
         };
+        if let Some(markdown) = &preview.info.doc {
+            return self.word_layout_view(markdown.clone(), p, window);
+        }
         if self.preview_enlarged
             && let Some(text) = &preview.info.text
         {
@@ -3368,11 +3420,8 @@ impl Seek {
             .role(Role::Region)
             .aria_label("Information panel")
             .w_full()
-            .flex_shrink_0()
-            .h_full()
-            .bg(p.chrome)
-            .border_l_1()
-            .border_color(p.line)
+            .flex_1()
+            .min_h_0()
             .p_4()
             .flex()
             .flex_col()
@@ -3631,6 +3680,9 @@ impl Seek {
         if let Some(tools) = self.image_tools_menu(p, cx) {
             panel = panel.child(div().pt_3().mt_2().border_t_1().border_color(p.line).child(tools));
         }
+        // The file actions stay on the panel's bottom edge whatever is above
+        // them: a short archive's details or a long text preview scrolling.
+        let mut action_row = None;
         if !selection.is_empty() {
             // One row of icon actions; Open is a click away on the row itself.
             use super::daily::Action;
@@ -3639,9 +3691,9 @@ impl Seek {
                 .flex_shrink_0()
                 .items_center()
                 .justify_between()
+                .mx_4()
                 .pt_3()
-                .when(multi, |d| d.mt_auto())
-                .when(!multi, |d| d.mt_2())
+                .pb_4()
                 .border_t_1()
                 .border_color(p.line);
             for (id, icon, label, action) in [
@@ -3698,14 +3750,24 @@ impl Seek {
                         })),
                 );
             }
-            panel = panel.child(actions);
+            action_row = Some(actions);
         }
         let view = div()
             .relative()
             .w(px(width))
             .h_full()
             .flex_shrink_0()
-            .child(panel)
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(p.chrome)
+                    .border_l_1()
+                    .border_color(p.line)
+                    .child(panel)
+                    .children(action_row),
+            )
             .child(self.info_resize_handle(width));
         if self.info_motion == 0 || !self.motion_enabled {
             view.into_any_element()
@@ -3969,7 +4031,7 @@ impl Render for Seek {
                                     .child(component.as_os_str().to_string_lossy().into_owned()),
                             )
                             .on_click(cx.listener(move |this, _, _, _| {
-                                let _ = this.backend.tx.send(Command::Open(target.clone(), true));
+                                this.backend.open(target.clone(), true);
                             })),
                     );
             }
@@ -3991,6 +4053,24 @@ impl Render for Seek {
                     ""
                 }
             ))
+            .children({
+                // The branch, and how many changes the repository has.
+                let git = self.table.read(cx).delegate().git.clone();
+                (!git.branch.is_empty() && self.scope.as_ref() == Some(&git.folder)).then(|| {
+                    div()
+                        .id("git-branch")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(Icon::empty().path("icons/git-branch.svg").size(px(12.)).text_color(p.muted))
+                        .child(if git.total == 0 {
+                            git.branch.clone()
+                        } else {
+                            format!("{} · {} {}", git.branch, git.total, if git.total == 1 { "change" } else { "changes" })
+                        })
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Git branch and uncommitted changes").build(window, cx))
+                })
+            })
             .when(self.largest.is_some(), |bar| bar.child(
                 Button::new("normal-results").ghost().small().accessibility_label("All items").child(button_text("All items"))
                     .on_click(cx.listener(|this, _, window, cx| this.leave_largest(window, cx)))
@@ -4003,7 +4083,7 @@ impl Render for Seek {
                     .truncate()
                     .child({
                         // Only what is worth reading: no "Folder contents" or "Up to date".
-                        let text = if self.content_mode { state.clone() } else {
+                        let text = if let Some(note) = crate::launch::starting_note() { note } else if self.content_mode { state.clone() } else {
                             self.message.as_deref().filter(|m| *m != "Folder contents").unwrap_or(&state).to_owned()
                         };
                         if text == "Up to date" { String::new() } else { text }
@@ -4037,8 +4117,13 @@ impl Render for Seek {
             let text = self.table.read(cx).delegate().empty_message.clone();
             let state = self.background_state(self.table.read(cx).delegate().sort, cx);
             let owner = cx.entity().downgrade();
+            // An empty folder draws this in place of the table, so it holds
+            // the table's focus: without it nothing had focus and Ctrl+V,
+            // F5 and the other keys went nowhere.
             div()
                 .id("folder-empty-background")
+                .key_context("SeekFiles")
+                .track_focus(&self.table.read(cx).focus_handle(cx))
                 .context_menu(move |menu, window, cx| {
                     super::daily::background_menu(
                         super::daily::menu_style(menu, window),
@@ -4175,6 +4260,19 @@ impl Render for Seek {
                 .child(focused_pane)
                 .into_any_element();
             results.child(self.pane_area(focused_pane, p, window, cx))
+        } else if self.vertical_tabs() && self.related_visible {
+            // With tabs in the sidebar, a tab's related folders sit over
+            // its files, not across the sidebar.
+            results.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .children(self.related_row(p, cx))
+                    .child(focused_pane),
+            )
         } else {
             results.child(focused_pane)
         };
@@ -4380,6 +4478,12 @@ impl Render for Seek {
                     }
                     cx.stop_propagation();
                 }))
+                // Files from another app dropped anywhere else go into the
+                // folder on screen; a folder row or pane takes them first.
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    let folder = this.scope.clone();
+                    this.drop_external(paths, folder, window, cx)
+                }))
                 .on_drag_move(cx.listener(|this, event: &DragMoveEvent<super::daily::FilesDrag>, window, cx| {
                     let position = event.event.position;
                     let size = window.viewport_size();
@@ -4515,8 +4619,9 @@ impl Render for Seek {
                 .when(!self.preview_enlarged && !self.settings, |view| view
                     .child(self.toolbar(p, window, cx))
                     .when(!split, |view| {
-                        view.when(!self.vertical_tabs(), |view| view.child(self.tab_strip(p, cx)))
-                            .children(self.related_row(p, cx))
+                        view.when(!self.vertical_tabs(), |view| {
+                            view.child(self.tab_strip(p, cx)).children(self.related_row(p, cx))
+                        })
                     })
                     .child(body));
         if self.settings {

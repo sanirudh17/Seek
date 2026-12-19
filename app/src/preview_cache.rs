@@ -71,6 +71,7 @@ impl Cache {
         let bytes = value.image.as_ref().map_or(0, |_| {
             value.info.width as usize * value.info.height as usize * 4
         }) + value.info.text.as_ref().map_or(0, String::len)
+            + value.info.doc.as_ref().map_or(0, String::len)
             + value.info.sheet.as_ref().map_or(0, |s| {
                 s.rows.iter().flatten().map(String::len).sum::<usize>()
             });

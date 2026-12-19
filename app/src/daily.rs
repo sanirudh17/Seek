@@ -5,6 +5,8 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 #[derive(Clone, Debug)]
 pub(super) enum OpToast {
     Text(String),
+    /// Shown with an Undo button, which reverses the operation.
+    Undoable(String),
     Paste,
 }
 
@@ -33,7 +35,6 @@ pub(super) enum Action {
     Paste,
     Path,
     Name,
-    QuotedPath,
     Rename,
     Recycle,
     DeletePermanently,
@@ -49,6 +50,10 @@ pub(super) enum Action {
     NewFile,
     SuggestNames,
     AddToSidebar,
+    /// The programs holding the selection open (unlock.rs).
+    Unlock,
+    /// Windows Terminal in the folder (terminal.rs).
+    OpenIn(crate::terminal::Tool),
 }
 pub(super) struct Edit {
     pub(super) batch: Option<super::batch_rename_view::State>,
@@ -166,6 +171,9 @@ pub(super) fn actions_menu_selection(
     window: &mut Window,
     cx: &mut App,
 ) -> PopupMenu {
+    // Show in folder only helps for an item found somewhere else (a search,
+    // All locations); in its own folder it would only reopen the same list.
+    let here = owner.upgrade().and_then(|view| view.read(cx).scope.clone());
     let (selected, destination) = owner
         .upgrade()
         .map(|view| {
@@ -203,19 +211,19 @@ pub(super) fn actions_menu_selection(
             let _ = owner.update(cx, |this, cx| this.file_action(action, target.clone(), window, cx));
         })
     };
-    let open_icon = if target_is_folder { "icons/folder-open.svg" } else { "icons/external-link.svg" };
+    let open_icon = if target_is_folder { "menu/open-folder.svg" } else { "menu/open-file.svg" };
     menu = menu.item(act(keyed("Open", "Enter").icon(icon(open_icon)), Action::Open, selected));
     if target_is_folder {
         let tab_owner = owner.clone();
         let tab_target = target.clone();
-        menu = menu.item(keyed("Open in new tab", "").icon(icon("icons/plus.svg")).on_click(
+        menu = menu.item(keyed("Open in new tab", "").icon(icon("menu/new.svg")).on_click(
             move |_, window, cx| {
                 let _ = tab_owner.update(cx, |this, cx| this.new_tab(tab_target.clone(), window, cx));
             },
         ));
         let pane_owner = owner.clone();
         let pane_target = target.clone();
-        menu = menu.item(keyed("Open in new pane", "").icon(icon("icons/columns-3.svg")).on_click(
+        menu = menu.item(keyed("Open in new pane", "").icon(icon("menu/new-pane.svg")).on_click(
             move |_, window, cx| {
                 let _ = pane_owner.update(cx, |this, cx| {
                     this.split_pane(crate::pane_layout::Axis::Horizontal, pane_target.clone(), window, cx);
@@ -224,36 +232,36 @@ pub(super) fn actions_menu_selection(
         ));
     } else {
         menu = menu.item(act(
-            keyed("Open with…", "").icon(icon("icons/app-window.svg")),
+            keyed("Open with…", "").icon(icon("menu/open-with.svg")),
             Action::OpenWith,
             selected,
         ));
     }
     menu = menu
-        .item(act(keyed("Quick Look", "Space").icon(icon("icons/eye.svg")), Action::QuickLook, selected))
+        .item(act(keyed("Quick Look", "Space").icon(icon("menu/quick-look.svg")), Action::QuickLook, selected))
         .separator()
-        .item(act(keyed("Cut", "Ctrl+X").icon(icon("icons/scissors.svg")), Action::Cut, selected))
-        .item(act(keyed("Copy", "Ctrl+C").icon(icon("icons/copy.svg")), Action::Copy, selected))
-        .item(act(keyed("Paste", "Ctrl+V").icon(icon("icons/clipboard-paste.svg")), Action::Paste, destination))
+        .item(act(keyed("Cut", "Ctrl+X").icon(icon("menu/cut.svg")), Action::Cut, selected))
+        .item(act(keyed("Copy", "Ctrl+C").icon(icon("menu/copy.svg")), Action::Copy, selected))
+        .item(act(keyed("Paste", "Ctrl+V").icon(icon("menu/paste.svg")), Action::Paste, destination))
         .item(if multiple {
-            act(keyed("Rename…", "F2").icon(icon("icons/pencil.svg")), Action::BatchRename, selected)
+            act(keyed("Rename…", "F2").icon(icon("menu/rename.svg")), Action::BatchRename, selected)
         } else {
-            act(keyed("Rename", "F2").icon(icon("icons/pencil.svg")), Action::Rename, selected)
+            act(keyed("Rename", "F2").icon(icon("menu/rename.svg")), Action::Rename, selected)
         })
-        .item(act(keyed("Copy as path", "Ctrl+Shift+C").icon(icon("icons/link.svg")), Action::Path, selected))
-        .item(act(keyed("Delete", "Delete").icon(icon("icons/trash.svg")), Action::Recycle, selected))
+        .item(act(keyed("Copy as path", "Ctrl+Shift+C").icon(icon("menu/copy-path.svg")), Action::Path, selected))
+        .item(act(keyed("Delete", "Delete").icon(icon("menu/delete.svg")), Action::Recycle, selected))
         .separator();
     if archive {
-        menu = menu.item(act(keyed("Extract here", "").icon(icon("icons/archive.svg")), Action::Extract, selected));
+        menu = menu.item(act(keyed("Extract here", "").icon(icon("menu/extract.svg")), Action::Extract, selected));
     }
     menu = menu.item(act(
-        keyed("Compress to ZIP", "").icon(icon("icons/file-archive.svg")),
+        keyed("Compress to ZIP", "").icon(icon("menu/compress.svg")),
         Action::Compress,
         selected,
     ));
     if cloud {
         menu = menu.item(act(
-            keyed("Download from the cloud", "").icon(icon("icons/cloud-download.svg")),
+            keyed("Download from the cloud", "").icon(icon("menu/cloud-download.svg")),
             Action::Download,
             selected,
         ));
@@ -270,10 +278,14 @@ pub(super) fn actions_menu_selection(
                 })
             };
             let in_folder = selected && target.as_ref().is_none_or(|p| p.parent().is_some());
-            let mut more = menu_style(more, window)
-                .accessibility_label("More")
-                .item(act(keyed("Show in folder", "Ctrl+Shift+O"), Action::ShowInFolder, in_folder))
-                .item(act(keyed("Reveal in Explorer", ""), Action::Reveal, selected));
+            let elsewhere = target.as_ref().is_none_or(|p| p.parent() != here.as_deref());
+            let mut more = menu_style(more, window).accessibility_label("More");
+            if elsewhere {
+                more = more.item(act(keyed("Show in folder", "Ctrl+Shift+O"), Action::ShowInFolder, in_folder));
+            }
+            let mut more = more
+                .item(act(keyed("Reveal in Explorer", ""), Action::Reveal, selected))
+                .item(act(keyed("What's using this?", ""), Action::Unlock, selected));
             if !target_is_folder {
                 more = more
                     .item(act(keyed("Open in document pane", ""), Action::DocumentPane, selected))
@@ -292,15 +304,53 @@ pub(super) fn actions_menu_selection(
             }))
         })
     };
-    menu.item(PopupMenuItem::submenu("More", more).icon(icon("icons/ellipsis.svg")))
+    menu.item(PopupMenuItem::submenu("More", more).icon(icon("menu/more.svg")))
         .separator()
-        .item(act(keyed("Properties", "Alt+Enter").icon(icon("icons/wrench.svg")), Action::Properties, selected))
+        .item(act(keyed("Properties", "Alt+Enter").icon(icon("menu/properties.svg")), Action::Properties, selected))
         .separator()
         .item(act(
-            keyed("Show more options", "").icon(icon("icons/panel-top.svg")),
+            keyed("Show more options", "").icon(icon("menu/more-options.svg")),
             Action::MoreOptions,
             selected,
         ))
+}
+/// A sidebar place's menu (a favourite, a drive, a tab): what suits a place
+/// you go to, not the file commands. It opens in Seek, a new tab or a new
+/// pane; copies its path; shows its Properties or Windows' own menu. The
+/// caller adds the place's own items (remove, hide, new group) after it.
+pub(super) fn place_menu(menu: PopupMenu, owner: WeakEntity<Seek>, path: PathBuf, window: &mut Window) -> PopupMenu {
+    let go = |item: PopupMenuItem, run: fn(&mut Seek, PathBuf, &mut Window, &mut Context<Seek>)| {
+        let owner = owner.clone();
+        let path = path.clone();
+        item.on_click(move |_, window, cx| {
+            let path = path.clone();
+            let _ = owner.update(cx, |this, cx| run(this, path, window, cx));
+        })
+    };
+    menu_style(menu, window)
+        .item(go(keyed("Open", "").icon(icon("menu/open-folder.svg")), |this, path, window, cx| {
+            this.scope_to(Some(path), window, cx)
+        }))
+        .item(go(keyed("Open in new tab", "").icon(icon("menu/new-tab.svg")), |this, path, window, cx| {
+            this.new_tab(Some(path), window, cx)
+        }))
+        .item(go(keyed("Open in new pane", "").icon(icon("menu/new-pane.svg")), |this, path, window, cx| {
+            this.split_pane(crate::pane_layout::Axis::Horizontal, Some(path), window, cx)
+        }))
+        .separator()
+        .item(go(keyed("Copy as path", "").icon(icon("menu/copy-path.svg")), |this, path, window, cx| {
+            this.file_action(Action::Path, Some(path), window, cx)
+        }))
+        .item(go(keyed("Properties", "").icon(icon("menu/properties.svg")), |this, path, window, cx| {
+            this.file_action(Action::Properties, Some(path), window, cx)
+        }))
+        .item(go(keyed("Show more options", "").icon(icon("menu/more-options.svg")), |this, path, window, cx| {
+            this.file_action(Action::MoreOptions, Some(path), window, cx)
+        }))
+}
+/// A menu row with its icon, for the sidebar's own items.
+pub(super) fn icon_item(label: &'static str, path: &'static str) -> PopupMenuItem {
+    keyed(label, "").icon(icon(path))
 }
 /// What the empty-space menu shows, read before it is built: list menus open
 /// while the table is borrowed, so the menu must not read the table itself.
@@ -310,6 +360,11 @@ pub(super) struct Background {
     pub view: View,
     pub sort: Option<(usize, gpui_component::table::ColumnSort)>,
     pub hidden: bool,
+}
+/// The New folder and Rename box's labels: in its 32px buttons the UI
+/// font's capitals sat a pixel below the middle, so they are lifted there.
+fn edit_button_text(label: &'static str) -> gpui::Div {
+    interface::button_text(label).pb(px(2.))
 }
 fn icon(path: &'static str) -> gpui_component::Icon {
     // Windows 11's menu icons are 16 px.
@@ -371,7 +426,7 @@ pub(super) fn background_menu(
         }
     };
     menu = menu
-        .item(act(keyed("Paste", "Ctrl+V").icon(icon("icons/clipboard-paste.svg")), Action::Paste, has_folder))
+        .item(act(keyed("Paste", "Ctrl+V").icon(icon("menu/paste.svg")), Action::Paste, has_folder))
         .separator();
     let view = {
         let owner = owner.clone();
@@ -430,28 +485,33 @@ pub(super) fn background_menu(
         PopupMenu::build(window, cx, move |new_menu, window, _| {
             menu_style(new_menu, window)
                 .accessibility_label("New")
-                .item(act(keyed("Folder", "Ctrl+Shift+N").icon(icon("icons/folder.svg")), Action::NewFolder, has_folder))
-                .item(act(keyed("File", "").icon(icon("icons/file-plus.svg")), Action::NewFile, has_folder))
+                .item(act(keyed("Folder", "Ctrl+Shift+N").icon(icon("menu/new-folder.svg")), Action::NewFolder, has_folder))
+                .item(act(keyed("File", "").icon(icon("menu/new-file.svg")), Action::NewFile, has_folder))
         })
     };
     let hidden_owner = owner.clone();
-    menu.item(PopupMenuItem::submenu("View", view).icon(icon("icons/layout-grid.svg")))
-        .item(PopupMenuItem::submenu("Sort by", sort).icon(icon("icons/arrow-down-up.svg")))
+    menu.item(PopupMenuItem::submenu("View", view).icon(icon("menu/view.svg")))
+        .item(PopupMenuItem::submenu("Sort by", sort).icon(icon("menu/sort.svg")))
         .item(
-            keyed("Show hidden files", "")
-                .icon(icon("icons/eye.svg"))
-                .checked(state.hidden)
+            // The row says what it will do: a checkmark beside an icon
+            // didn't show, so both states read "Show hidden files".
+            if state.hidden {
+                keyed("Hide hidden files", "Ctrl+H").icon(icon("menu/hide.svg"))
+            } else {
+                keyed("Show hidden files", "Ctrl+H").icon(icon("menu/quick-look.svg"))
+            }
                 .on_click(move |_, window, cx| {
                     let _ = hidden_owner.update(cx, |this, cx| this.toggle_hidden(window, cx));
                 }),
         )
         .separator()
-        .item(PopupMenuItem::submenu("New", new).icon(icon("icons/plus.svg")).disabled(!has_folder))
-        .item(act(keyed("Organize folder…", "").icon(icon("icons/folder-tree.svg")), Action::Organize, has_folder))
-        .item(act(keyed("Properties", "Alt+Enter").icon(icon("icons/wrench.svg")), Action::Properties, has_folder))
+        .item(PopupMenuItem::submenu("New", new).icon(icon("menu/new.svg")).disabled(!has_folder))
+        .item(act(keyed("Organize folder…", "").icon(icon("menu/organize.svg")), Action::Organize, has_folder))
+        .separator()
+        .item(act(keyed("Properties", "Alt+Enter").icon(icon("menu/properties.svg")), Action::Properties, has_folder))
         .separator()
         .item(act(
-            keyed("Show more options", "").icon(icon("icons/panel-top.svg")),
+            keyed("Show more options", "").icon(icon("menu/more-options.svg")),
             Action::FolderMoreOptions,
             has_folder,
         ))
@@ -632,6 +692,21 @@ impl Seek {
             || self.permanent_delete.is_some()
             || self.organize.is_some()
         {
+            return;
+        }
+        if let Action::OpenIn(tool) = action {
+            // The folder itself, a file's folder, or the folder on screen.
+            let folder = target
+                .or_else(|| self.selected(cx).map(|r| r.file.path.clone()))
+                .map(|p| if p.is_dir() { p } else { p.parent().map(PathBuf::from).unwrap_or(p) })
+                .filter(|p| p.is_dir())
+                .or_else(|| self.scope.clone());
+            if let Some(folder) = folder
+                && let Err(error) = crate::terminal::open(tool, folder)
+            {
+                self.message = Some(error);
+                cx.notify();
+            }
             return;
         }
         if matches!(action, Action::AddToSidebar) {
@@ -818,6 +893,13 @@ impl Seek {
             return;
         }
         let folder = self.destination(target.as_ref(), cx);
+        if matches!(action, Action::Unlock) {
+            use gpui_component::WindowExt;
+            if !selected_paths.is_empty() && !window.has_active_dialog(cx) {
+                self.open_unlock(selected_paths, window, cx);
+            }
+            return;
+        }
         if matches!(action, Action::DeletePermanently) {
             use gpui_component::WindowExt;
             if selected_paths.is_empty() || window.has_active_dialog(cx) {
@@ -979,10 +1061,7 @@ impl Seek {
                         {
                             self.scope_to(Some(path), window, cx);
                         } else {
-                            let _ = self
-                                .backend
-                                .tx
-                                .send(Command::Open(path, matches!(action, Action::Reveal)));
+                            self.backend.open(path, matches!(action, Action::Reveal));
                         }
                         return;
                     }
@@ -998,7 +1077,7 @@ impl Seek {
                         path,
                         properties: matches!(action, Action::Properties),
                     },
-                    Action::Path | Action::Name | Action::QuotedPath => {
+                    Action::Path | Action::Name => {
                         let paths = if selected_paths.is_empty() {
                             vec![path]
                         } else {
@@ -1013,7 +1092,6 @@ impl Seek {
                                     .unwrap_or_default()
                                     .to_string_lossy()
                                     .into_owned(),
-                                Action::QuotedPath => format!("\"{}\"", path.display()),
                                 _ => path.to_string_lossy().into_owned(),
                             })
                             .collect::<Vec<_>>()
@@ -1063,6 +1141,16 @@ impl Seek {
             cx.notify();
             return;
         }
+        // What the operation works on, for "See what's using it" if it fails.
+        let paths = match &op {
+            Operation::Recycle { paths }
+            | Operation::DeletePermanently { paths }
+            | Operation::Move { paths, .. }
+            | Operation::GroupSelection { paths, .. } => paths.clone(),
+            Operation::Rename { path, .. } => vec![path.clone()],
+            Operation::BatchRename { entries } => entries.iter().map(|(p, _)| p.clone()).collect(),
+            _ => vec![],
+        };
         let pending_toast = if owner.is_none() {
             self.toast_for_op(&op)
         } else {
@@ -1080,6 +1168,7 @@ impl Seek {
                 }
                 self.op_owners.push_back(owner);
                 self.op_toasts.push_back(pending_toast);
+                self.op_paths.push_back(paths);
             }
             Err(error) => {
                 if let Some(job) = &owner {
@@ -1132,6 +1221,10 @@ impl Seek {
                     "Undid move".into()
                 }))
             }
+            Operation::BatchRename { entries } => Some(OpToast::Undoable(format!(
+                "Renamed {}",
+                count_word(entries.len())
+            ))),
             Operation::RedoRecycle => Some(OpToast::Text("Redid recycle".into())),
             Operation::PutBack { .. } => {
                 Some(OpToast::Text("Restored from Recycle Bin".into()))
@@ -1148,6 +1241,10 @@ impl Seek {
     ) {
         let text = match toast {
             OpToast::Text(text) => text,
+            OpToast::Undoable(text) => {
+                self.show_toast(text, true, window, cx);
+                return;
+            }
             OpToast::Paste => {
                 let pasted = self
                     .operation_history
@@ -1345,16 +1442,69 @@ impl Seek {
         let word = text.trim();
         if crate::location::address(word).is_some() {
             let owner = cx.entity().downgrade();
+            // What the typed address could go on to, as Tab would complete
+            // it. Network paths are left out: listing a slow share would
+            // hold up typing.
+            let mut completions: Vec<String> = if word.starts_with(r"\\") || word.starts_with("//") {
+                vec![]
+            } else {
+                crate::location::tab_complete_candidates(word, None, self.show_hidden)
+                    .map(|(_, all)| all)
+                    .unwrap_or_default()
+            };
+            // The menu draws every row it holds, so a huge folder shows its
+            // first few hundred and says how many more typing would narrow.
+            const SHOWN: usize = 300;
+            let more = completions.len().saturating_sub(SHOWN);
+            let completions_capped = completions.len() >= 2_000;
+            completions.truncate(SHOWN);
             let menu = PopupMenu::build(window, cx, move |menu, window, _| {
-                menu_style(menu, window).item(
+                let open = owner.clone();
+                let mut menu = menu_style(menu, window).item(
                     PopupMenuItem::new(format!("Open folder {word}")).on_click(
                         move |_, window, cx| {
-                            let _ = owner.update(cx, |this, cx| {
+                            let _ = open.update(cx, |this, cx| {
                                 this.open_address(window, cx);
                             });
                         },
                     ),
-                )
+                );
+                if !completions.is_empty() {
+                    menu = menu.separator();
+                }
+                // All of them, in a menu that scrolls past its usual height.
+                if completions.len() > 8 {
+                    menu = menu.scrollable(true).max_h(px(380.));
+                }
+                for full in completions {
+                    let slash = if full.ends_with('/') { "/" } else { "\\" };
+                    let name = std::path::Path::new(full.trim_end_matches(['\\', '/']))
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| full.clone());
+                    let folder = full.ends_with(['\\', '/']);
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if folder { format!("{name}{slash}") } else { name })
+                            .icon(icon(if folder { "menu/open-folder.svg" } else { "menu/open-file.svg" }))
+                            .on_click(move |_, window, cx| {
+                                let full = full.clone();
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.input.update(cx, |input, cx| {
+                                        input.set_value(full, window, cx);
+                                        input.focus(window, cx);
+                                    });
+                                });
+                            }),
+                    );
+                }
+                if more > 0 {
+                    menu = menu.item(
+                        PopupMenuItem::new(if completions_capped { "More: type to narrow them down".to_string() } else { format!("{more} more: type to narrow them down") })
+                            .disabled(true),
+                    );
+                }
+                menu
             });
             self.suggestion_width = px(420.);
             self.attach_suggestions(menu, Point::default(), window, cx);
@@ -1447,9 +1597,16 @@ impl Seek {
     ) {
         self.suggestion_dismiss =
             Some(
-                cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, window, cx| {
                     this.suggestions = None;
-                    this.input.update(cx, |input, cx| input.focus(window, cx));
+                    // Back to the search box only when the menu itself had
+                    // the keyboard (Escape, a choice) or nothing has it. A
+                    // click on a result has already focused the list: taking
+                    // focus back made Space type into the box and reopen
+                    // this menu instead of opening Quick Look.
+                    if menu.focus_handle(cx).contains_focused(window, cx) || window.focused(cx).is_none() {
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                    }
                     cx.notify();
                 }),
             );
@@ -1572,9 +1729,25 @@ impl Seek {
                     kind_menu(menu, types.clone())
                 });
                 menu = menu.separator();
+                // Icon and thumbnail size, spacing and labels for the Icons
+                // view (Ctrl+J), shown while that view is on screen.
+                if view.upgrade().is_some_and(|entity| entity.read(cx).view == View::Icons) {
+                    let options = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Icon size and layout…").on_click(move |_, window, cx| {
+                            let options = options.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = options.update(cx, |this, cx| this.toggle_icon_options(window, cx));
+                            });
+                        }),
+                    );
+                }
                 if let Some(entity) = view.upgrade() {
                     let this = entity.read(cx);
                     for (label, action, visible) in [
+                        // A folder full to the bottom (Downloads) leaves no
+                        // empty space to right-click for New.
+                        ("New folder", Action::NewFolder, this.scope.is_some()),
                         (
                             "Organize this folder…",
                             Action::Organize,
@@ -1665,6 +1838,7 @@ impl Seek {
         if self.suggestions.is_none()
             && self.edit.is_none()
             && self.permanent_delete.is_none()
+            && self.unlock.is_none()
             && self.organize.is_none()
             && self.toast.is_none()
         {
@@ -1770,7 +1944,7 @@ impl Seek {
                                             } else {
                                                 "Cancel"
                                             })
-                                            .child(interface::button_text(if edit.pending {
+                                            .child(edit_button_text(if edit.pending {
                                                 "Stop"
                                             } else {
                                                 "Cancel"
@@ -1793,7 +1967,7 @@ impl Seek {
                                             .track_focus(&edit.save_focus)
                                             .accessibility_label(if edit.batch.is_some() { "Apply renames" } else { "Save" })
                                             .disabled(edit.pending || !self.batch_apply_ready())
-                                            .child(interface::button_text(if edit.pending {
+                                            .child(edit_button_text(if edit.pending {
                                                 "Saving..."
                                             } else if edit.batch.is_some() { "Apply renames" }
                                             else { "Save" }))
@@ -1807,6 +1981,9 @@ impl Seek {
         }
         if self.permanent_delete.is_some() {
             layer = layer.child(self.permanent_delete_view(window, cx));
+        }
+        if self.unlock.is_some() {
+            layer = layer.child(self.unlock_view(window, cx));
         }
         if self.organize.is_some() {
             layer = layer.child(self.organize_view(window, cx));
@@ -1881,6 +2058,70 @@ impl Seek {
             window,
             cx,
         );
+    }
+    /// Files dropped from another app: Explorer, a browser (pictures and
+    /// links) or Outlook (attachments and emails). Those last arrive as
+    /// copies Windows' drop handler saved in a staging folder (see the
+    /// platform's virtual_drop.rs) and are moved in from there; anything
+    /// else is copied, so a drop never takes a file away from its owner.
+    pub(super) fn drop_external(
+        &mut self,
+        paths: &ExternalPaths,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_hover = None;
+        self.drag_hover_task = Task::ready(());
+        if self.edit.is_some() || self.history_open || self.settings {
+            return;
+        }
+        let Some(folder) = folder else {
+            self.message = Some("Open a folder to drop files into it.".into());
+            cx.notify();
+            return;
+        };
+        let paths: Vec<PathBuf> = paths.paths().to_vec();
+        let staging = std::env::temp_dir().join("Seek drops");
+        let staged = !paths.is_empty() && paths.iter().all(|p| p.starts_with(&staging));
+        let present: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        if present.is_empty() {
+            self.show_toast("Nothing in that drop could be saved".into(), false, window, cx);
+            return;
+        }
+        if !drop_allowed(&present, &folder) {
+            self.message = Some("Choose a different folder outside the dropped items.".into());
+            cx.notify();
+            return;
+        }
+        // Saved from a browser or Outlook: renamed in at once and shown,
+        // rather than waiting on the Shell's move. Anything left (another
+        // drive) goes through the worker below.
+        let present = if staged {
+            let (moved, rest) = crate::file_ops::move_staged(&present, &folder);
+            if let Some(first) = moved.first() {
+                let _ = self.backend.tx.send(Command::FolderChanged(folder.clone()));
+                self.columns.invalidate(std::slice::from_ref(&folder));
+                self.refresh_inactive_panes(std::slice::from_ref(&folder), &[], cx);
+                self.pending_reveal_path = Some((first.clone(), folder.clone()));
+                cx.notify();
+            }
+            if rest.is_empty() {
+                return;
+            }
+            rest
+        } else {
+            present
+        };
+        // Seek's own drag, taken out of the window and back: a move, as
+        // any drag inside Seek.
+        let own = crate::ole_drag::is_outgoing(&present);
+        let op = if staged || own {
+            Operation::Move { paths: present, folder }
+        } else {
+            Operation::Copy { paths: present, folder }
+        };
+        self.run_file_op(op, window, cx);
     }
 }
 

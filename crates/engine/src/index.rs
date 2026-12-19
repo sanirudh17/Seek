@@ -22,7 +22,9 @@ mod validation;
 // v2 extends typo-start masks to underscore/hyphen-separated filename words.
 // Rebuild older snapshots: their masks would otherwise silently omit matches.
 // Older snapshots classified cloud folders as links and omitted descendants.
-const MAGIC: &[u8; 8] = b"SKIDX003";
+// v4: typo-start masks also mark words after dots and brackets, and
+// camelCase words (`word_start`).
+const MAGIC: &[u8; 8] = b"SKIDX004";
 
 #[derive(Clone, Copy)]
 enum Sec {
@@ -1042,10 +1044,21 @@ pub fn name_mask(s: &[u8]) -> u64 {
     let off = (s.len() > 1 && s[0] == b'.') as usize;
     let starts = s.get(off).into_iter().chain(
         s.windows(2)
-            .filter(|w| matches!(w[0], b' ' | b'_' | b'-'))
+            .filter(|w| word_start(w[0], w[1]))
             .map(|w| &w[1]),
     );
     starts.fold(char_mask(s), |m, &b| m | start_bit(b))
+}
+
+/// Does a word start at `b`, after `prev`? After a space or punctuation
+/// that separates words in file names, and where lower case turns upper
+/// ("MyReport"). A typo match may start only at a word.
+#[inline]
+pub fn word_start(prev: u8, b: u8) -> bool {
+    matches!(
+        prev,
+        b' ' | b'_' | b'-' | b'.' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b'+' | b'&'
+    ) || (prev.is_ascii_lowercase() && b.is_ascii_uppercase())
 }
 
 /// The `name_mask` bit for a word starting with `b` (bits 41..64).

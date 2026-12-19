@@ -913,6 +913,23 @@ impl Seek {
                 },
             )
         };
+        let new_tabs = {
+            let selected = self.preferences.new_tabs_on_top as usize;
+            segmented(
+                "new-tab-place",
+                &["At the bottom", "At the top"],
+                selected,
+                self.segment_motion.get("new-tab-place").copied(),
+                self.motion_enabled,
+                p,
+                cx,
+                move |this, index, window, cx| {
+                    this.slide_segment("new-tab-place", selected, index);
+                    this.preferences.new_tabs_on_top = index == 1;
+                    this.save_preferences(window, cx);
+                },
+            )
+        };
         let appearance = section("Appearance")
             .child(card(
                 "Theme",
@@ -926,6 +943,14 @@ impl Seek {
                 side_tabs,
                 p,
             ))
+            .when(self.preferences.vertical_tabs, |section| {
+                section.child(card(
+                    "New tabs",
+                    "Where a new tab appears in the vertical list.",
+                    new_tabs,
+                    p,
+                ))
+            })
             .child(self.layout_settings(p, cx))
             .child(
                 div()

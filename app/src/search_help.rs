@@ -10,6 +10,8 @@ const SYNTAX: &[(&str, &str)] = &[
     ("'budget.xlsx", "Exact name"),
     ("^read", "Names starting with"),
     ("pdf$", "Names ending with"),
+    ("*.pdf", "Wildcards: * any text, ? one letter"),
+    ("*.pdf|*.docx", "Either pattern"),
     ("!draft", "Leave out names with"),
     ("ext:pdf,docx", "File extensions"),
     (

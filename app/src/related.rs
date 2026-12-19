@@ -6,7 +6,7 @@
 use super::drag_split::PlaceDrag;
 use super::panes::TabDrag;
 use super::*;
-use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu};
 use gpui_component_assets::IconName as Glyph;
 
 pub(super) const MAX_RELATED: usize = 16;
@@ -297,13 +297,13 @@ impl Seek {
                     .context_menu(move |menu, window, _| {
                         let (rename, remove) = (owner.clone(), owner.clone());
                         super::daily::menu_style(menu, window)
-                            .item(PopupMenuItem::new("Rename label").on_click(
+                            .item(super::daily::icon_item("Rename label", "menu/rename.svg").on_click(
                                 move |_, window, cx| {
                                     let _ = rename
                                         .update(cx, |this, cx| this.rename_chip(index, window, cx));
                                 },
                             ))
-                            .item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
+                            .item(super::daily::icon_item("Remove", "menu/remove-place.svg").on_click(move |_, _, cx| {
                                 let _ = remove.update(cx, |this, cx| {
                                     if index < this.related.len() {
                                         this.related.remove(index);
@@ -329,12 +329,12 @@ impl Seek {
                 .dropdown_menu(move |menu, window, _| {
                     let (pick, here, hide) = (owner.clone(), owner.clone(), owner.clone());
                     let mut menu = super::daily::menu_style(menu, window).item(
-                        PopupMenuItem::new("Add related folder…").on_click(move |_, window, cx| {
+                        super::daily::icon_item("Add related folder…", "menu/new-group.svg").on_click(move |_, window, cx| {
                             let _ = pick.update(cx, |this, cx| this.pick_related(window, cx));
                         }),
                     );
                     if let Some(folder) = current.clone() {
-                        menu = menu.item(PopupMenuItem::new("Add current folder").on_click(
+                        menu = menu.item(super::daily::icon_item("Add current folder", "menu/open-folder.svg").on_click(
                             move |_, _, cx| {
                                 let folder = folder.clone();
                                 let _ = here.update(cx, |this, cx| this.add_related(folder, cx));
@@ -342,7 +342,7 @@ impl Seek {
                         ));
                     }
                     menu.separator()
-                        .item(PopupMenuItem::new("Hide related folders").on_click(
+                        .item(super::daily::icon_item("Hide related folders", "menu/hide.svg").on_click(
                             move |_, _, cx| {
                                 let _ = hide.update(cx, |this, cx| this.toggle_related(cx));
                             },

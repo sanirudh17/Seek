@@ -140,6 +140,33 @@ impl Entry {
         words
     }
 }
+/// Other words people type for a file action, so Jump finds it by meaning:
+/// "create directory" or "mkdir" for New folder, "trash" for the Recycle Bin.
+fn action_synonyms(action: daily::Action) -> &'static str {
+    use daily::Action as A;
+    match action {
+        A::NewFolder => "create make add mkdir directory dir subfolder",
+        A::GroupSelection => "create make group move into folder directory",
+        A::Recycle => "delete remove trash bin erase",
+        A::DeletePermanently => "erase destroy remove shift delete",
+        A::Rename => "change name retitle",
+        A::BatchRename => "rename many multiple bulk",
+        A::Copy => "duplicate clipboard",
+        A::Cut => "move clipboard",
+        A::Paste => "put insert clipboard",
+        A::Path => "location address full path",
+        A::OpenIn(_) => "shell console command prompt powershell cmd wt",
+        A::Reveal | A::ShowInFolder => "locate containing parent",
+        A::Properties => "info details attributes",
+        A::Share => "send",
+        A::PutBack => "restore undelete recover",
+        A::UndoRename | A::RedoRename => "revert",
+        A::Organize => "sort tidy clean arrange",
+        A::QuickLook => "preview peek",
+        A::OpenWith => "app program choose",
+        _ => "",
+    }
+}
 /// The label a row shows: "Go to Downloads" reads as "Downloads" under
 /// Locations, and a long path keeps its last folders.
 fn display_label(label: &str) -> String {
@@ -464,7 +491,7 @@ impl Seek {
             ("Reveal in Explorer", daily::Action::Reveal, selected),
             ("Copy path", daily::Action::Path, selected),
             ("Copy name", daily::Action::Name, selected),
-            ("Copy path in quotes", daily::Action::QuotedPath, selected),
+            ("Open in Terminal", daily::Action::OpenIn(crate::terminal::Tool::Terminal), selected || self.scope.is_some()),
             ("Open with...", daily::Action::OpenWith, selected),
             ("Share...", daily::Action::Share, selected),
             ("Move to Recycle Bin", daily::Action::Recycle, selected),
@@ -502,6 +529,11 @@ impl Seek {
             ),
             ("Properties", daily::Action::Properties, selected),
             (
+                "What's using this? (unlock files in use)",
+                daily::Action::Unlock,
+                selected,
+            ),
+            (
                 "Organize folder (by type, date taken or name)",
                 daily::Action::Organize,
                 self.scope.is_some(),
@@ -509,7 +541,7 @@ impl Seek {
         ] {
             entries.push(Entry {
                 label: name.into(),
-                keywords: vec!["file action".into()],
+                keywords: vec!["file action".into(), action_synonyms(action).into()],
                 destination: Destination::File(action),
                 enabled: enabled && !self.settings,
             });

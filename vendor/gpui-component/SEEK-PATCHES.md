@@ -51,3 +51,8 @@ Still carried, each marked `Seek:` in the source:
 - `DataTable::focus_indicator`: kept as a name for `focus_ring`.
 - Small sizing and colour tweaks in `sizing.rs`, `button.rs`, `table/state.rs`
   and `table/delegate.rs` (a `background_menu` for empty table space).
+- `TableDelegate::draws_row_states`: a delegate that draws its rows' selected
+  and right-clicked states itself turns off the table's square right-click
+  outline.
+- `TableDelegate::trailing_rows`: blank rows after the last row, so a full
+  list keeps empty space for the background menu.

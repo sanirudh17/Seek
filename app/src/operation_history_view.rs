@@ -202,10 +202,7 @@ impl Seek {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, _| {
-                                        let _ = this
-                                            .backend
-                                            .tx
-                                            .send(Command::Open(archive.clone(), true));
+                                        this.backend.open(archive.clone(), true);
                                     },
                                 )),
                             ),

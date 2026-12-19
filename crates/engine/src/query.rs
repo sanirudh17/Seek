@@ -392,11 +392,57 @@ impl Query {
             {
                 continue;
             }
+            if q.wildcard(&word)? {
+                continue;
+            }
             for piece in word.split(['/', '\\']).filter(|p| !p.is_empty()) {
                 q.push_token(piece);
             }
         }
         Ok(q)
+    }
+
+    /// A word with `*` or `?` is a pattern for the whole name, as in
+    /// Explorer and the command line: `*.pdf`, `report-??.docx`, with `|`
+    /// between choices (`*.pdf|*.docx`). Names can't hold either character,
+    /// so no word that names a file is read as one. False for other words.
+    fn wildcard(&mut self, word: &str) -> Result<bool, String> {
+        if !word.contains(['*', '?']) || word.contains(['/', '\\', ':']) || word.starts_with(['!', '\'', '^']) {
+            return Ok(false);
+        }
+        if self.name_re.is_some() {
+            return Err("Use one wildcard pattern; put | between choices, as in *.pdf|*.docx".into());
+        }
+        let choices: Vec<String> = word
+            .split('|')
+            .filter(|c| !c.is_empty())
+            .map(|choice| {
+                choice
+                    .chars()
+                    .map(|c| match c {
+                        '*' => ".*".to_string(),
+                        '?' => ".".to_string(),
+                        c => regex::escape(&c.to_string()),
+                    })
+                    .collect()
+            })
+            .collect();
+        if choices.is_empty() {
+            return Ok(true);
+        }
+        self.name_re = Some(
+            regex::bytes::Regex::new(&format!("(?i)^(?:{})$", choices.join("|"))).map_err(|e| e.to_string())?,
+        );
+        // With one choice, its fixed parts are in every match: they rank
+        // the hits and let the index skip names without them.
+        if !word.contains('|') {
+            for part in word.split(['*', '?']).filter(|p| p.chars().count() >= 2) {
+                if self.tokens.iter().filter(|t| !t.negate).count() < 8 {
+                    self.tokens.push(Token::literal(nfc(part).to_lowercase().into_bytes()));
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub fn push_token(&mut self, w: &str) {
@@ -1227,8 +1273,10 @@ fn single_score(name: &[u8], i: usize, cap: i32) -> i32 {
 /// so only candidate distinct names need this SIMD delimiter scan.
 fn typo_score(name: &[u8], wide: Wide, q: &[u8]) -> Option<i32> {
     let mut best = typo_at(name, wide, (name.len() > 1 && name[0] == b'.') as usize, q);
-    for sp in memchr::memchr3_iter(b' ', b'_', b'-', name) {
-        best = best.max(typo_at(name, wide, sp + 1, q));
+    for (i, w) in name.windows(2).enumerate() {
+        if crate::index::word_start(w[0], w[1]) {
+            best = best.max(typo_at(name, wide, i + 1, q));
+        }
     }
     best
 }

@@ -195,7 +195,12 @@ pub fn tab_complete_candidates(
     let prefix_lower = prefix.to_ascii_lowercase();
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for entry in entries.flatten().take(512) {
+    // Every match in all but a huge folder (the menu scrolls), never so
+    // many that typing waits on the list.
+    for entry in entries.flatten().take(50_000) {
+        if dirs.len() + files.len() >= 2_000 {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -250,12 +255,32 @@ pub fn tab_complete_candidates(
             candidates[0].clone()
         }
     };
-    Some((chosen, candidates))
+    // Written with forward slashes, completed with them too.
+    let forward = trimmed.rfind(['/', '\\']).is_some_and(|i| trimmed[i..].starts_with('/'));
+    let slashes = |text: String| if forward { text.replace('\\', "/") } else { text };
+    Some((slashes(chosen), candidates.into_iter().map(slashes).collect()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_answers_in_the_slashes_typed_and_reaches_every_match() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..700 {
+            std::fs::create_dir(dir.path().join(format!("a{i:03}"))).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("zebra")).unwrap();
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        let (chosen, all) = tab_complete_candidates(&format!("{root}/z"), None, false).unwrap();
+        assert!(chosen.ends_with("/zebra/") && !chosen.contains('\\'), "{chosen}");
+        assert_eq!(all.len(), 1);
+        let (_, all) = tab_complete_candidates(&format!("{root}/"), None, false).unwrap();
+        assert_eq!(all.len(), 701);
+        let back = dir.path().to_string_lossy().into_owned() + "\\z";
+        let (chosen, _) = tab_complete_candidates(&back, None, false).unwrap();
+        assert!(chosen.ends_with("\\zebra\\"), "{chosen}");
+    }
     #[test]
     fn expands_current_user_variables_and_preserves_unicode() {
         for name in [

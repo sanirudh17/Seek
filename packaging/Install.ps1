@@ -40,6 +40,8 @@ foreach($file in $files){
  if((Test-Path -LiteralPath $destination) -and ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing to overwrite a linked file'}
  Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $destination -Force
 }
+# Explorer's menu and other apps' Open and Save dialogs move to this version now, not when Seek next starts (a fixture's are never touched).
+if(-not $test){try{Start-Process -FilePath $exe -ArgumentList '--refresh-integration' -WindowStyle Hidden -Wait -ErrorAction Stop}catch{}}
 $shell=New-Object -ComObject WScript.Shell
 foreach($link in @($startLink)+$(if($DesktopShortcut){@($desktopLink)}else{@()})){
  New-Item -ItemType Directory -Path (Split-Path $link) -Force|Out-Null

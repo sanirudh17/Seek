@@ -1108,9 +1108,13 @@ impl Seek {
                 if let Some(show_fmt) = pretty_toggle {
                     let selected = if show_fmt { 0 } else { 1 };
                     let motion = self.segment_motion.get("info-pretty-mode").copied();
-                    bar = bar.child(super::settings_view::segmented(
+                    // Between the compact and full sizes: room around the labels, yet
+                    // modest in a narrow info panel.
+                    bar = bar.child(super::settings_view::segmented_compact(
                         "info-pretty-mode",
                         &["Formatted", "Raw"],
+                        86.,
+                        30.,
                         selected,
                         motion,
                         self.motion_enabled,

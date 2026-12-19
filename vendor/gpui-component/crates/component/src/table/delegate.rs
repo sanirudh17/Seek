@@ -132,6 +132,18 @@ pub trait TableDelegate: Sized + 'static {
         div().w_full().child(self.column(col_ix, cx).name)
     }
 
+    /// Seek: whether `render_tr` draws the row's selected and right-clicked
+    /// states itself, so the table adds no outline of its own.
+    fn draws_row_states(&self) -> bool {
+        false
+    }
+
+    /// Seek: blank rows drawn after the last row, so a full list still has
+    /// empty space (its right-click gives the background menu).
+    fn trailing_rows(&self) -> usize {
+        0
+    }
+
     /// Render the row at the given row and column.
     ///
     /// Not include the table head row.

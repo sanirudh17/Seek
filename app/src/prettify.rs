@@ -59,6 +59,8 @@ pub fn analyze_kind(kind: Kind, input: &str) -> Outcome {
         Kind::Xml => format_xml(input),
     };
     match result {
+        // Already laid out as it would be: there is nothing to switch between.
+        Ok(formatted) if same_layout(input, &formatted) => Outcome::Raw { note: None },
         Ok(formatted) => {
             let was_minified = is_minified(input, &formatted);
             Outcome::Formatted {
@@ -68,6 +70,11 @@ pub fn analyze_kind(kind: Kind, input: &str) -> Outcome {
         }
         Err(note) => Outcome::Raw { note: Some(note) },
     }
+}
+
+/// The same lines, ignoring line endings and spaces at their ends.
+fn same_layout(a: &str, b: &str) -> bool {
+    a.trim_end().lines().map(str::trim_end).eq(b.trim_end().lines().map(str::trim_end))
 }
 
 /// Explicit editor command: formats `input` or returns a clear error without
@@ -782,5 +789,11 @@ mod tests {
             })
         );
         assert!(format_for_editor(Path::new("bad.xml"), bad).is_err());
+    }
+    #[test]
+    fn a_file_already_formatted_offers_no_switch() {
+        let pretty = format_json("{\"a\":1,\"b\":[1,2]}").unwrap();
+        assert!(matches!(analyze_kind(Kind::Json, &pretty.replace('\n', "\r\n")), Outcome::Raw { note: None }));
+        assert!(matches!(analyze_kind(Kind::Json, "{\"a\":1}"), Outcome::Formatted { .. }));
     }
 }

@@ -200,8 +200,11 @@ mod com {
         folder: Option<String>,
         default_folder: Option<String>,
         file_name: String,
-        /// The app added its own controls: only the real dialog can show them.
+        /// The app added a control that holds a choice it reads back (a check box, a list, a text box, a menu): only the real
+        /// dialog can show it. Action buttons, text and the Open button's drop-down don't count (see `added`).
         customized: bool,
+        /// The Open button's drop-down (`EnableOpenDropDown`) and its first item, the plain Open: what a pick made in Seek chose.
+        open_dropdown: Option<(u32, Option<u32>)>,
         sinks: Vec<(u32, IFileDialogEvents)>,
         /// The properties the app gave with SetProperties (a save dialog hands them back).
         properties: Option<IPropertyStore>,
@@ -865,11 +868,24 @@ mod com {
         }
     }
 
-    /// Every control the app adds marks the dialog as one only Windows' own can show.
+    /// A control the app adds, by kind: one that holds a choice the app reads back marks the dialog as one only Windows' own can
+    /// show. WHY: Edge adds an "Upload from mobile" button and a drop-down on Open to its Open dialog, so every upload in Edge (and
+    /// in web apps installed from it, Gemini's) got Windows' dialog. A button is an extra action the app offers, not a choice it
+    /// reads; a pick in Seek simply doesn't use it. Every control is logged, so an app that still falls back says why.
+    fn added(st: &RefCell<State>, kind: &str, label: Option<&PCWSTR>) {
+        let holds_choice = matches!(kind, "menu" | "combo box" | "radio buttons" | "check box" | "edit box");
+        let label = label.map(wstr).unwrap_or_default();
+        crate::log(&format!("control: {kind} {label:?}{}", if holds_choice { ", Windows' dialog" } else { "" }));
+        if holds_choice {
+            st.borrow_mut().customized = true;
+        }
+    }
+
+    /// Passes a customization call on to Windows' dialog, which keeps the controls (it is shown instead when Seek can't be).
     macro_rules! custom {
-        ($self:ident, $mark:expr, $call:expr) => {{
-            if $mark {
-                $self.st.borrow_mut().customized = true;
+        ($self:ident, $kind:expr, $call:expr) => {{
+            if let Some((kind, label)) = $kind {
+                added(&$self.st, kind, label);
             }
             let c: IFileDialogCustomize = $self.real.cast()?;
             #[allow(unused_unsafe)]
@@ -881,85 +897,103 @@ mod com {
 
     impl IFileDialogCustomize_Impl for Dialog_Impl {
         fn EnableOpenDropDown(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.EnableOpenDropDown(id))
+            {
+                self.st.borrow_mut().open_dropdown = Some((id, None));
+                custom!(self, Some(("open drop-down", None)), |c: IFileDialogCustomize| c.EnableOpenDropDown(id))
+            }
         }
         fn AddMenu(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddMenu(id, *label))
+            custom!(self, Some(("menu", Some(label))), |c: IFileDialogCustomize| c.AddMenu(id, *label))
         }
         fn AddPushButton(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddPushButton(id, *label))
+            custom!(self, Some(("button", Some(label))), |c: IFileDialogCustomize| c.AddPushButton(id, *label))
         }
         fn AddComboBox(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddComboBox(id))
+            custom!(self, Some(("combo box", None)), |c: IFileDialogCustomize| c.AddComboBox(id))
         }
         fn AddRadioButtonList(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddRadioButtonList(id))
+            custom!(self, Some(("radio buttons", None)), |c: IFileDialogCustomize| c.AddRadioButtonList(id))
         }
         fn AddCheckButton(&self, id: u32, label: &PCWSTR, checked: WBOOL) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddCheckButton(id, *label, checked.as_bool()))
+            custom!(self, Some(("check box", Some(label))), |c: IFileDialogCustomize| c.AddCheckButton(id, *label, checked.as_bool()))
         }
         fn AddEditBox(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddEditBox(id, *text))
+            custom!(self, Some(("edit box", Some(text))), |c: IFileDialogCustomize| c.AddEditBox(id, *text))
         }
         fn AddSeparator(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddSeparator(id))
+            custom!(self, Some(("separator", None)), |c: IFileDialogCustomize| c.AddSeparator(id))
         }
         fn AddText(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddText(id, *text))
+            custom!(self, Some(("text", Some(text))), |c: IFileDialogCustomize| c.AddText(id, *text))
         }
         fn SetControlLabel(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlLabel(id, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlLabel(id, *label))
         }
         fn GetControlState(&self, id: u32) -> Result<CDCONTROLSTATEF> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetControlState(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetControlState(id))
         }
         fn SetControlState(&self, id: u32, state: CDCONTROLSTATEF) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlState(id, state))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlState(id, state))
         }
         fn GetEditBoxText(&self, id: u32) -> Result<*mut u16> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetEditBoxText(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetEditBoxText(id))
         }
         fn SetEditBoxText(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetEditBoxText(id, *text))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetEditBoxText(id, *text))
         }
         fn GetCheckButtonState(&self, id: u32) -> Result<WBOOL> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetCheckButtonState(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetCheckButtonState(id))
         }
         fn SetCheckButtonState(&self, id: u32, checked: WBOOL) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetCheckButtonState(id, checked.as_bool()))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetCheckButtonState(id, checked.as_bool()))
         }
         fn AddControlItem(&self, id: u32, item: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.AddControlItem(id, item, *label))
+            if let Some((dropdown, first @ None)) = &mut self.st.borrow_mut().open_dropdown
+                && *dropdown == id
+            {
+                *first = Some(item);
+            }
+            custom!(self, None, |c: IFileDialogCustomize| c.AddControlItem(id, item, *label))
         }
         fn RemoveControlItem(&self, id: u32, item: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.RemoveControlItem(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.RemoveControlItem(id, item))
         }
         fn RemoveAllControlItems(&self, id: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.RemoveAllControlItems(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.RemoveAllControlItems(id))
         }
         fn GetControlItemState(&self, id: u32, item: u32) -> Result<CDCONTROLSTATEF> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetControlItemState(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetControlItemState(id, item))
         }
         fn SetControlItemState(&self, id: u32, item: u32, state: CDCONTROLSTATEF) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlItemState(id, item, state))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlItemState(id, item, state))
         }
         fn GetSelectedControlItem(&self, id: u32) -> Result<u32> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetSelectedControlItem(id))
+            // picked in Seek through the Open button's drop-down: its first item, the plain Open, as a click on Open chooses
+            {
+                let st = self.st.borrow();
+                if st.result.is_some()
+                    && let Some((dropdown, Some(first))) = st.open_dropdown
+                    && dropdown == id
+                {
+                    return Ok(first);
+                }
+            }
+            custom!(self, None, |c: IFileDialogCustomize| c.GetSelectedControlItem(id))
         }
         fn SetSelectedControlItem(&self, id: u32, item: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetSelectedControlItem(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetSelectedControlItem(id, item))
         }
         fn StartVisualGroup(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.StartVisualGroup(id, *label))
+            custom!(self, Some(("group", Some(label))), |c: IFileDialogCustomize| c.StartVisualGroup(id, *label))
         }
         fn EndVisualGroup(&self) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.EndVisualGroup())
+            custom!(self, None, |c: IFileDialogCustomize| c.EndVisualGroup())
         }
         fn MakeProminent(&self, id: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.MakeProminent(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.MakeProminent(id))
         }
         fn SetControlItemText(&self, id: u32, item: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlItemText(id, item, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlItemText(id, item, *label))
         }
     }
 
@@ -1266,6 +1300,36 @@ mod com {
                 assert_eq!(at_ok.borrow().as_deref(), Some(dir_s.as_str()), "folder picker: {folder_picker}");
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Edge's Open dialog adds an "Upload from mobile" button and a drop-down on Open: Seek answers it (every upload in Edge got
+        /// Windows' dialog before), and the drop-down reads as its first item, the plain Open. A check box still needs Windows' dialog.
+        #[test]
+        fn an_extra_button_or_open_drop_down_keeps_seek_but_a_check_box_does_not() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dialog: IFileOpenDialog = Dialog::new(false).unwrap().into();
+            let custom: IFileDialogCustomize = dialog.cast().unwrap();
+            unsafe {
+                custom.AddPushButton(7, w!("Upload from mobile")).unwrap();
+                custom.EnableOpenDropDown(8).unwrap();
+                custom.AddControlItem(8, 81, w!("Open")).unwrap();
+                custom.AddControlItem(8, 82, w!("Upload from mobile")).unwrap();
+            }
+            let picked = std::env::temp_dir().join("seek-edge-like.txt").to_string_lossy().into_owned();
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: 1, windows: false }));
+            unsafe { dialog.Show(None).unwrap() };
+            assert!(CANNED.with(|c| c.borrow().is_none()), "Seek was asked");
+            assert_eq!(unsafe { custom.GetSelectedControlItem(8) }.unwrap(), 81);
+            let results = unsafe { dialog.GetResults() }.unwrap();
+            assert_eq!(unsafe { results.GetCount() }.unwrap(), 1);
+
+            let with_choice: IFileOpenDialog = Dialog::new(false).unwrap().into();
+            let custom: IFileDialogCustomize = with_choice.cast().unwrap();
+            unsafe { custom.AddCheckButton(9, w!("Open as read-only"), false).unwrap() };
+            let inner: &Dialog = unsafe { windows_core::AsImpl::as_impl(&with_choice) };
+            assert!(inner.st.borrow().customized);
         }
 
         #[test]

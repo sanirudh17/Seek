@@ -5,6 +5,7 @@ mod destination_list;
 mod dialog;
 mod direct_manipulation;
 mod direct_write;
+mod smooth_wheel;
 mod dispatcher;
 mod display;
 mod events;
@@ -18,6 +19,7 @@ mod system_notifications;
 mod system_settings;
 mod util;
 mod vsync;
+mod virtual_drop;
 mod window;
 mod wrapper;
 

@@ -5,7 +5,7 @@
 use super::drag_split::PlaceDrag;
 use super::*;
 use crate::sidebar_groups::{Item, Layout, Place};
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::ContextMenuExt;
 use gpui_component_assets::IconName as Glyph;
 
 // Exact multiples of 4 so Windows 125%/150%/175% DPI scaling produces
@@ -68,6 +68,36 @@ pub(super) struct State {
     /// Locations section fold animation: `(expanding, started, generation)`.
     pub(super) locations_motion: Option<(bool, Instant, u64)>,
     generation: u64,
+}
+
+/// Whether a fold started at `at` is still moving. Its own length, not a
+/// longer one: the animation stops asking for frames when it ends, and a
+/// closed section must be gone by that last frame.
+pub(super) fn folding(expanding: bool, at: Instant) -> bool {
+    at.elapsed() < if expanding { crate::motion::ENTER } else { crate::motion::EXIT }
+}
+
+/// A sidebar section opening or closing, with the folder tree's motion:
+/// every row is laid out at once and settles a few pixels as it fades in,
+/// or lifts away as it fades out. Growing a clip height instead showed
+/// the rows one by one, and each dropped frame showed with them.
+pub(super) fn fold<E: Styled + IntoElement + 'static>(
+    body: E,
+    id: &'static str,
+    expanding: bool,
+    generation: u64,
+) -> AnyElement {
+    if expanding {
+        body.with_animation((id, generation as usize), crate::motion::enter(), |d, t| {
+            d.opacity(0.25 + 0.75 * t).mt(px((1. - t) * -6.))
+        })
+        .into_any_element()
+    } else {
+        body.with_animation((id, generation as usize), crate::motion::exit(), |d, t| {
+            d.opacity(1. - t).mt(px(-6. * t))
+        })
+        .into_any_element()
+    }
 }
 
 impl State {
@@ -450,6 +480,7 @@ impl Seek {
             || self.sidebar_state.drop_row == Some((place, index));
         let over_target = file_target.clone();
         let drop_target = file_target.clone();
+        let external_target = file_target.clone();
         let use_sliding_pill = matches!(place, Place::Favorites);
         let row = div()
             .id(SharedString::from(format!(
@@ -526,21 +557,21 @@ impl Seek {
                     }
                 }),
             )
-            .context_menu(move |menu, window, cx| {
+            // Files from other apps (Explorer, a browser, Outlook) dropped on
+            // a folder in the sidebar go into that folder.
+            .when_some(external_target, |row, target| {
+                row.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.accent.opacity(0.22)))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        this.drop_external(paths, Some(target.clone()), window, cx)
+                    }))
+            })
+            .context_menu(move |menu, window, _| {
                 let menu = match &menu_path {
-                    Some(path) => super::daily::actions_menu(
-                        super::daily::menu_style(menu, window),
-                        owner.clone(),
-                        Some(path.clone()),
-                        true,
-                        window,
-                        cx,
-                    )
-                    .separator(),
+                    Some(path) => super::daily::place_menu(menu, owner.clone(), path.clone(), window).separator(),
                     None => super::daily::menu_style(menu, window),
                 };
                 let new_owner = owner.clone();
-                let menu = menu.item(PopupMenuItem::new("New group").on_click(
+                let menu = menu.item(super::daily::icon_item("New group", "menu/new-group.svg").on_click(
                     move |_, window, cx| {
                         let _ = new_owner.update(cx, |this, cx| this.new_sidebar_group(window, cx));
                     },
@@ -549,7 +580,7 @@ impl Seek {
                     menu
                 } else {
                     let remove_owner = owner.clone();
-                    menu.item(PopupMenuItem::new("Remove from sidebar").on_click(
+                    menu.item(super::daily::icon_item("Remove from sidebar", "menu/remove-place.svg").on_click(
                         move |_, _, cx| {
                             let _ = remove_owner.update(cx, |this, cx| {
                                 this.change_sidebar(cx, |layout| {
@@ -650,7 +681,7 @@ impl Seek {
                 .context_menu(move |menu, window, _| {
                     let owner = owner.clone();
                     super::daily::menu_style(menu, window).item(
-                        PopupMenuItem::new("New group").on_click(move |_, window, cx| {
+                        super::daily::icon_item("New group", "menu/new-group.svg").on_click(move |_, window, cx| {
                             let _ = owner.update(cx, |this, cx| this.new_sidebar_group(window, cx));
                         }),
                     )
@@ -660,7 +691,7 @@ impl Seek {
         let fav_motion = self
             .sidebar_state
             .favorites_motion
-            .filter(|(_, at, _)| at.elapsed() < crate::motion::SPRING);
+            .filter(|(expanding, at, _)| super::sidebar_view::folding(*expanding, *at));
         if collapsed && fav_motion.is_none() {
             return out;
         }
@@ -771,19 +802,9 @@ impl Seek {
                     .children(body),
             );
         }
-        let est_height = (est_rows.max(1) as f32) * ROW_STRIDE;
+        let _ = est_rows;
         let fav_el = match fav_motion {
-            Some((expanding, _, generation)) => fav_body
-                .overflow_hidden()
-                .with_animation(
-                    ("favorites-fold", generation as usize),
-                    crate::motion::reversible(),
-                    move |d, t| {
-                        let shown = if expanding { t } else { 1. - t };
-                        d.h(px(est_height * shown)).opacity(shown)
-                    },
-                )
-                .into_any_element(),
+            Some((expanding, _, generation)) => fold(fav_body, "favorites-fold", expanding, generation),
             None => fav_body.into_any_element(),
         };
         out.push(fav_el);
@@ -1044,20 +1065,20 @@ impl Seek {
                     (owner.clone(), owner.clone(), owner.clone(), owner.clone());
                 let mut menu = super::daily::menu_style(menu, window)
                     .item(
-                        PopupMenuItem::new("Rename group").on_click(move |_, window, cx| {
+                        super::daily::icon_item("Rename group", "menu/rename.svg").on_click(move |_, window, cx| {
                             let _ =
                                 rename.update(cx, |this, cx| this.edit_group_name(id, window, cx));
                         }),
                     )
                     .item(
-                        PopupMenuItem::new("Delete group").on_click(move |_, _, cx| {
+                        super::daily::icon_item("Delete group", "menu/delete.svg").on_click(move |_, _, cx| {
                             let _ = delete.update(cx, |this, cx| {
                                 this.change_sidebar(cx, |layout| layout.delete_group(id))
                             });
                         }),
                     );
                 if let Some(search) = current {
-                    menu = menu.item(PopupMenuItem::new("Add current search").on_click(
+                    menu = menu.item(super::daily::icon_item("Add current search", "icons/search.svg").on_click(
                         move |_, _, cx| {
                             let search = search.clone();
                             let _ = add.update(cx, |this, cx| {
@@ -1070,7 +1091,7 @@ impl Seek {
                 }
                 menu.separator()
                     .item(
-                        PopupMenuItem::new("New group").on_click(move |_, window, cx| {
+                        super::daily::icon_item("New group", "menu/new-group.svg").on_click(move |_, window, cx| {
                             let _ = new.update(cx, |this, cx| this.new_sidebar_group(window, cx));
                         }),
                     )

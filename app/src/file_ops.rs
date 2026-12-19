@@ -230,8 +230,18 @@ fn perform_recorded(
             history: Some(snapshot),
         };
     }
+    // Items that may leave their folder. Those gone afterwards are reported
+    // as removed, so every tab and pane showing their old folder drops them
+    // at once (a move used to refresh only the folders, and another tab
+    // kept the cut file until it was opened again).
     let targets = match &op {
-        Operation::Recycle { paths } | Operation::DeletePermanently { paths } => paths.clone(),
+        Operation::Recycle { paths }
+        | Operation::DeletePermanently { paths }
+        | Operation::Move { paths, .. } => paths.clone(),
+        Operation::Paste { .. } => match clipboard_read() {
+            Ok((paths, true)) => paths,
+            _ => vec![],
+        },
         _ => vec![],
     };
     let mut refresh = vec![];
@@ -527,6 +537,39 @@ fn item(path: &Path) -> windows::core::Result<IShellItem> {
     unsafe {
         SHCreateItemFromParsingName(PCWSTR(wide(&shell_path(path)).as_ptr()), None::<&IBindCtx>)
     }
+}
+/// Moves items a drop from another app saved in Seek's staging folder into
+/// `folder` straight away: a rename on the same drive, instantly, where the
+/// Shell's move took the better part of a second to start. A name that's
+/// taken is numbered, as a browser numbers a download. Items it can't move
+/// this way (another drive) are returned for the file worker.
+pub fn move_staged(paths: &[PathBuf], folder: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut moved = vec![];
+    let mut rest = vec![];
+    for path in paths {
+        let Some(name) = path.file_name() else {
+            rest.push(path.clone());
+            continue;
+        };
+        let target = free_name(&folder.join(name));
+        match std::fs::rename(path, &target) {
+            Ok(()) => moved.push(target),
+            Err(_) => rest.push(path.clone()),
+        }
+    }
+    (moved, rest)
+}
+/// `wanted`, or the first of "name (2).ext", "name (3).ext"... not taken.
+fn free_name(wanted: &Path) -> PathBuf {
+    if std::fs::symlink_metadata(wanted).is_err() {
+        return wanted.to_path_buf();
+    }
+    let stem = wanted.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = wanted.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..)
+        .map(|n| wanted.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .expect("a free name")
 }
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -1653,6 +1696,12 @@ fn clipboard_write(paths: &[PathBuf], cut: bool, owner: usize) -> windows::core:
         result
     }
 }
+/// Whether the clipboard holds files (Explorer's or Seek's Copy or Cut).
+pub fn clipboard_has_files() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    unsafe { IsClipboardFormatAvailable(15).is_ok() }
+}
+
 fn clipboard_read() -> windows::core::Result<(Vec<PathBuf>, bool)> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
@@ -1695,6 +1744,45 @@ fn clipboard_read() -> windows::core::Result<(Vec<PathBuf>, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_move_reports_its_sources_as_removed() {
+        // Other tabs drop a moved item from its old folder from this list.
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("from");
+        let into = temp.path().join("into");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let file = from.join("moved.txt");
+        std::fs::write(&file, "x").unwrap();
+        let stays = from.join("stays.txt");
+        std::fs::write(&stays, "x").unwrap();
+        let (worker, rx) = Worker::start_with_history(temp.path().join("operations.jsonl"));
+        worker
+            .send(Operation::Move { paths: vec![file.clone()], folder: into.clone() }, 0)
+            .unwrap();
+        let mut removed = vec![];
+        let began = std::time::Instant::now();
+        let reply = loop {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    removed.extend(reply.removed.clone());
+                    if reply.finished {
+                        break reply;
+                    }
+                }
+                Err(async_channel::TryRecvError::Empty) => {
+                    assert!(began.elapsed().as_secs() < 60, "Operation timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        reply.result.unwrap();
+        assert!(into.join("moved.txt").exists());
+        assert_eq!(removed, vec![file]);
+        assert!(stays.exists());
+    }
+
     #[test]
     fn names_cannot_escape_or_use_windows_devices() {
         for n in [
@@ -3282,6 +3370,25 @@ mod journal_tests {
             std::fs::read(root.join("completed.txt")).unwrap(),
             b"unchanged"
         );
+    }
+    #[test]
+    fn staged_drops_move_in_at_once_and_number_a_taken_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let dest = temp.path().join("Downloads");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("image.png"), b"older").unwrap();
+        std::fs::write(staging.join("image.png"), b"dropped").unwrap();
+        std::fs::write(staging.join("note"), b"plain").unwrap();
+        let (moved, rest) = super::move_staged(
+            &[staging.join("image.png"), staging.join("note"), staging.join("gone.txt")],
+            &dest,
+        );
+        assert_eq!(moved, vec![dest.join("image (2).png"), dest.join("note")]);
+        assert_eq!(rest, vec![staging.join("gone.txt")]);
+        assert_eq!(std::fs::read(dest.join("image.png")).unwrap(), b"older");
+        assert_eq!(std::fs::read(dest.join("image (2).png")).unwrap(), b"dropped");
     }
     #[test]
     fn copy_undo_redo_restores_the_exact_version_without_recopying_changed_source() {

@@ -64,6 +64,8 @@ mod picture_edit_view;
 mod video_edit_view;
 #[path = "permanent_delete.rs"]
 mod permanent_delete;
+#[path = "unlock_view.rs"]
+mod unlock_view;
 #[path = "places_view.rs"]
 mod places_view;
 #[path = "preview_controls.rs"]
@@ -280,6 +282,8 @@ struct Rows {
     tree_motion_gen: u64,
     /// How each row stands against the other pane, while comparing.
     compare: Arc<crate::compare::Marks>,
+    /// Git status of the folder's files (git_status.rs).
+    git: Arc<crate::git_status::Marks>,
     /// Photos view: only pictures and videos, newest first.
     photos: bool,
     /// Photos view: only this year, or this month of it.
@@ -396,6 +400,43 @@ fn compare_badge(mark: crate::compare::Mark, p: crate::appearance::Palette) -> A
         .into_any_element()
 }
 
+/// A row's Git state as the colour of its name, as code editors show it:
+/// amber changed, sage new or staged, coral in conflict; a folder holding
+/// changes is a quieter amber, so the files themselves stand out.
+fn git_mark(git: &crate::git_status::Marks, row: &Row, p: crate::appearance::Palette) -> Option<Hsla> {
+    use crate::git_status::Mark;
+    let folder = row.file.kind & 3 == seek_engine::walk::KIND_DIR;
+    match git.mark(&row.file.path) {
+        Some(Mark::Changed) => Some(git_shade(GIT_CHANGED, p, 0.18)),
+        Some(Mark::Staged | Mark::New) => Some(git_shade(GIT_ADDED, p, 0.18)),
+        Some(Mark::Conflict) => Some(git_shade(GIT_CONFLICT, p, 0.12)),
+        None if folder => git.inside(&row.file.path).map(|_| git_shade(GIT_CHANGED, p, 0.45)),
+        None => None,
+    }
+}
+
+/// Git colours for (light, dark) themes: softer than the stock kind tints,
+/// readable on both, and told apart by lightness as well as hue.
+const GIT_CHANGED: (u32, u32) = (0xa4600c, 0xe6ae62);
+const GIT_ADDED: (u32, u32) = (0x2b7a4b, 0x8ccba2);
+const GIT_CONFLICT: (u32, u32) = (0xb3343d, 0xf08c8a);
+
+/// A Git colour drawn a share of the way toward the palette's own text
+/// colour, so it carries each preset's warmth or coolness.
+fn git_shade(base: (u32, u32), p: crate::appearance::Palette, toward_text: f32) -> Hsla {
+    let dark = p.text.l > 0.5;
+    let base = gpui::Rgba::from(Hsla::from(rgb(if dark { base.1 } else { base.0 })));
+    let text = gpui::Rgba::from(p.text);
+    let t = toward_text.clamp(0., 1.);
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    Hsla::from(gpui::Rgba {
+        r: mix(base.r, text.r),
+        g: mix(base.g, text.g),
+        b: mix(base.b, text.b),
+        a: 1.,
+    })
+}
+
 /// Rows a benchmark trace records: enough to check order, never 100,000.
 #[cfg(feature = "benchmarks")]
 const TRACE_ROWS: usize = 2_000;
@@ -452,6 +493,50 @@ impl Seek {
             });
         });
         None
+    }
+    /// Reads the folder's Git status off the UI thread and marks its rows.
+    /// A folder outside any repository costs one look for `.git` up the path.
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        let folder = self.scope.clone().filter(|_| self.largest.is_none());
+        let Some(folder) = folder else {
+            if !self.table.read(cx).delegate().git.is_empty() {
+                self.table.update(cx, |table, cx| {
+                    table.delegate_mut().git = Default::default();
+                    table.refresh(cx);
+                });
+            }
+            self.git_checked = None;
+            return;
+        };
+        // Changes in a folder arrive in bursts: one read in a second and a half is enough.
+        if let Some((last, at)) = &self.git_checked
+            && *last == folder
+            && at.elapsed() < std::time::Duration::from_millis(1500)
+        {
+            return;
+        }
+        self.git_checked = Some((folder.clone(), Instant::now()));
+        let read = cx.background_spawn({
+            let folder = folder.clone();
+            async move { crate::git_status::read(&folder) }
+        });
+        self.git_task = cx.spawn(async move |this, cx| {
+            let marks = read.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.scope.as_ref() != Some(&folder) {
+                    return;
+                }
+                this.table.update(cx, |table, cx| {
+                    let data = table.delegate_mut();
+                    if marks.is_empty() && data.git.is_empty() {
+                        return;
+                    }
+                    data.git = Arc::new(marks);
+                    table.refresh(cx);
+                });
+                cx.notify();
+            });
+        });
     }
     /// Measures the listed folders from the index, off the UI thread, and
     /// fills their sizes in when done. Index totals count what is indexed:
@@ -569,6 +654,19 @@ fn snap_to_device(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 }
 
 impl TableDelegate for Rows {
+    /// Rows draw their own rounded highlight; the table's square
+    /// right-click outline would sit over it.
+    fn draws_row_states(&self) -> bool {
+        true
+    }
+
+    /// Two blank rows under the last item, as Finder leaves: a full folder
+    /// (Downloads) still has empty space to right-click for New, Paste,
+    /// View and Sort, or to drop onto.
+    fn trailing_rows(&self) -> usize {
+        2
+    }
+
     fn render_tr(
         &mut self,
         i: usize,
@@ -684,6 +782,38 @@ impl TableDelegate for Rows {
                     cx.notify();
                 }),
             )
+            // As in Explorer, right-clicking an item outside the selection
+            // selects it, so the menu and the highlight are about the same
+            // item; inside the selection, the selection stays.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _: &MouseDownEvent, window, cx| {
+                    let current = table.selected_row();
+                    let data = table.delegate_mut();
+                    let Some(path) = data.rows.get(i).map(|r| r.file.path.clone()) else {
+                        return;
+                    };
+                    if data.selected_many.contains(&path) {
+                        return;
+                    }
+                    crate::selection::change(
+                        &data.rows,
+                        &mut data.selected_many,
+                        &mut data.selection_anchor,
+                        current,
+                        i,
+                        crate::selection::Input { shift: false, control: false, keyboard: false },
+                    );
+                    data.drag_paths = Arc::new(crate::selection::ordered(&data.rows, &data.selected_many));
+                    table.set_selected_row(i, cx);
+                    // Selecting clears the table's right-clicked row; without
+                    // it the empty-space handler opened the folder's menu
+                    // for a right-click on a file.
+                    table.set_right_clicked_row(Some(i), cx);
+                    table.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |table, event: &MouseUpEvent, _, cx| {
@@ -724,9 +854,20 @@ impl TableDelegate for Rows {
                         this.hover_drop_folder(hover_path.clone(), event, window, cx)
                     });
                 })
-                .on_drop(move |drag: &daily::FilesDrag, window, cx| {
+                .on_drop({
+                    let owner = owner.clone();
+                    let folder = folder.clone();
+                    move |drag: &daily::FilesDrag, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.drop_files(drag, folder.clone(), window, cx)
+                        });
+                    }
+                })
+                // Files from another app dropped on a folder go into it.
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.accent.opacity(0.22)))
+                .on_drop(move |paths: &ExternalPaths, window, cx| {
                     let _ = owner.update(cx, |this, cx| {
-                        this.drop_files(drag, folder.clone(), window, cx)
+                        this.drop_external(paths, Some(folder.clone()), window, cx)
                     });
                 })
             })
@@ -865,6 +1006,7 @@ impl TableDelegate for Rows {
                 .as_ref()
                 .filter(|(p, _)| row.file.path != *p && row.file.path.starts_with(p))
                 .map(|(_, g)| *g);
+            let git = git_mark(&self.git, row, p);
             let cell = div()
                 .h_full()
                 .min_w_0()
@@ -900,6 +1042,7 @@ impl TableDelegate for Rows {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .pr_2()
+                        .when_some(git, |name, color| name.text_color(color))
                         .child(StyledText::new(row.name.clone()).with_highlights(
                             row.highlights.iter().cloned().map(|range| {
                                 (
@@ -1067,6 +1210,7 @@ impl Rows {
             tree_collapsing: None,
             tree_motion_gen: 0,
             compare: Default::default(),
+            git: Default::default(),
             photos: false,
             photo_period: None,
             pick_types: None,
@@ -1171,6 +1315,9 @@ pub struct Seek {
     /// Folder totals from the index, with when they were measured.
     folder_sizes: std::collections::HashMap<PathBuf, (u64, Instant)>,
     folder_size_task: Task<()>,
+    git_task: Task<()>,
+    /// The folder Git status was last read for, and when.
+    git_checked: Option<(PathBuf, Instant)>,
     /// The folder whose total the information panel is waiting for.
     folder_total_pending: Option<PathBuf>,
     /// Another app's Open or Save dialog, shown here (pick.rs).
@@ -1387,6 +1534,10 @@ pub struct Seek {
     history_previous: Option<FocusHandle>,
     edit: Option<daily::Edit>,
     permanent_delete: Option<permanent_delete::Confirmation>,
+    unlock: Option<unlock_view::Unlock>,
+    /// The items each queued file operation works on, in order, so a
+    /// failure can offer to show what holds them open.
+    op_paths: std::collections::VecDeque<Vec<PathBuf>>,
     organize: Option<organize_view::Review>,
     organizing: bool,
     toast: Option<organize_view::Toast>,
@@ -1483,6 +1634,9 @@ impl Seek {
                         // Stay running: the next launch shows this window.
                         crate::instance::hide(window);
                         return false;
+                    }
+                    if cx.windows().len() <= 1 {
+                        crate::instance::hide_for_exit(window);
                     }
                     true
                 })
@@ -1819,6 +1973,7 @@ impl Seek {
                             this.files_pending=this.files_pending.saturating_sub(1);
                             let owner = this.op_owners.pop_front().flatten();
                             let pending_toast = this.op_toasts.pop_front().flatten();
+                            let op_paths = this.op_paths.pop_front().unwrap_or_default();
                             if let Some(job) = owner.as_ref() {
                                 crate::mcp::owner::finish(job, reply.result.clone());
                             }
@@ -1830,6 +1985,7 @@ impl Seek {
                             // nothing happened.
                             if let Err(error) = &reply.result && owner.is_none() {
                                 this.show_toast(error.clone(), false, window, cx);
+                                this.offer_unlock(op_paths, window, cx);
                             }
                             this.message=reply.result.err();
                             this.finish_organize(window,cx);
@@ -1896,6 +2052,8 @@ impl Seek {
             active_tab: 0,
             folder_sizes: Default::default(),
             folder_size_task: Task::ready(()),
+            git_task: Task::ready(()),
+            git_checked: None,
             folder_total_pending: None,
             pick: None,
             photo_rail_pill: std::cell::Cell::new((-1., -1., 0)),
@@ -2061,6 +2219,8 @@ impl Seek {
             history_previous: None,
             edit: None,
             permanent_delete: None,
+            unlock: None,
+            op_paths: Default::default(),
             organize: None,
             organizing: false,
             toast: None,
@@ -2179,6 +2339,9 @@ impl Seek {
     pub(super) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quitting = true;
         self.remember_session(cx);
+        if cx.windows().len() <= 1 {
+            crate::instance::hide_for_exit(window);
+        }
         window.remove_window();
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -2194,13 +2357,15 @@ impl Seek {
                 let data = table.delegate_mut();
                 data.rows = Arc::new(vec![]);
                 data.base_rows = Arc::new(vec![]);
-                data.empty_message = "Press Enter to open this folder".into();
+                // The address menu already says it (Open folder …), and a
+                // line half under the menu read badly; the bar keeps it.
+                data.empty_message = "".into();
                 table.refresh(cx);
             });
             cx.notify();
             return;
         }
-        self.message = self.content_mode.then(|| "Searching contents?".into());
+        self.message = self.content_mode.then(|| "Searching contents…".into());
         let (started, native_input) = crate::metrics::input_start();
         let generation = self.backend.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.backend.tx.send(Command::Search(Request {
@@ -2274,6 +2439,7 @@ impl Seek {
             return;
         }
         crate::metrics::interaction("restored_rows", serde_json::json!({"rows": rows.len()}));
+        crate::launch::warm(rows.iter().map(|r| r.file.path.as_path()));
         let message = if rows.is_empty() {
             "This folder has no visible items."
         } else {
@@ -2298,6 +2464,7 @@ impl Seek {
         ));
         self.restore_tab_viewport(cx);
         self.measure_folders(cx);
+        self.refresh_git(cx);
         cx.notify();
     }
     fn apply(&mut self, update: Update, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2380,6 +2547,10 @@ impl Seek {
             return;
         }
         let text = self.input.read(cx).value().to_string();
+        if self.scope.is_some() && text.trim().is_empty() && !self.content_mode {
+            // A folder's programs are checked by Windows now, not on Enter.
+            crate::launch::warm(update.rows.iter().map(|r| r.file.path.as_path()));
+        }
         crate::metrics::applied(
             update.generation,
             update.started,
@@ -2571,6 +2742,7 @@ impl Seek {
         self.restore_tab_viewport(cx);
         self.refresh_preview(cx);
         self.measure_folders(cx);
+        self.refresh_git(cx);
         #[cfg(feature = "benchmarks")]
         crate::metrics::interaction(
             "tree_rows",
@@ -2590,6 +2762,13 @@ impl Seek {
         table.delegate().rows.get(table.selected_row()?).cloned()
     }
     fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        crate::launch::trace("open_selected");
+        // In another app's dialog, Enter on several items picks them all
+        // (Open), instead of opening the first.
+        if !reveal && self.pick.is_some() && self.table.read(cx).delegate().selected_many.len() > 1 {
+            self.accept_pick(window, cx);
+            return;
+        }
         let row = self
             .selected(cx)
             .or_else(|| self.table.read(cx).delegate().rows.first().cloned());
@@ -2609,7 +2788,7 @@ impl Seek {
                 self.scope_to(Some(path), window, cx);
             } else if let Some((zip, _)) = crate::archive::split(&path).filter(|(_, i)| !i.is_empty()) {
                 if reveal {
-                    let _ = self.backend.tx.send(Command::Open(zip, true));
+                    self.backend.open(zip, true);
                 } else {
                     // Opening a file inside a ZIP extracts just that file to
                     // a private temporary folder first.
@@ -2620,7 +2799,7 @@ impl Seek {
                         let result = job.await;
                         let _ = this.update(cx, |this, cx| match result {
                             Ok(copy) => {
-                                let _ = this.backend.tx.send(Command::Open(copy, false));
+                                this.backend.open(copy, false);
                             }
                             Err(error) => {
                                 this.message = Some(error);
@@ -2631,9 +2810,28 @@ impl Seek {
                     .detach();
                 }
             } else {
-                let _ = self.backend.tx.send(Command::Open(path, reveal));
+                self.backend.open(path, reveal);
+                if !reveal {
+                    self.watch_starting(cx);
+                }
             }
         }
+    }
+    /// Repaints the status bar while a program handed to Windows is still
+    /// starting, so its note comes and goes on time.
+    fn watch_starting(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // The launch thread marks the program a moment after Enter.
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            for _ in 0..240 {
+                let starting = crate::launch::starting();
+                if this.update(cx, |_, cx| cx.notify()).is_err() || !starting {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .detach();
     }
     fn remember(&mut self, cx: &App) {
         let next = (self.input.read(cx).value().to_string(), self.scope.clone());
@@ -2820,14 +3018,30 @@ impl Seek {
         if self.open_address(window, cx) {
             return;
         }
+        // Enter never chooses "Name contains" (its exact text, "background
+        // resear", missed what the search had found), and never opens a
+        // file straight from typing: it selects the top result and moves
+        // to the list, where Enter again opens it and Space looks inside.
         if self.suggestions.is_some() && self.suggestions_at_search {
-            let text = self.input.read(cx).value().to_string();
-            self.input.update(cx, |input, cx| {
-                input.set_value(crate::kinds::name_contains_query(text.trim()), window, cx)
-            });
             self.suggestions = None;
-            self.submit(cx);
             cx.notify();
+        }
+        if self.selected(cx).is_none() && !self.preview_enlarged {
+            let has_rows = !self.table.read(cx).delegate().rows.is_empty();
+            if has_rows {
+                self.table.update(cx, |table, cx| {
+                    let data = table.delegate_mut();
+                    let first = data.rows[0].file.path.clone();
+                    data.selected_many = std::iter::once(first.clone()).collect();
+                    data.selection_anchor = Some(first.clone());
+                    data.drag_paths = Arc::new(vec![first]);
+                    table.set_selected_row(0, cx);
+                    table.scroll_to_row(0, cx);
+                    cx.notify();
+                });
+                self.table.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
             return;
         }
         self.open_selected(secondary, window, cx);
@@ -2902,6 +3116,28 @@ impl Seek {
                         .to_string()
                 }),
             None => "All locations".to_string(),
+        }
+    }
+    /// Alt+Left / Alt+Right / Alt+Up: what the Back and Forward buttons do,
+    /// only when they could, and the folder above.
+    fn navigate_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let on_tool_page = self.storage_page.is_some() || self.worktrees_page.is_some();
+        match key {
+            "left" if self.history_position > 0 || on_tool_page => self.history(-1, window, cx),
+            "right" if self.history_position + 1 < self.history.len() && !on_tool_page => {
+                self.history(1, window, cx)
+            }
+            "up" => {
+                if let Some(parent) = self.scope.as_ref().and_then(|scope| scope.parent()).map(std::path::Path::to_path_buf) {
+                    let from = self.scope.clone();
+                    self.scope_to(Some(parent), window, cx);
+                    // The folder just left stays selected, as in Explorer.
+                    if let Some(from) = from {
+                        self.pending_reveal_path = from.parent().map(|p| (from.clone(), p.to_path_buf()));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     fn history(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3246,6 +3482,10 @@ impl Seek {
             self.permanent_delete_key(event, window, cx);
             return;
         }
+        if self.unlock.is_some() {
+            self.unlock_key(event, window, cx);
+            return;
+        }
         if self.organize.is_some() {
             self.organize_key(event, window, cx);
             return;
@@ -3475,7 +3715,7 @@ impl Seek {
             cx.stop_propagation();
             return;
         }
-        if modifiers.control && matches!(key, "t" | "w" | "tab") {
+        if modifiers.control && !(modifiers.alt && key == "t") && matches!(key, "t" | "w" | "tab") {
             match key {
                 "t" => self.new_tab(None, window, cx),
                 "w" => self.close_tab(self.active_tab, window, cx),
@@ -3519,12 +3759,30 @@ impl Seek {
             cx.stop_propagation();
             return;
         }
+        // Back, forward and up, from anywhere in the window, as in Explorer
+        // (there was no key for them at all).
+        if modifiers.alt && !modifiers.control && !modifiers.shift && matches!(key, "left" | "right" | "up") {
+            self.navigate_key(key, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let input_focused = self
             .input
             .read(cx)
             .focus_handle(cx)
             .contains_focused(window, cx);
-        let list_focused = self.table.read(cx).focus_handle(cx).is_focused(window);
+        let mut list_focused = self.table.read(cx).focus_handle(cx).is_focused(window);
+        // Nothing holds focus (after a click on a toolbar button, or in an
+        // empty folder): the list takes the keys, so Ctrl+C, Delete, F2 and
+        // the rest act on the selection instead of doing nothing.
+        if !input_focused
+            && !list_focused
+            && window.focused(cx).is_none()
+            && self.focused_document(window, cx).is_none()
+        {
+            self.table.read(cx).focus_handle(cx).focus(window, cx);
+            list_focused = true;
+        }
         if !(input_focused || list_focused || modifiers.control && key == "l") {
             return;
         }
@@ -3551,6 +3809,32 @@ impl Seek {
             menu.focus_handle(cx).focus(window, cx);
             cx.stop_propagation();
             return;
+        }
+        // The search box keeps focus after a tab or sidebar click while a
+        // file stays highlighted. There, as in Explorer, Ctrl+C and Ctrl+X
+        // act on the files unless text is selected in the box, and Ctrl+V
+        // pastes files when the clipboard holds files.
+        let input = self.input.read(cx);
+        let box_focused = input.focus_handle(cx).is_focused(window);
+        let box_has_selection = !input.selected_range().is_empty();
+        if box_focused
+            && modifiers.control
+            && !modifiers.shift
+            && !modifiers.alt
+            && self.edit.is_none()
+        {
+            let action = match key {
+                "c" if !box_has_selection && self.selected(cx).is_some() => Some(daily::Action::Copy),
+                "x" if !box_has_selection && self.selected(cx).is_some() => Some(daily::Action::Cut),
+                "v" if crate::file_ops::clipboard_has_files() && self.scope.is_some() => Some(daily::Action::Paste),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.file_action(action, None, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
         }
         if !self.input.read(cx).focus_handle(cx).is_focused(window) {
             let action = match (key, modifiers.control, modifiers.shift) {
@@ -3621,9 +3905,20 @@ impl Seek {
                 }
                 cx.stop_propagation();
             }
+            "enter" if self.table.read(cx).focus_handle(cx).is_focused(window)
+                && self.pick_enter_chooses(&modifiers, cx) =>
+            {
+                self.accept_pick(window, cx);
+                cx.stop_propagation();
+            }
             "enter" if self.table.read(cx).focus_handle(cx).is_focused(window) => {
                 self.open_selected(modifiers.control, window, cx);
                 self.remember(cx);
+                cx.stop_propagation();
+            }
+            // Backspace in the list goes back, as in Explorer.
+            "backspace" if list_focused && !modifiers.control && !modifiers.alt && !modifiers.shift => {
+                self.navigate_key("left", window, cx);
                 cx.stop_propagation();
             }
             "l" if modifiers.control => {
@@ -3661,8 +3956,17 @@ impl Seek {
                 cx.notify();
                 cx.stop_propagation();
             }
+            "t" if modifiers.control && modifiers.alt && !modifiers.shift => {
+                let target = if list_focused { self.selected(cx).map(|r| r.file.path.clone()) } else { None };
+                self.file_action(daily::Action::OpenIn(crate::terminal::Tool::Terminal), target.or_else(|| self.scope.clone()), window, cx);
+                cx.stop_propagation();
+            }
             "j" if modifiers.control && !modifiers.shift => {
                 self.toggle_icon_options(window, cx);
+                cx.stop_propagation();
+            }
+            "h" if modifiers.control && !modifiers.shift && !modifiers.alt => {
+                self.toggle_hidden(window, cx);
                 cx.stop_propagation();
             }
             "1" | "2" | "3" | "4" | "5" if modifiers.control => {

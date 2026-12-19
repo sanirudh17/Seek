@@ -78,6 +78,8 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// Seek: the mouse wheel's glide (smooth_wheel.rs).
+    pub(crate) smooth_wheel: crate::smooth_wheel::SmoothWheel,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -198,6 +200,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            smooth_wheel: Default::default(),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -1346,7 +1349,12 @@ impl accesskit::ActionHandler for A11yActionHandler {
 }
 
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(
+    pub Rc<WindowsWindowInner>,
+    // Seek: virtual files (browser pictures and links, Outlook attachments)
+    // being dragged over the window; written out on drop. See virtual_drop.rs.
+    std::cell::RefCell<Option<crate::virtual_drop::Pending>>,
+);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1376,6 +1384,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 tymed: TYMED_HGLOBAL.0 as _,
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
+            self.1.borrow_mut().take();
             if idata_obj.QueryGetData(&config as _) == S_OK {
                 *pdweffect = DROPEFFECT_COPY;
                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
@@ -1405,6 +1414,24 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     ),
                     paths: ExternalPaths(paths),
                 });
+                self.handle_drag_drop(input);
+            } else if let Some(pending) = crate::virtual_drop::read(idata_obj) {
+                // Seek: no files on disk, but virtual ones to save.
+                *pdweffect = DROPEFFECT_COPY;
+                let mut cursor_position = cursor_position;
+                ScreenToClient(self.0.hwnd, &mut cursor_position)
+                    .ok()
+                    .log_err();
+                let scale_factor = self.0.state.scale_factor.get();
+                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: logical_point(
+                        cursor_position.x as f32,
+                        cursor_position.y as f32,
+                        scale_factor,
+                    ),
+                    paths: ExternalPaths(pending.paths().into_iter().collect()),
+                });
+                *self.1.borrow_mut() = Some(pending);
                 self.handle_drag_drop(input);
             } else {
                 *pdweffect = DROPEFFECT_NONE;
@@ -1448,6 +1475,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        self.1.borrow_mut().take();
         unsafe {
             self.0.drop_target_helper.DragLeave().log_err();
         }
@@ -1466,6 +1494,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
+        // Seek: virtual files are written before GPUI hears of the drop, so
+        // the paths it was given exist when the app copies them in.
+        if let Some(pending) = self.1.borrow_mut().take() {
+            pending.write();
+        }
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
             self.0
@@ -1727,7 +1760,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone());
+    let handler = WindowsDragDropHandler(window.clone(), Default::default());
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.

@@ -248,6 +248,20 @@ pub fn hide(window: &gpui::Window) {
         }
     }
 }
+/// Takes the window off the screen as Seek exits. WHY (the window stayed on
+/// screen for about five seconds after Close): the last window's close saves
+/// the index first, waiting up to 3 s, then settings and layout; the window
+/// showed through all of it. Hidden at once, the saving goes on out of sight.
+pub fn hide_for_exit(window: &gpui::Window) {
+    if let Some(h) = hwnd(window) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                h,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
+}
 pub fn restore(window: &mut gpui::Window) {
     // A window hidden to keep running is shown again first. Otherwise the
     // backend restores minimized windows and defers startup activation

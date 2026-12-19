@@ -3155,8 +3155,10 @@ where
                     };
                     this.bg(bg)
                 })
-                // Row right click row style
-                .when(self.right_clicked_row == Some(row_ix), |this| {
+                // Row right click row style. Seek: off when the delegate
+                // draws its own (a square full-width outline clashed with
+                // Seek's inset, rounded row highlight).
+                .when(self.right_clicked_row == Some(row_ix) && !self.delegate.draws_row_states(), |this| {
                     this.border_color(gpui::transparent_white()).child(
                         div()
                             .top(if row_ix == 0 { px(0.) } else { px(-1.) })
@@ -3420,10 +3422,13 @@ where
         let actual_height = row_height * scrollable_rows as f32;
         let extra_rows_count =
             self.calculate_extra_rows_needed(total_height, actual_height, row_height);
+        // Seek: the delegate's trailing blank rows keep empty space under a
+        // full list, for the background menu and as a drop target.
+        let trailing_rows = if rows_count > 0 { self.delegate.trailing_rows() } else { 0 };
         let render_rows_count = if self.options.stripe {
-            scrollable_rows + extra_rows_count
+            scrollable_rows + extra_rows_count.max(trailing_rows)
         } else {
-            scrollable_rows
+            scrollable_rows + trailing_rows
         };
         let has_right_click = self.right_clicked_row.is_some() || self.right_clicked_cell.is_some();
         let is_filled = total_height > Pixels::ZERO && total_height <= actual_height;

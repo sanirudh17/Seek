@@ -52,22 +52,23 @@ Get-FileHash .\Seek-<version>-Setup-x64.exe -Algorithm SHA256
 
 ### Browse
 
-- **Split panes and tabs.** Split right or down, drag dividers, zoom one pane, and move or copy files between panes. Each pane has its own tabs, and clicking a pane focuses it. Tabs sit in a row above the files or in the sidebar, and slide smoothly as you switch and reorder them.
+- **Split panes and tabs.** Split right or down, drag dividers, zoom one pane, and move or copy files between panes. Each pane has its own tabs, and clicking a pane focuses it. Tabs sit in a row above the files or in the sidebar (new ones at the top or the bottom of the list), slide smoothly as you switch and reorder them, and can carry a row of related folders. Right-click a tab to duplicate it or close the others.
 - **Five views.** List (with inline folder expansion), Icons (size, spacing and label position are adjustable), Gallery (with an optional large preview), Columns and Photos. Each folder remembers its own view and sort.
 - **Photos.** A folder's pictures and videos as tiles, grouped by month, with a timeline beside the grid: point at it to see a month and its counts, click or drag to go there, and filter by year or month.
 - **Compare and browse together.** With two folders side by side, items are tagged "Only here", "Newer" or "Different size". Link the panes and opening a subfolder or going up in one does the same in the other.
 - **Shelf.** Drop files, tabs or sidebar places on the shelf as you move around, then move or copy them all into the folder you end up in.
 - **Swipe to go back.** Swipe with two fingers on a touchpad to go back or forward, as in a browser.
 - **Live folders.** A folder on screen updates the moment something changes on disk: a finished download, a file saved by another app, or a change made by a coding agent. New items appear at the top.
-- **Sidebar.** Your Windows folders (including OneDrive-redirected ones), drives, saved searches and your own groups, with icons in your accent colour. Drag folders onto it to pin them.
-- **Addresses.** Press `Ctrl+L` to focus and pre-fill the current folder path, press `Tab` for live disk path completion, or type `%TEMP%`, `~` or `cd <folder>` and press Enter (entering a file path reveals it in its parent folder).
+- **Sidebar.** Your Windows folders (including OneDrive-redirected ones), drives, saved searches and your own groups, with icons in your accent colour. Drag folders onto it to pin them, or drop files on a folder there to move them in. Right-click a place to open it in a new tab or pane, copy its path or remove it.
+- **Addresses.** Press `Ctrl+L` to focus and pre-fill the current folder path, see every folder and file the path could go on to in a scrolling list (in the slashes you type) or press `Tab` to complete it, or type `%TEMP%`, `~` or `cd <folder>` and press Enter (entering a file path reveals it in its parent folder).
 - **Folder sizes** in the list, straight from the index.
+- **Git status.** Inside a repository, changed, new and conflicting files are coloured as in a code editor, and the status bar shows the branch and how many changes there are.
 - **Information panel.** Details, dates, size on disk, ownership and a preview of the selection, in a resizable panel.
 - **Reopen as you left it.** Panes, tabs and folders come back when you start Seek. Optionally, Seek keeps running when you close it and reopens in about 70 ms.
 
 ### Search
 
-- **Filename search** over the local index, with type and extension filters (`photo ext:jpg`, `report ext:pdf`), multi-word ranking that prioritizes names containing every search word together, and suggestions as you type.
+- **Filename search** over the local index, with type and extension filters (`photo ext:jpg`, `report ext:pdf`), wildcards (`*.pdf`, `report-??.docx`, `*.pdf|*.docx`), multi-word ranking that prioritizes names containing every search word together, tolerance for a typo inside a name (`reprot` finds MyReport.docx), and suggestions as you type.
 - **Content search** inside text, code, Markdown, Word documents and PDFs in the folders you choose. Results stream in while the scan runs, and skipped or unreadable files are listed.
 - **Largest files and folders** anywhere in the index.
 - **Saved and recent searches**, shown in the sidebar and in Jump.
@@ -82,11 +83,14 @@ Get-FileHash .\Seek-<version>-Setup-x64.exe -Algorithm SHA256
 
 ### Work with files
 
-- **Everyday actions:** open, open with, reveal, copy, cut, paste, rename, new folder, Recycle Bin, permanent delete and properties, from menus, the keyboard or drag and drop.
+- **Everyday actions:** open, open with, reveal, copy, cut, paste, rename, new folder, Recycle Bin, permanent delete and properties, from menus, the keyboard or drag and drop. Programs and installers open at once, through Explorer as its own double-click does, and a folder's programs are checked by Windows while you look at them, so a new download doesn't wait on its first malware scan when you open it.
+- **Drop from anywhere.** Files from Explorer, pictures and links from a browser, and attachments and emails from Outlook land in the folder the moment they're dropped.
+- **What's using this?** Lists the programs holding a file open, with End and End all, when a delete, move or rename is blocked.
+- **Open in Terminal** in the folder on screen (Ctrl+Alt+T).
 - **Right-click menus laid out like Windows 11's,** with icons, shortcuts and View, Sort by and New submenus. **Show more options** opens the full Windows menu instantly, in Seek's theme, or on every right-click if you prefer.
 - **Safe moves.** Drives, your user folder and Windows' own folders (Documents, Desktop, Downloads and the rest, OneDrive included) are never moved by accident; they can still be copied.
 - **Archives.** Extract ZIP, 7z and tar archives.
-- **Undo and redo** for file operations, with an operation history that can recover from interrupted work.
+- **Undo and redo** for file operations, including batch renames, with an operation history that can recover from interrupted work.
 - **Multi-select** with Ctrl and Shift; consecutive selected rows show as one block.
 
 ### Rename and organize
@@ -115,7 +119,7 @@ Seek is an MCP server (`seek.exe --mcp`), so coding agents such as Claude Code, 
 ### Windows integration
 
 - **Default file manager** (optional): folders and drives you open from anywhere, and Win+E, open in Seek. Turning it off gives everything back to File Explorer.
-- **Open and Save dialogs** (part of Default file manager): other apps' Open and Save dialogs open in a Seek tab, with the file types, name and overwrite question the app asked for. In any standard dialog, press Ctrl+G to jump it to the folder open in Seek.
+- **Open and Save dialogs** (part of Default file manager): other apps' Open and Save dialogs open in a Seek tab, with the file types, name and overwrite question the app asked for, Edge and its web apps included. A file still downloading is handed over once it has finished. In any standard dialog, press Ctrl+G to jump it to the folder open in Seek.
 - **Explorer menu:** "Open in Seek" on folders and drives, and "Show in Seek" on files.
 - **Open with:** Seek is listed when Windows asks which app to use.
 
@@ -153,7 +157,10 @@ Shortcuts work inside Seek's window, not system-wide. Press **F1** in Seek for t
 | F2 | Rename |
 | Alt+Enter | Properties |
 | Delete / Shift+Delete | Recycle / delete permanently |
-| Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
+| Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo |
+| Ctrl+H | Show or hide hidden files |
+| Alt+Left / Alt+Right / Alt+Up | Back / forward / parent folder |
+| Ctrl+Alt+T | Open in Terminal |
 | Space | Quick Look |
 | Up / Down (Quick Look) | Previous / next file |
 | Left / Right (Quick Look) | Previous / next page |
@@ -232,4 +239,4 @@ THIRD-PARTY-NOTICES.txt       Full redistribution notices and license texts
 
 ## License and credits
 
-Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. The filename engine derives from [fsearch-crossplatform](https://github.com/threehymns/fsearch-crossplatform) (MIT). Seek's Open and Save dialog is adapted from [rustyfiles](https://github.com/gelenmedya/rustyfiles) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.
+Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. Seek's Open and Save dialog is adapted from [rustyfiles](https://github.com/gelenmedya/rustyfiles) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.

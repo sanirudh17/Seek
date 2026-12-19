@@ -66,6 +66,9 @@ pub struct Wire {
     pub pages: u32,
     pub text: Option<String>,
     pub sheet: Option<Sheet>,
+    /// A Word document's layout as Markdown (docx_layout), shown by the Markdown reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
 }
 impl Default for Wire {
     fn default() -> Self {
@@ -80,6 +83,7 @@ impl Default for Wire {
             page: 0,
             pages: 0,
             text: None,
+            doc: None,
             sheet: None,
         }
     }
@@ -519,44 +523,21 @@ pub fn host() -> i32 {
                     .chars()
                     .take(12000)
                     .collect();
-                let key = media::Key {
-                    path,
-                    mtime: 0,
-                    size: meta.len(),
-                    edge: media::PREVIEW_EDGE,
-                    details: false,
-                    text_preview: true,
-                    folder: false,
-                };
-                // Some packages contain an empty/stale white template preview.
-                // A blank cached bitmap is not a useful document thumbnail.
-                if let Some(image) = media::document_thumbnail(&key)
+                // The document's own layout, the same on its first open as later (Windows' cached thumbnail,
+                // used before, is missing for a file just downloaded, and the text alone ran together).
+                let doc = crate::docx_layout::read(&bytes, &|| false)
                     .ok()
-                    .filter(|i| thumbnail_has_content(i))
-                {
-                    (
-                        Wire {
-                            source: "Word thumbnail".into(),
-                            text: Some(excerpt.clone()),
-                            width: image.size(0).width.0 as u32,
-                            height: image.size(0).height.0 as u32,
-                            ..Default::default()
-                        },
-                        image
-                            .as_bytes(0)
-                            .ok_or_else(|| anyhow::anyhow!("No pixels"))?
-                            .to_vec(),
-                    )
-                } else {
-                    (
-                        Wire {
-                            source: "Word text".into(),
-                            text: Some(excerpt),
-                            ..Default::default()
-                        },
-                        vec![],
-                    )
-                }
+                    .filter(|b| !b.is_empty())
+                    .map(|b| crate::docx_layout::markdown(&b));
+                (
+                    Wire {
+                        source: if doc.is_some() { "Word layout".into() } else { "Word text".into() },
+                        text: Some(excerpt),
+                        doc,
+                        ..Default::default()
+                    },
+                    vec![],
+                )
             }
             _ => anyhow::bail!("Unsupported document"),
         };
@@ -592,6 +573,7 @@ pub(crate) fn check_archive(bytes: &[u8]) -> anyhow::Result<()> {
     );
     Ok(())
 }
+#[allow(dead_code)]
 fn thumbnail_has_content(image: &RenderImage) -> bool {
     image.as_bytes(0).is_some_and(|bytes| {
         bytes
@@ -656,6 +638,9 @@ pub(crate) fn render_loaded_pdf(
     let options = PdfPageRenderOptions::new()?;
     options.SetDestinationWidth((size.Width * scale).round().max(1.) as u32)?;
     options.SetDestinationHeight((size.Height * scale).round().max(1.) as u32)?;
+    // Uncompressed BMP, not the default PNG: compressing a 1536px page and
+    // decoding it again cost more than drawing it.
+    options.SetBitmapEncoderId(windows::Graphics::Imaging::BitmapEncoder::BmpEncoderId()?)?;
     let output = InMemoryRandomAccessStream::new()?;
     page.RenderWithOptionsToStreamAsync(&output, &options)?
         .join()?;

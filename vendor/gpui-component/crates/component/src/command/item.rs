@@ -136,6 +136,53 @@ impl CommandItem {
                 .any(|keyword| contains_ignore_case(keyword, query_lower))
     }
 
+    /// Seek: how well this item answers a lowercased query, or None when a
+    /// word of the query matches nothing. Every query word must match; the
+    /// label counts far more than the keywords: the whole label, then its
+    /// start, then a word in it, then a keyword word, then the letters in
+    /// order through the label.
+    pub(crate) fn score_lowercase(&self, query_lower: &str) -> Option<u32> {
+        let label = self.label.as_ref().map(|l| l.to_lowercase()).unwrap_or_default();
+        if !label.is_empty() && label == query_lower {
+            return Some(10_000);
+        }
+        let label_words: Vec<&str> = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let keyword_text = self.keywords.iter().map(|k| k.to_lowercase()).collect::<Vec<_>>().join(" ");
+        let keyword_words: Vec<&str> = keyword_text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let mut total = 0u32;
+        for word in query_lower.split_whitespace() {
+            let in_label = label_words.iter().enumerate().filter_map(|(i, w)| {
+                if *w == word {
+                    Some(if i == 0 { 700 } else { 600 })
+                } else if w.starts_with(word) {
+                    Some(if i == 0 { 550 } else { 450 })
+                } else if word.len() >= 3 && w.contains(word) {
+                    Some(200)
+                } else {
+                    None
+                }
+            }).max();
+            let in_keywords = keyword_words.iter().filter_map(|w| {
+                if *w == word {
+                    Some(260)
+                } else if word.len() >= 2 && w.starts_with(word) {
+                    Some(180)
+                } else {
+                    None
+                }
+            }).max();
+            let fuzzy = (word.len() >= 3 && subsequence(&label, word)).then_some(60);
+            total += in_label.or(in_keywords).or(fuzzy)?;
+        }
+        if label.starts_with(query_lower) {
+            total += 900;
+        } else if query_lower.contains(' ') && label.contains(query_lower) {
+            total += 500;
+        }
+        // Shorter labels first among equals: "New folder" before "New folder with selection".
+        Some(total.saturating_sub(label.chars().count().min(60) as u32))
+    }
+
     pub(crate) fn label_text(&self) -> Option<&SharedString> {
         self.label.as_ref()
     }
@@ -174,6 +221,12 @@ impl Default for CommandItem {
 }
 
 pub(crate) type CommandItemContent = dyn Fn(&mut Window, &mut App) -> AnyElement;
+
+/// Whether `needle`'s letters appear in `haystack` in order ("nwfl" in "new folder").
+fn subsequence(haystack: &str, needle: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle.chars().filter(|c| !c.is_whitespace()).all(|n| chars.any(|h| h == n))
+}
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {

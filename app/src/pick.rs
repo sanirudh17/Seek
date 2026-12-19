@@ -215,6 +215,16 @@ impl Seek {
         true
     }
 
+    /// Enter in a folder dialog chooses the selected folder, as its Select
+    /// button does; double-click and Shift+Enter still go inside it.
+    pub(super) fn pick_enter_chooses(&self, modifiers: &gpui::Modifiers, cx: &App) -> bool {
+        self.pick.as_ref().is_some_and(|s| matches!(s.request.mode, Mode::Folder))
+            && !modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && self.picked(cx).iter().any(|(_, folder)| *folder)
+    }
+
     /// The selected files (not folders), in the list's order.
     fn picked_files(&self, cx: &App) -> Vec<PathBuf> {
         self.picked(cx).into_iter().filter(|(_, folder)| !folder).map(|(p, _)| p).collect()
@@ -246,21 +256,55 @@ impl Seek {
         let picked = self.picked(cx);
         match session.request.mode {
             Mode::Folder => {
-                let folder = picked
-                    .iter()
-                    .find(|(_, folder)| *folder)
-                    .map(|(p, _)| p.clone())
-                    .or_else(|| self.scope.clone());
-                if let Some(folder) = folder {
-                    self.finish_pick(vec![folder], window, cx);
+                let mut folders: Vec<PathBuf> =
+                    picked.iter().filter(|(_, folder)| *folder).map(|(p, _)| p.clone()).collect();
+                if !session.request.multi {
+                    folders.truncate(1);
+                }
+                if folders.is_empty()
+                    && let Some(scope) = self.scope.clone()
+                {
+                    folders.push(scope);
+                }
+                if !folders.is_empty() {
+                    self.finish_pick(folders, window, cx);
                 }
             }
             Mode::Open => {
                 let files = self.picked_files(cx);
                 let takes_folders = !session.request.folder_label.is_empty();
-                if !files.is_empty() {
+                let folders: Vec<PathBuf> =
+                    picked.iter().filter(|(_, folder)| *folder).map(|(p, _)| p.clone()).collect();
+                // Several items with folders among them, in a dialog that
+                // takes several files: the folders' files go too, as an
+                // upload of those folders. One folder alone is opened, as
+                // in Windows' dialog.
+                if session.request.multi && !takes_folders && !folders.is_empty() && picked.len() > 1 {
+                    let job = cx.background_executor().spawn(async move { files_within(&folders, MAX_UPLOAD_FILES) });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let (more, capped) = job.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if capped {
+                                this.message = Some(format!(
+                                    "Those folders hold more than {MAX_UPLOAD_FILES} files; choose fewer."
+                                ));
+                                cx.notify();
+                                return;
+                            }
+                            let mut all = files;
+                            all.extend(more);
+                            if all.is_empty() {
+                                this.message = Some("Those folders have no files to upload.".into());
+                                cx.notify();
+                            } else {
+                                this.finish_pick_when_written(all, window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                } else if !files.is_empty() {
                     let files = if session.request.multi { files } else { files.into_iter().take(1).collect() };
-                    self.finish_pick(files, window, cx);
+                    self.finish_pick_when_written(files, window, cx);
                 } else if let Some((folder, _)) = picked.first().filter(|(_, folder)| *folder) {
                     if takes_folders {
                         self.finish_pick(vec![folder.clone()], window, cx);
@@ -332,6 +376,40 @@ impl Seek {
         self.answer_pick(response, window, cx);
     }
 
+    /// Opens files once nothing is still writing them. WHY (a file a browser or Teams had just downloaded failed to upload
+    /// when picked at once, and uploaded fine a few seconds later): the file shows in the folder while the download is
+    /// still being finished (written, then scanned), and an app that reads it then gets a sharing error or half a file.
+    /// Seek waits, with a note in the bar, until it can be read with no writer, for up to a minute.
+    fn finish_pick_when_written(&mut self, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if !files.iter().any(|f| still_written(f)) {
+            self.finish_pick(files, window, cx);
+            return;
+        }
+        let name = files.iter().find(|f| still_written(f)).and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.message = Some(format!("Waiting for {name} to finish downloading…"));
+        cx.notify();
+        let tab = self.pick.as_ref().map(|s| s.tab);
+        cx.spawn_in(window, async move |this, cx| {
+            let started = std::time::Instant::now();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                let check = files.clone();
+                let busy = cx.background_executor().spawn(async move { check.iter().any(|f| still_written(f)) }).await;
+                if !busy || started.elapsed() > std::time::Duration::from_secs(60) {
+                    break;
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The dialog may have been cancelled or replaced meanwhile.
+                if this.pick.as_ref().map(|s| s.tab) == tab && tab.is_some() {
+                    this.message = None;
+                    this.finish_pick(files, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// "Windows' dialog": this time, the app shows its own.
     pub(super) fn pick_with_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.answer_pick(Response { windows: true, ..Default::default() }, window, cx);
@@ -341,6 +419,13 @@ impl Seek {
         let Some(mut session) = self.pick.take() else {
             return;
         };
+        // WHY (the app's taskbar button flashed for seconds after a pick, and a browser's upload crawled): Windows lets only
+        // the program in front bring another window forward. That is Seek now, not the app, so the dialog's own
+        // SetForegroundWindow, run in the app once it has the answer, was refused, the app's window stayed behind Seek's
+        // and only flashed, and a browser whose page is covered treats it as in the background and slows it down. Seek
+        // lets the app take the front before answering, and brings its window forward itself once the tab is closed.
+        let owner = session.request.owner;
+        give_front(owner);
         if let Some(mut pipe) = session.pipe.take() {
             let _ = proto::write_msg(&mut pipe, &response);
         }
@@ -356,17 +441,16 @@ impl Seek {
         {
             self.close_tab(index, window, cx);
         }
-        if session.started_for_it {
-            if self.preferences.keep_running {
-                crate::instance::hide(window);
-            } else {
-                self.quit(window, cx);
-            }
-        } else if session.hidden_before {
+        // A Seek started for a dialog stays running, hidden: quitting
+        // meant every upload after it started Seek again from nothing (the
+        // index, the window), so the dialog took a while to appear. Opening
+        // Seek later shows this same window.
+        if session.started_for_it || session.hidden_before {
             crate::instance::hide(window);
         } else if session.minimized_before {
             window.minimize_window();
         }
+        bring_forward(owner);
         cx.notify();
     }
 
@@ -492,6 +576,31 @@ impl Seek {
                 .when(session.name.is_none(), |d| d.child(div().flex_1()))
                 .children(types)
                 .child(
+                    // Explorer's dialog has New folder; picking somewhere to
+                    // save often means making the folder first.
+                    Button::new("pick-new-folder")
+                        .ghost()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(crate::tokens::RADIUS_CONTROL)
+                        .accessibility_label("New folder (Ctrl+Shift+N)")
+                        .tooltip("New folder (Ctrl+Shift+N)")
+                        .disabled(self.scope.is_none())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(crate::tokens::TEXT_SMALL)
+                                .text_color(p.text)
+                                .child(Icon::empty().path("icons/folder-plus.svg").size(px(14.)).text_color(p.muted))
+                                .child("New folder"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.file_action(super::daily::Action::NewFolder, None, window, cx)
+                        })),
+                )
+                .child(
                     Button::new("pick-windows")
                         .ghost()
                         .h(px(28.))
@@ -515,6 +624,52 @@ impl Seek {
     }
 }
 
+/// Lets the app that owns the dialog's window (`owner`, a window handle) take the front, as Seek, in front now, may allow.
+/// A file another program still has open for writing (a download being finished), or a download's partial file.
+fn still_written(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let partial = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "crdownload" | "partial" | "part" | "download" | "opdownload"));
+    if partial {
+        return path.is_file();
+    }
+    // FILE_SHARE_READ only: refused with a sharing violation while anyone has it open to write.
+    match std::fs::OpenOptions::new().read(true).share_mode(1).open(path) {
+        Ok(_) => false,
+        Err(e) => e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33),
+    }
+}
+
+fn give_front(owner: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetWindowThreadProcessId, IsWindow};
+    let hwnd = owner as windows_sys::Win32::Foundation::HWND;
+    if owner == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid != 0 {
+        unsafe { AllowSetForegroundWindow(pid) };
+    }
+}
+
+/// Brings the dialog owner's window to the front, over Seek's.
+fn bring_forward(owner: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let hwnd = owner as windows_sys::Win32::Foundation::HWND;
+    if owner == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
 fn dirs_downloads() -> Option<PathBuf> {
     let downloads = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Downloads");
     downloads.is_dir().then_some(downloads)
@@ -522,7 +677,7 @@ fn dirs_downloads() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{invalid_name, is_pick_pipe, save_name};
+    use super::{invalid_name, is_pick_pipe, save_name, still_written};
 
     #[test]
     fn only_a_dialogs_own_pipe_is_opened() {
@@ -542,11 +697,77 @@ mod tests {
     }
 
     #[test]
+    fn a_file_open_for_writing_is_still_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("seek-pick-written-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("download.docx");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!still_written(&file));
+        let writer = std::fs::OpenOptions::new().write(true).share_mode(7).open(&file).unwrap();
+        assert!(still_written(&file));
+        drop(writer);
+        assert!(!still_written(&file));
+        std::fs::write(dir.join("a.crdownload"), b"x").unwrap();
+        assert!(still_written(&dir.join("a.crdownload")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn names_windows_refuses_are_caught() {
         assert!(invalid_name(""));
         assert!(invalid_name("a:b"));
         assert!(invalid_name("what?"));
         assert!(invalid_name("trailing."));
         assert!(!invalid_name("Report 2026.pdf"));
+    }
+}
+
+/// Most files one upload of folders may hand over.
+const MAX_UPLOAD_FILES: usize = 2000;
+
+/// Every file inside `folders`, sub-folders included, in name order; true
+/// when there are more than `cap`.
+fn files_within(folders: &[PathBuf], cap: usize) -> (Vec<PathBuf>, bool) {
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = folders.iter().rev().cloned().collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut subfolders = Vec::new();
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                subfolders.push(entry.path());
+            } else if kind.is_file() {
+                out.push(entry.path());
+                if out.len() > cap {
+                    return (out, true);
+                }
+            }
+        }
+        stack.extend(subfolders.into_iter().rev());
+    }
+    (out, false)
+}
+
+#[cfg(test)]
+mod upload_tests {
+    #[test]
+    fn folders_hand_over_their_files_in_order() {
+        let root = std::env::temp_dir().join(format!("seek-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/inner")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        for f in ["a/2.txt", "a/1.txt", "a/inner/3.txt", "b/4.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        let (files, capped) = super::files_within(&[root.join("a"), root.join("b")], 10);
+        assert!(!capped);
+        let names: Vec<_> = files.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(names, ["a/1.txt", "a/2.txt", "a/inner/3.txt", "b/4.txt"]);
+        assert!(super::files_within(std::slice::from_ref(&root), 2).1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

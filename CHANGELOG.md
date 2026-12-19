@@ -1,5 +1,69 @@
 # Changelog
 
+## 1.3.1
+
+A release about the details of daily use: Seek as other apps' Open and Save dialogs, dropping files in from anywhere, programs that open at once, right-click menus that fit what was clicked, and a long list of fixes.
+
+#### New
+
+- What's using this? (under More in the right-click menu, and in Jump) lists the programs that hold the selected files open, with End and End all. Seek never ends itself, Windows' own processes, services or Explorer. When a delete, move or rename fails because a file is in use, the message offers "See what's using it".
+- Drop files from other apps: from Explorer they are copied in. Pictures and links dragged from a browser, and attachments and emails dragged from Outlook, are saved into the folder at once and selected; a link becomes a shortcut named for its site, and a name already taken gets a number, as a browser numbers a download. Files dropped on a folder in Favorites go into that folder.
+- Wildcards in search, as in Explorer: *.pdf, report-??.docx, or *.pdf|*.docx for either. The search syntax list (?) shows them.
+- Search forgives a typo in words inside a name too: "reprot" finds MyReport.docx and "budgte" finds (Budget).xlsx. The index is rebuilt once after updating.
+- Typing a path in the search box lists every folder and file it could go on to, in a list that scrolls; choose one to fill it in, or press Tab. Typed with forward slashes (c:/users/), the suggestions use them too.
+- Right-click menus made for what was clicked. A favourite or a drive: Open, Open in new tab, Open in new pane, Copy as path, Properties, Show more options, then Remove from sidebar, Hide from sidebar or New group. A tab, in the strip or the vertical list: Show or hide related folders, Duplicate tab, Close tab, Close other tabs. Every item carries its icon.
+- Git status in the file list: inside a repository, file names are coloured as in a code editor (amber changed, sage new or staged, coral in conflict, a quieter amber for a folder holding changes; each palette tints them slightly), and the status bar shows the branch and how many changes there are.
+- Open in Terminal (Ctrl+Alt+T, or from Jump) in the folder on screen.
+- New folder in Seek's Open, Save and folder dialogs: a button in the bar (Ctrl+Shift+N), and under More in the right-click menu. In the main window it is also in the toolbar's More menu.
+- After a batch rename, a toast says how many items were renamed, with Undo.
+- Shortcuts: Ctrl+H shows or hides hidden files, Ctrl+Y redoes as Ctrl+Shift+Z does, Alt+Left, Alt+Right and Backspace go back and forward, and Alt+Up goes to the parent folder with the folder you left selected.
+- With vertical tabs, a tab's related folders sit above its files.
+- With vertical tabs, Settings > Appearance > New tabs puts new tabs at the top of the list or the bottom.
+- Icon size and layout in the More menu of the Icons view.
+- The mouse wheel scrolls smoothly: a notch glides over the next frames instead of jumping.
+
+#### Open and Save dialogs
+
+- Uploads in Edge, and in web apps installed from it such as Gemini, open in Seek. Edge adds an "Upload from mobile" button and a drop-down on Open to its dialog, and Seek used to give any dialog with controls of the app's own to Windows. Now only controls that hold a choice the app reads back (check boxes, lists, text boxes, menus) do.
+- After installing with the Setup EXE, other apps' dialogs use the new version straight away, instead of the previous one until Seek was next opened.
+- Upload buttons open Seek at once after the first: a Seek started for another app's dialog stays running in the background instead of quitting.
+- After picking a file, the app comes straight back to the front. Before, Windows refused it, so its taskbar button flashed and its window stayed behind Seek's, where a browser slowed the page down and an upload crawled.
+- Picking a file that is still downloading (a Teams or browser download a moment old) used to hand over a file the app couldn't read. Seek now waits for the download to finish, saying so in the bar, and then hands it over.
+- Enter with several folders selected uploads the files inside them (up to 2,000) instead of opening the first folder. In a dialog asking for a folder, Enter chooses the selected folder, as the Select folder button does; double-click or Shift+Enter still go inside it.
+
+#### Opening files
+
+- Programs and installers (.exe, .msi) open at once with Enter or a double-click: Seek asks the running Explorer to open them, exactly as its own double-click does, so Windows' SmartScreen and download prompts appear straight away. Before, a downloaded program could do nothing at all, because SmartScreen's check never showed its prompt.
+- A new download starts as fast as from Explorer. Windows scans a program it has not seen the first time anything opens it, and that took up to 15 seconds for a large installer when the first open was Enter's. Seek now opens the programs a folder shows in the background, without running them, as Explorer does, so the scan is done before the click. If a program still takes more than a second to appear, the status bar says Windows is checking it.
+- Opening a program, installer or archive starts at once even while Seek is searching, and pressing Enter again while it starts doesn't start it twice.
+- A file that no installed app opens (or whose app was uninstalled) offers Windows' "Open with" list instead of an "Application not found" box.
+- Each open is written with its times to launch.log in Seek's data folder (kept under 64 KB), including when the program appeared and how much work it had done by then, so a slow one can be traced.
+
+#### Previews
+
+- Word documents in the preview and Quick Look show their own layout on every open: headings, lists, tables with borders, rules, bold and italic, centred and right-aligned paragraphs and blank lines, so a cover page looks like the one in Word. Before, a file just downloaded showed one block of crowded plain text.
+- PDF pages draw about twice as fast: page turns in a 22 MB PDF went from about 250 ms to 125 ms.
+- Formatted and Raw are offered only when formatting changes the file, at a size that suits the info panel.
+- The info panel's row of file actions stays on its bottom edge, for an archive, a program or a video as much as for a document with a long preview.
+
+#### Fixed
+
+- Closing Seek takes the window away at once; the index and settings are saved out of sight. Before, the window stayed on screen for about five seconds.
+- The list stays responsive to the arrow keys when other programs keep the computer busy.
+- Right-clicking a file in a full folder such as Downloads opens that file's menu and selects it, as Explorer does. Before, it sometimes opened the folder's menu, with a square outline drawn over the row. Two blank rows under the last item leave room to right-click the folder itself.
+- The folder's menu says Hide hidden files while hidden files are shown. Before, it always read Show hidden files.
+- Pressing Enter in the search box selects the top result and moves to the list; Enter again opens it and Space looks inside. After clicking a search result, Space opens Quick Look instead of typing a space in the search box.
+- Jump ranks what you type: "folder" or "create folder" puts New folder first, ahead of every place whose name merely contains the word. File actions also answer to the words people use for them, such as "mkdir" or "trash".
+- Keyboard shortcuts work wherever the keyboard is: Ctrl+C, Ctrl+X and Ctrl+V act on the files after a click on a tab or the toolbar, and Ctrl+V pastes into an empty folder.
+- Cut and paste: a moved item leaves its old folder at once, in every tab and pane showing it.
+- Rows in long scrolling menus, such as the address suggestions, keep their height instead of being squeezed together.
+- Typing a path no longer leaves a hint half hidden under the suggestions.
+- Favorites and Locations in the sidebar open and close with the same motion as folders in the list: every row at once, settling into place.
+- Vertical tabs sit as far apart as the places and tools below them.
+- Tabs in a narrow split pane scroll instead of piling on top of each other.
+- The right-click menus use Hugeicons like the rest of Seek, and keep to what belongs there: New folder only on empty space and in the More menu, Show in folder only for an item found somewhere else. The Open icon is a plain open folder. The last icons from another set (the Markdown toolbar, find options, the loading spinner and others) are Hugeicons too.
+- Button labels sit in the middle of their buttons, and toasts such as "Cut 1 item" are centred.
+
 ## 1.3.0
 
 #### Updated

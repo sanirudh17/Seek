@@ -421,6 +421,75 @@ impl CommandState {
 
         let mut rows: Vec<CommandRow> = Vec::new();
         let mut matched: Vec<MatchedItem> = Vec::new();
+        // Seek: a query ranks instead of only filtering. Best matches first
+        // within each group, and the group with the best match first.
+        if !query_lower.is_empty() {
+            let has_ungrouped_items = self
+                .model
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, CommandEntry::Item(_)));
+            // (best score, heading, [(score, entry_ix, item_ix, section_ix, disabled)])
+            let mut blocks: Vec<(u32, Option<SharedString>, Vec<(u32, usize, usize, usize, bool)>)> = Vec::new();
+            let mut ungrouped_item_ix = 0;
+            let mut group_ix = 0;
+            for (entry_ix, entry) in self.model.entries.iter().enumerate() {
+                match entry {
+                    CommandEntry::Separator => {}
+                    CommandEntry::Item(item) => {
+                        let item_ix = ungrouped_item_ix;
+                        ungrouped_item_ix += 1;
+                        if let Some(score) = item.score_lowercase(&query_lower) {
+                            blocks.push((score, None, vec![(score, entry_ix, item_ix, 0, item.is_disabled())]));
+                        }
+                    }
+                    CommandEntry::Group(group) => {
+                        let section_ix = group_ix + usize::from(has_ungrouped_items);
+                        group_ix += 1;
+                        let mut items: Vec<_> = group
+                            .items
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(item_ix, item)| {
+                                item.score_lowercase(&query_lower)
+                                    .map(|score| (score, entry_ix, item_ix, section_ix, item.is_disabled()))
+                            })
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        // Enabled items before disabled ones, then by score.
+                        items.sort_by(|a, b| a.4.cmp(&b.4).then(b.0.cmp(&a.0)));
+                        let best = items.iter().filter(|i| !i.4).map(|i| i.0).max().unwrap_or(0);
+                        blocks.push((best, group.heading().cloned(), items));
+                    }
+                }
+            }
+            blocks.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, heading, items) in blocks {
+                if let Some(heading) = heading {
+                    rows.push(CommandRow::Heading(heading));
+                }
+                for (_, entry_ix, item_ix, section_ix, disabled) in items {
+                    let is_group = matches!(self.model.entries.get(entry_ix), Some(CommandEntry::Group(_)));
+                    matched.push(MatchedItem {
+                        entry_ix,
+                        item_ix: if is_group { item_ix } else { 0 },
+                        index_path: IndexPath::new(item_ix).section(section_ix),
+                        row_ix: rows.len(),
+                        disabled,
+                    });
+                    rows.push(CommandRow::Item(matched.len() - 1));
+                }
+            }
+            self.rows = rows;
+            self.matched = matched;
+            self.needs_measure = true;
+            self.selected_index = self.selected_index.and_then(|selected_index| {
+                (selected_index < self.matched.len()).then_some(selected_index)
+            });
+            return;
+        }
         let has_ungrouped_items = self
             .model
             .entries

@@ -612,6 +612,7 @@ pub(crate) fn thumbnail(key: &Key) -> windows::core::Result<Arc<RenderImage>> {
 }
 
 /// A real large document thumbnail, never an association icon fallback.
+#[allow(dead_code)]
 pub(crate) fn document_thumbnail(key: &Key) -> windows::core::Result<Arc<RenderImage>> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{

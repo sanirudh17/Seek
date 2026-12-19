@@ -23,6 +23,9 @@ pub(super) struct Review {
 pub(super) struct Toast {
     pub text: String,
     pub undo: bool,
+    /// A failed operation's items that a program holds open: the toast
+    /// offers to show which.
+    pub unlock: Option<Vec<PathBuf>>,
     pub generation: u64,
     _timer: Task<()>,
 }
@@ -308,22 +311,49 @@ impl Seek {
         self.toast = Some(Toast {
             text,
             undo,
+            unlock: None,
             generation,
             _timer: timer,
         });
         cx.notify();
     }
+    /// After a failed operation: if a program holds any of its items open,
+    /// the error toast offers to show which. Checked in the background.
+    pub(super) fn offer_unlock(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(generation) = self.toast.as_ref().map(|t| t.generation) else { return };
+        let check = paths.clone();
+        let job = cx.background_executor().spawn(async move {
+            let (files, _) = crate::unlock::files_of(&check);
+            crate::unlock::lockers(&files).is_ok_and(|found| !found.is_empty())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if job.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(toast) = this.toast.as_mut().filter(|t| t.generation == generation) {
+                        toast.unlock = Some(paths);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     pub(super) fn toast_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toast = self.toast.as_ref()?;
         let p = crate::appearance::palette(&self.preferences, cx);
-        let undo = toast.undo && self.can_reverse_rename(false);
+        let undo = (toast.undo && self.can_reverse_rename(false)) || toast.unlock.is_some();
         let pill = div()
             .id("toast")
             .role(Role::Status)
             .aria_label(toast.text.clone())
             .occlude()
             .h(px(36.))
-            .pl_4()
+            // Both sides in pixels: pl_4() follows the rem size (14px
+            // here), which left the words 2px left of the middle.
+            .pl(px(16.))
             .pr(px(if undo { 8. } else { 16. }))
             .flex()
             .items_center()
@@ -349,7 +379,25 @@ impl Seek {
                     .whitespace_nowrap()
                     .child(interface::button_text(toast.text.clone())),
             )
-            .when(undo, |toast| {
+            .when_some(toast.unlock.clone(), |pill, paths| {
+                pill.child(
+                    gpui_base::Button::new("toast-unlock")
+                        .accessibility_label("See what's using it")
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(6.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .hover(|s| s.bg(p.hover))
+                        .child(interface::button_text("See what's using it"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toast = None;
+                            this.open_unlock(paths.clone(), window, cx);
+                        })),
+                )
+            })
+            .when(undo && toast.unlock.is_none(), |toast| {
                 toast.child(
                     gpui_base::Button::new("toast-undo")
                         .accessibility_label("Undo")

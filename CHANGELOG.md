@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.2
+
+Seek is now licensed under the GNU General Public License, version 3 (GPL-3.0-only). It stays free and open source: anyone can use, study, change and share it, and anything they distribute that is built on Seek's code must be released under the same license with its complete source, so Seek can't be turned into a closed app. The name "Seek" and its logo and icons are not covered by the license, so a modified version must use its own name and icon. Version 1.3.1 and earlier were released under the MIT License, and those copies keep it. Third-party components keep their own licenses, listed in THIRD-PARTY-NOTICES.txt.
+
+#### Changed
+
+- The installer's license page, the LICENSE file in the program folder and the README show the GPL-3.0 terms.
+
 ## 1.3.1
 
 A release about the details of daily use: Seek as other apps' Open and Save dialogs, dropping files in from anywhere, programs that open at once, right-click menus that fit what was clicked, and a long list of fixes.

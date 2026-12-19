@@ -9,7 +9,7 @@ Find a file, look inside it, tidy your folders, and get back to work.</p>
 
 <p align="center">
   <a href="https://github.com/sanirudh17/Seek/releases/latest"><img src="https://img.shields.io/github/v/release/sanirudh17/Seek?label=download" alt="Latest release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0 license" /></a>
   <img src="https://img.shields.io/badge/platform-Windows_x64-0078d6" alt="Windows x64" />
 </p>
 
@@ -239,4 +239,8 @@ THIRD-PARTY-NOTICES.txt       Full redistribution notices and license texts
 
 ## License and credits
 
-Seek's own code is [MIT](LICENSE). Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. Seek's Open and Save dialog is adapted from [rustyfiles](https://github.com/gelenmedya/rustyfiles) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.
+Copyright (C) 2026 Seek contributors. Seek is free software: you can redistribute it and modify it under the terms of the [GNU General Public License, version 3](LICENSE) (GPL-3.0-only). Anything you distribute that is built on Seek's code must be released under the same license, with its complete source. Seek comes with no warranty; see the license for details.
+
+**Name and logo:** the name "Seek" and the Seek logo and icons are not covered by the license. A modified or redistributed version must use a different name and icon, and must not suggest it is Seek or endorsed by its authors.
+
+Releases include [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with the complete license texts of shipped components. Seek's Open and Save dialog is adapted from [rustyfiles](https://github.com/gelenmedya/rustyfiles) (MIT). The interface uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), Hugeicons and Lucide artwork, and the Figtree and Geist fonts (SIL OFL). Each dependency's license governs its component.

@@ -1,4 +1,4 @@
-//! Needed Hugeicons assets adapted from the read-only Monodrive/Monocode references.
+//! Seek's icons: the Hugeicons free set (MIT), written by scripts/make-hugeicons.py.
 pub fn load(path: &str) -> Option<&'static [u8]> {
     match path {
         // Right-click menu icons: Hugeicons free set (MIT), stroke 1.75.
@@ -43,7 +43,7 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "agents/oh-my-pi.svg" => Some(include_bytes!("../assets/agents/oh-my-pi.svg")),
         "agents/opencode.svg" => Some(include_bytes!("../assets/agents/opencode.svg")),
         "agents/pi.svg" => Some(include_bytes!("../assets/agents/pi.svg")),
-        "icons/terminal.svg" => Some(include_bytes!("../assets/saved-commands.svg")),
+        "icons/terminal.svg" => Some(include_bytes!("../assets/hugeicons/saved-commands.svg")),
         "seek/terminal.svg" => Some(include_bytes!("../assets/hugeicons/computer-terminal.svg")),
         "icons/arrow-down-up.svg" => Some(include_bytes!("../assets/hugeicons/sort-arrows.svg")),
         "icons/check.svg" => Some(include_bytes!("../assets/hugeicons/check-hi.svg")),
@@ -115,6 +115,10 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "icons/sort-descending.svg" => Some(include_bytes!("../assets/hugeicons/arrow-down.svg")),
         // Picture & video editor toolbar icons (Hugeicons set from app/assets/hugeicons/).
         "seek/edit-select.svg" => Some(include_bytes!("../assets/hugeicons/tool-select.svg")),
+        "seek/usb.svg" => Some(include_bytes!("../assets/hugeicons/usb.svg")),
+        "seek/disc.svg" => Some(include_bytes!("../assets/hugeicons/disc.svg")),
+        "seek/phone.svg" => Some(include_bytes!("../assets/hugeicons/phone.svg")),
+        "seek/server.svg" => Some(include_bytes!("../assets/hugeicons/server.svg")),
         "seek/edit-crop.svg" => Some(include_bytes!("../assets/hugeicons/tool-crop.svg")),
         "seek/edit-pen.svg" => Some(include_bytes!("../assets/hugeicons/tool-pen.svg")),
         "seek/edit-highlighter.svg" => Some(include_bytes!("../assets/hugeicons/tool-highlight.svg")),
@@ -128,6 +132,15 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "seek/edit-flip-h.svg" => Some(include_bytes!("../assets/hugeicons/tool-flip.svg")),
         "seek/edit-undo.svg" => Some(include_bytes!("../assets/hugeicons/tool-undo.svg")),
         "seek/edit-redo.svg" => Some(include_bytes!("../assets/hugeicons/tool-redo.svg")),
+        "seek/merge.svg" => Some(include_bytes!("../assets/hugeicons/merge.svg")),
+        "seek/split.svg" => Some(include_bytes!("../assets/hugeicons/split.svg")),
+        "seek/pin.svg" => Some(include_bytes!("../assets/hugeicons/pin.svg")),
+        "seek/pin-off.svg" => Some(include_bytes!("../assets/hugeicons/pin-off.svg")),
+        "seek/tab-group.svg" => Some(include_bytes!("../assets/hugeicons/tab-group.svg")),
+        "seek/tab-ungroup.svg" => Some(include_bytes!("../assets/hugeicons/tab-ungroup.svg")),
+        "seek/ask.svg" => Some(include_bytes!("../assets/hugeicons/ask.svg")),
+        "seek/magic.svg" => Some(include_bytes!("../assets/hugeicons/magic.svg")),
+        "seek/text-scan.svg" => Some(include_bytes!("../assets/hugeicons/text-scan.svg")),
         "seek/video-play.svg" => Some(include_bytes!("../assets/hugeicons/play.svg")),
         "seek/video-pause.svg" => Some(include_bytes!("../assets/hugeicons/pause.svg")),
         "seek/video-trim.svg" => Some(include_bytes!("../assets/hugeicons/tool-trim.svg")),
@@ -161,6 +174,82 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "icons/triangle-alert.svg" => Some(include_bytes!("../assets/hugeicons/alert-triangle.svg")),
         "icons/arrow-up.svg" => Some(include_bytes!("../assets/hugeicons/mono-arrow-up.svg")),
         "icons/arrow-down.svg" => Some(include_bytes!("../assets/hugeicons/arrow-down.svg")),
+        // Glyphs that used to fall back to the component library's own set.
+        "icons/arrow-left.svg" => Some(include_bytes!("../assets/hugeicons/arrow-left.svg")),
+        "icons/arrow-right.svg" => Some(include_bytes!("../assets/hugeicons/arrow-right.svg")),
+        "icons/asterisk.svg" => Some(include_bytes!("../assets/hugeicons/asterisk.svg")),
+        "icons/ban.svg" => Some(include_bytes!("../assets/hugeicons/ban.svg")),
+        "icons/book-open.svg" => Some(include_bytes!("../assets/hugeicons/book-open.svg")),
+        "icons/calendar.svg" => Some(include_bytes!("../assets/hugeicons/calendar.svg")),
+        "icons/cloud.svg" => Some(include_bytes!("../assets/hugeicons/cloud.svg")),
+        "icons/command.svg" => Some(include_bytes!("../assets/hugeicons/command.svg")),
+        "icons/folder-input.svg" => Some(include_bytes!("../assets/hugeicons/folder-input.svg")),
+        "icons/house.svg" => Some(include_bytes!("../assets/hugeicons/home.svg")),
+        "icons/mic.svg" => Some(include_bytes!("../assets/hugeicons/mic.svg")),
+        "icons/star.svg" => Some(include_bytes!("../assets/hugeicons/star.svg")),
+        "icons/star-fill.svg" => Some(include_bytes!("../assets/hugeicons/star.svg")),
+        "icons/user.svg" => Some(include_bytes!("../assets/hugeicons/user.svg")),
+        "icons/wrench.svg" => Some(include_bytes!("../assets/hugeicons/wrench.svg")),
+        "icons/undo-2.svg" => Some(include_bytes!("../assets/hugeicons/tool-undo.svg")),
+        "icons/square.svg" => Some(include_bytes!("../assets/hugeicons/tool-box.svg")),
+        "icons/delete.svg" => Some(include_bytes!("../assets/hugeicons/delete-back.svg")),
+        "icons/github.svg" => Some(include_bytes!("../assets/hugeicons/github.svg")),
+        "icons/inspector.svg" => Some(include_bytes!("../assets/hugeicons/inspector.svg")),
+        "icons/maximize.svg" => Some(include_bytes!("../assets/hugeicons/maximize.svg")),
+        "icons/minimize.svg" => Some(include_bytes!("../assets/hugeicons/minimize.svg")),
+        "icons/panel-bottom.svg" => Some(include_bytes!("../assets/hugeicons/panel-bottom.svg")),
+        "icons/panel-bottom-open.svg" => Some(include_bytes!("../assets/hugeicons/panel-bottom-open.svg")),
+        "icons/panel-left-close.svg" => Some(include_bytes!("../assets/hugeicons/panel-left-close.svg")),
+        "icons/panel-left-open.svg" => Some(include_bytes!("../assets/hugeicons/panel-left-open.svg")),
+        "icons/panel-right-close.svg" => Some(include_bytes!("../assets/hugeicons/panel-right-close.svg")),
+        "icons/panel-right-open.svg" => Some(include_bytes!("../assets/hugeicons/panel-right-open.svg")),
+        "seek/archive.svg" => Some(include_bytes!("../assets/hugeicons/archive.svg")),
+        "seek/clean.svg" => Some(include_bytes!("../assets/hugeicons/clean.svg")),
+        "seek/download-again.svg" => Some(include_bytes!("../assets/hugeicons/download-again.svg")),
+        "seek/image-tools.svg" => Some(include_bytes!("../assets/hugeicons/image-tools.svg")),
+        "seek/pdf.svg" => Some(include_bytes!("../assets/hugeicons/pdf.svg")),
+        "seek/recycle.svg" => Some(include_bytes!("../assets/hugeicons/recycle.svg")),
+        "seek/rotate-left.svg" => Some(include_bytes!("../assets/hugeicons/rotate-left.svg")),
+        "seek/rotate-right.svg" => Some(include_bytes!("../assets/hugeicons/rotate-right.svg")),
+        "seek/flip-vertical.svg" => Some(include_bytes!("../assets/hugeicons/flip-vertical.svg")),
+        "seek/resize.svg" => Some(include_bytes!("../assets/hugeicons/resize.svg")),
+        "seek/convert.svg" => Some(include_bytes!("../assets/hugeicons/convert.svg")),
+        "seek/files.svg" => Some(include_bytes!("../assets/hugeicons/files.svg")),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_component_assets::IconName;
+
+    /// Every glyph Seek names, or a component it uses names, is a Hugeicon;
+    /// one left out would quietly show the component library's own drawing.
+    #[test]
+    fn every_glyph_in_use_is_a_hugeicon() {
+        let mut missing = vec![];
+        for icon in [
+            IconName::ArrowDown, IconName::ArrowLeft, IconName::ArrowRight, IconName::ArrowUp,
+            IconName::Asterisk, IconName::Ban, IconName::BookOpen, IconName::Calendar,
+            IconName::Check, IconName::ChevronDown, IconName::ChevronLeft, IconName::ChevronRight,
+            IconName::ChevronUp, IconName::ChevronsUpDown, IconName::Cloud, IconName::Command,
+            IconName::Copy, IconName::Delete, IconName::Ellipsis, IconName::ExternalLink,
+            IconName::Eye, IconName::EyeOff, IconName::File, IconName::Folder,
+            IconName::FolderInput, IconName::Github, IconName::HardDrive, IconName::House,
+            IconName::Inbox, IconName::Info, IconName::Inspector, IconName::Keyboard,
+            IconName::Loader, IconName::Maximize, IconName::Mic, IconName::Minimize,
+            IconName::Minus, IconName::PanelBottom, IconName::PanelBottomOpen,
+            IconName::PanelLeft, IconName::PanelLeftClose, IconName::PanelLeftOpen,
+            IconName::PanelRight, IconName::PanelRightClose, IconName::PanelRightOpen,
+            IconName::Plus, IconName::RefreshCw, IconName::Search, IconName::Settings,
+            IconName::Square, IconName::Star, IconName::StarFill, IconName::Undo2, IconName::User,
+            IconName::Wrench, IconName::X,
+        ] {
+            let path = icon.path();
+            if super::load(&path).is_none() {
+                missing.push(path);
+            }
+        }
+        assert!(missing.is_empty(), "not Hugeicons: {missing:?}");
     }
 }

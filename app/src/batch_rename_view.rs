@@ -11,11 +11,15 @@ pub(super) struct Suggested {
     /// Low-confidence names: offered beside the file, not filled in.
     offers: Vec<Option<(String, &'static str)>>,
     loading: bool,
+    /// Set while an agent is naming the files; dropping it stops the agent.
+    asking: Option<crate::agent_ask::Stop>,
     _task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 /// Suggestions are edited in place, so their number is bounded.
 const SUGGEST_LIMIT: usize = 200;
+/// Each file's opening text goes to the agent, so fewer at a time.
+const ASK_LIMIT: usize = 60;
 pub(super) struct State {
     pub(super) second: Entity<InputState>,
     paths: Vec<PathBuf>,
@@ -106,7 +110,7 @@ impl Seek {
                 let (rows, problem) = cx
                     .background_executor()
                     .spawn(async move {
-                        let facts = crate::rename_steps::facts(&paths, &options);
+                        let facts = crate::rename_steps::facts(&paths, &steps, &options);
                         let names = crate::rename_steps::plan(&paths, &facts, &steps, &options);
                         let problem = names.iter().find_map(|name| name.clone().err());
                         let names = names
@@ -212,6 +216,8 @@ impl Seek {
             let suggestions = cx
                 .background_executor()
                 .spawn(async move {
+                    // Held for the batch, so the towns are unpacked once.
+                    let _towns = paths.iter().any(|p| crate::media_date::is_photo(p)).then(crate::names::places::hold);
                     paths
                         .iter()
                         .map(|path| crate::naming::suggest(path))
@@ -227,66 +233,7 @@ impl Seek {
                         "ms_per_file": elapsed.as_secs_f64() * 1000. / suggestions.len().max(1) as f64,
                     }),
                 );
-                let Some(batch) = this.edit.as_mut().and_then(|edit| edit.batch.as_mut()) else {
-                    return;
-                };
-                let mut inputs = vec![];
-                let mut reasons = vec![];
-                let mut sources = vec![];
-                let mut offers = vec![];
-                let mut subscriptions = vec![];
-                // Two files read as the same name: the later ones are numbered,
-                // in the order they were selected, so applying never clashes.
-                let mut used = std::collections::HashSet::new();
-                for (path, suggestion) in batch.paths.iter().zip(suggestions) {
-                    let original = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let unique = |name: String, used: &mut std::collections::HashSet<String>| {
-                        let (stem, extension) = match name.rfind('.') {
-                            Some(dot) if dot > 0 => (name[..dot].to_string(), name[dot..].to_string()),
-                            _ => (name.clone(), String::new()),
-                        };
-                        let mut candidate = name;
-                        let mut n = 2;
-                        while !used.insert(candidate.to_lowercase()) {
-                            candidate = format!("{stem} ({n}){extension}");
-                            n += 1;
-                        }
-                        candidate
-                    };
-                    let (value, reason, source, offer) = match suggestion {
-                        Ok(found) if found.confidence == crate::naming::Confidence::Low => {
-                            (original, None, None, Some((found.name, found.source)))
-                        }
-                        Ok(found) => (unique(found.name, &mut used), None, Some(found.source), None),
-                        Err(reason) => (original, Some(reason), None, None),
-                    };
-                    let input = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .context_menu(false)
-                            .default_value(value)
-                    });
-                    subscriptions.push(cx.subscribe(&input, |this, _, event, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.refresh_batch_preview(cx);
-                        }
-                    }));
-                    inputs.push(input);
-                    reasons.push(reason);
-                    sources.push(source);
-                    offers.push(offer);
-                }
-                if let Some(suggested) = &mut batch.suggested {
-                    suggested.inputs = inputs;
-                    suggested.reasons = reasons;
-                    suggested.sources = sources;
-                    suggested.offers = offers;
-                    suggested.loading = false;
-                    suggested._subscriptions = subscriptions;
-                }
-                this.refresh_batch_preview(cx);
+                this.fill_suggestions(suggestions, window, cx);
             });
         });
         batch.suggested = Some(Suggested {
@@ -295,11 +242,121 @@ impl Seek {
             sources: vec![],
             offers: vec![],
             loading: true,
+            asking: None,
             _task: task,
             _subscriptions: vec![],
         });
         batch.rows.clear();
         batch.loading = true;
+        self.find_helpers(cx);
+        cx.notify();
+    }
+    /// Puts suggestions in the editable fields, one per file, in order.
+    fn fill_suggestions(
+        &mut self,
+        suggestions: Vec<Result<crate::naming::Suggestion, String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(batch) = self.edit.as_mut().and_then(|edit| edit.batch.as_mut()) else {
+            return;
+        };
+        let mut inputs = vec![];
+        let mut reasons = vec![];
+        let mut sources = vec![];
+        let mut offers = vec![];
+        let mut subscriptions = vec![];
+        // Two files read as the same name: the later ones are numbered,
+        // in the order they were selected, so applying never clashes.
+        let mut used = std::collections::HashSet::new();
+        for (path, suggestion) in batch.paths.iter().zip(suggestions) {
+            let original = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let unique = |name: String, used: &mut std::collections::HashSet<String>| {
+                let (stem, extension) = match name.rfind('.') {
+                    Some(dot) if dot > 0 => (name[..dot].to_string(), name[dot..].to_string()),
+                    _ => (name.clone(), String::new()),
+                };
+                let mut candidate = name;
+                let mut n = 2;
+                while !used.insert(candidate.to_lowercase()) {
+                    candidate = format!("{stem} ({n}){extension}");
+                    n += 1;
+                }
+                candidate
+            };
+            let (value, reason, source, offer) = match suggestion {
+                Ok(found) if found.confidence == crate::naming::Confidence::Low => {
+                    (original, None, None, Some((found.name, found.source)))
+                }
+                Ok(found) => (unique(found.name, &mut used), None, Some(found.source), None),
+                Err(reason) => (original, Some(reason), None, None),
+            };
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .context_menu(false)
+                    .default_value(value)
+            });
+            subscriptions.push(cx.subscribe(&input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_batch_preview(cx);
+                }
+            }));
+            inputs.push(input);
+            reasons.push(reason);
+            sources.push(source);
+            offers.push(offer);
+        }
+        if let Some(suggested) = &mut batch.suggested {
+            suggested.inputs = inputs;
+            suggested.reasons = reasons;
+            suggested.sources = sources;
+            suggested.offers = offers;
+            suggested.loading = false;
+            suggested._subscriptions = subscriptions;
+        }
+        self.refresh_batch_preview(cx);
+    }
+    /// Asks the agent for names from what the files hold, for the same fields.
+    fn batch_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(helper) = self.helper().cloned() else { return };
+        let Some(edit) = self.edit.as_mut().filter(|edit| !edit.pending) else { return };
+        let Some(batch) = edit.batch.as_mut() else { return };
+        if batch.paths.len() > ASK_LIMIT {
+            edit.error = Some(format!("An agent names up to {ASK_LIMIT} files at a time."));
+            cx.notify();
+            return;
+        }
+        let Some(suggested) = batch.suggested.as_mut().filter(|s| !s.loading) else { return };
+        edit.error = None;
+        let (guard, stop) = crate::agent_ask::Stop::new();
+        let paths = batch.paths.clone();
+        let receive = crate::agent_ask::start(move || crate::agent_ask::names(&helper, &paths, &stop));
+        suggested.loading = true;
+        suggested.asking = Some(guard);
+        batch.loading = true;
+        suggested._task = cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = receive.recv().await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(edit) = &mut this.edit else { return };
+                if let Some(suggested) = edit.batch.as_mut().and_then(|batch| batch.suggested.as_mut()) {
+                    suggested.loading = false;
+                    suggested.asking = None;
+                }
+                match answer {
+                    Ok(names) => this.fill_suggestions(names, window, cx),
+                    Err(error) => {
+                        this.refresh_batch_preview(cx);
+                        if let Some(edit) = &mut this.edit {
+                            edit.error = Some(error);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        });
         cx.notify();
     }
     fn batch_mode(&mut self, numbered: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -546,11 +603,34 @@ impl Seek {
                         .py_4()
                         .text_size(px(13.))
                         .text_color(p.muted)
-                        .child("Reading files…")
+                        .child(match (&suggested.asking, self.helper()) {
+                            (Some(_), Some(helper)) => format!("{} is reading the files…", helper.name),
+                            _ => "Reading files…".into(),
+                        })
                         .into_any_element()
                 } else {
                     list.into_any_element()
                 })
+                .children(self.helper().filter(|_| !suggested.loading && batch.paths.len() <= ASK_LIMIT).map(|helper| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .children(self.helper_choice("suggest-agent", p, cx))
+                        .child(
+                            super::settings_view::control("suggest-ask", format!("Ask {}", helper.name), p, cx)
+                                .disabled(edit.pending)
+                                .on_click(cx.listener(|this, _, window, cx| this.batch_ask(window, cx))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child("Sends names, opening text and small pictures"),
+                        )
+                }))
                 .child(
                     div()
                         .text_size(px(12.))

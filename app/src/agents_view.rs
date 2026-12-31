@@ -105,6 +105,11 @@ fn rendered(agent: &Agent, bytes: &[u8], p: Palette) -> Option<std::sync::Arc<gp
     Some(image)
 }
 
+/// The same for an agent known by its id alone.
+pub(super) fn logo_of(id: &str, size: f32, p: Palette) -> Div {
+    logo(crate::mcp::agents::AGENTS.iter().find(|a| a.id == id), size, p)
+}
+
 /// An agent's logo in a small rounded tile; a terminal mark for clients
 /// Seek doesn't know.
 fn logo(agent: Option<&Agent>, size: f32, p: Palette) -> Div {
@@ -260,27 +265,6 @@ impl Seek {
         .detach();
     }
 
-    fn agent_link(&self, id: impl Into<ElementId>, label: &'static str, p: Palette) -> Stateful<Div> {
-        use crate::tokens::*;
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .h(px(26.))
-            .rounded(RADIUS_CONTROL)
-            .cursor_pointer()
-            .text_size(TEXT_SMALL)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(p.accent)
-            .hover(move |s| s.bg(p.accent.opacity(0.1)))
-            .child(label)
-            .child(Icon::new(gpui_component_assets::IconName::ArrowUpRight).size(px(12.)))
-    }
-
     pub(super) fn agents_settings(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         use super::settings_view::{control, section};
         use crate::tokens::*;
@@ -424,7 +408,8 @@ impl Seek {
                     .into_any_element()
             } else {
                 let label = if agent.setup == Setup::Command { "Connect" } else { "Set up" };
-                self.agent_link(("agent-connect", index), label, p)
+                control(("agent-connect", index), label, p, cx)
+                    .h(button_height())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if AGENTS[index].setup == Setup::Command {
                             this.agents.confirm = if this.agents.confirm == Some(index) { None } else { Some(index) };
@@ -471,7 +456,7 @@ impl Seek {
                                 .gap_2()
                                 .child(
                                     control(("agent-connect-cancel", index), "Cancel", p, cx)
-                                        .h(BUTTON_HEIGHT)
+                                        .h(button_height())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.agents.confirm = None;
                                             cx.notify();
@@ -479,12 +464,10 @@ impl Seek {
                                 )
                                 .child(
                                     Button::new(("agent-connect-run", index))
-                                        .h(BUTTON_HEIGHT)
+                                        .h(button_height())
                                         .px_3()
                                         .rounded(RADIUS_CONTROL)
-                                        .bg(p.text)
-                                        .text_color(crate::appearance::modal_surface(p))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
                                         .child(super::interface::button_text("Connect"))
                                         .on_click(cx.listener(move |this, _, _, cx| this.connect_agent(index, cx))),
                                 ),
@@ -500,7 +483,7 @@ impl Seek {
                         .child(
                             div().flex().justify_end().child(
                                 control(("agent-setup-copy", index), "Copy", p, cx)
-                                    .h(BUTTON_HEIGHT)
+                                    .h(button_height())
                                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
                             ),
                         ),
@@ -638,7 +621,7 @@ impl Seek {
                         "Folders agents may change",
                         if self.preferences.agent_folders.is_empty() { "None yet, so agents change nothing." } else { "Nothing outside these folders, even through links." },
                         control("agent-folder-add", "Add folder…", p, cx)
-                            .h(BUTTON_HEIGHT)
+                            .h(button_height())
                             .on_click(cx.listener(|this, _, window, cx| this.add_agent_folder(window, cx)))
                             .into_any_element(),
                     ))

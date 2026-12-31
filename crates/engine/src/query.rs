@@ -3292,7 +3292,8 @@ impl NameCache {
     /// tens of MB after a broad query, worth keeping only while typing.
     pub fn trim_if_idle(&self, idle: std::time::Duration) {
         let mut g = self.last.lock().unwrap();
-        if g.as_ref().is_some_and(|s| s.at.elapsed() > idle) {
+        let expired = g.as_ref().is_none_or(|s| s.at.elapsed() >= idle);
+        if expired {
             *g = None;
             drop(g);
             *self.scope.lock().unwrap() = None;

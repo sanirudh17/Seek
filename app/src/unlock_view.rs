@@ -206,31 +206,20 @@ impl Seek {
             return div().into_any_element();
         };
         let p = crate::appearance::palette(&self.preferences, cx);
-        let mut surface = p.sheet;
-        surface.a = if self.preferences.glass { 0.8 } else { 1. };
         let title = title_for(&unlock.paths);
         let button = |id: ElementId, label: &'static str, focus: &FocusHandle, danger: bool| {
             let focused = focus.is_focused(window);
             let b = gpui_base::Button::new(id)
                 .accessibility_label(label)
                 .track_focus(focus)
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .px_3()
-                .rounded(px(8.))
-                .border_1();
-            if danger {
-                b.border_color(if focused { p.text } else { rgb(0xb42318).into() })
-                    .bg(rgb(0xb42318))
-                    .text_color(rgb(0xffffff))
-                    .hover(|s| s.bg(rgb(0xc73325)))
-                    .child(interface::button_text(label))
-            } else {
-                b.border_color(if focused { p.muted } else { p.line })
-                    .bg(p.control)
-                    .text_color(p.text)
-                    .hover(|s| s.bg(p.control_hover))
-                    .child(interface::button_text(label))
-            }
+                .text_size(crate::tokens::TEXT_BODY)
+                .rounded(px(8.));
+            let kind = if danger { crate::liquid::Pane::Danger } else { crate::liquid::Pane::Plain };
+            crate::liquid::pressable(b, kind, p)
+                .when(focused, |b| b.border_color(if danger { p.text } else { p.muted }))
+                .child(interface::button_text(label))
         };
         let status: Option<String> = match &unlock.found {
             Found::Checking => Some("Checking…".into()),
@@ -326,18 +315,18 @@ impl Seek {
             .w(px(480.))
             .max_w((window.viewport_size().width - px(40.)).max(px(0.)))
             .max_h((window.viewport_size().height - px(40.)).max(px(0.)))
-            .p_4()
+            .p_5()
             .flex()
             .flex_col()
             .gap_3()
-            .rounded(px(14.))
+            .rounded(crate::tokens::RADIUS_CARD)
             .border_1()
-            .border_color(crate::appearance::modal_border(p))
-            .bg(surface)
+            .border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p))
+            .bg(crate::appearance::modal_surface(p))
             .text_color(p.text)
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(crate::tokens::TEXT_TITLE)
                     .font_weight(FontWeight::SEMIBOLD)
                     .truncate()
                     .child(title),

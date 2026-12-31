@@ -2,7 +2,10 @@ use gpui::{
     AbsoluteLength, App, Font, Hsla, Pixels, ShapedLine, SharedString, TextRun, TextStyle, Window,
     px,
 };
-use gpui_base::input::EditorLineNumberRenderer;
+use gpui_base::input::{EditorLineNumberRenderer, GutterPane};
+
+/// Seek: room beside the widest number, half on each side.
+const PANE_ROOM: Pixels = px(16.);
 
 use crate::ActiveTheme as _;
 
@@ -17,6 +20,7 @@ pub struct GutterStyle {
     active_line_number_color: Option<Hsla>,
     line_number_font_family: Option<SharedString>,
     line_number_font_size: Option<AbsoluteLength>,
+    pane: Option<GutterPane>,
 }
 
 impl EditorLineNumberRenderer for GutterStyle {
@@ -41,7 +45,12 @@ impl EditorLineNumberRenderer for GutterStyle {
             .map(|digit| window.text_system().layout_width(font_id, font_size, digit))
             .fold(px(0.), Pixels::max)
             * digit_count;
-        (width, gap)
+        let room = if self.pane.is_some() { PANE_ROOM } else { px(0.) };
+        (width + room, gap)
+    }
+
+    fn gutter_pane(&self) -> Option<&GutterPane> {
+        self.pane.as_ref()
     }
 
     fn resolve_line_number_baseline_offset(
@@ -115,6 +124,11 @@ impl EditorLineNumberRenderer for GutterStyle {
 }
 
 impl GutterStyle {
+    /// Seek: whether the numbers have a pane, which reaches the editor's edge.
+    pub(crate) fn has_pane(&self) -> bool {
+        self.pane.is_some()
+    }
+
     /// Sets the gap before the body text, after any folding controls.
     ///
     /// Accepts rems that follow window zoom or pixels for a fixed gap.
@@ -149,6 +163,12 @@ impl GutterStyle {
         self
     }
 
+    /// Seek: puts the numbers in a rounded pane of their own.
+    pub fn with_pane(mut self, pane: GutterPane) -> Self {
+        self.pane = Some(pane);
+        self
+    }
+
     /// Returns the explicitly specified gap.
     pub fn gap(&self) -> Option<AbsoluteLength> {
         self.gap
@@ -177,6 +197,7 @@ impl GutterStyle {
     /// Applies only explicitly specified properties, including transparent colors.
     pub(crate) fn apply_overrides(&mut self, overrides: Self) {
         self.gap = overrides.gap.or(self.gap);
+        self.pane = overrides.pane.or(self.pane.take());
         self.line_number_color = overrides.line_number_color.or(self.line_number_color);
         self.active_line_number_color = overrides
             .active_line_number_color

@@ -25,14 +25,12 @@ pub(crate) fn request_file(data: &std::path::Path) -> PathBuf {
 pub(super) struct Session {
     pipe: Option<std::fs::File>,
     pub(super) request: proto::Request,
-    tab: usize,
+    pub(super) tab: usize,
     pub(super) name: Option<Entity<InputState>>,
     pub(super) filter: u32,
     /// How Seek's window was before the dialog brought it up.
-    hidden_before: bool,
     minimized_before: bool,
-    /// Seek was started for this dialog: it leaves (or goes to the
-    /// background) when the dialog is done.
+    /// Seek was started for this dialog: it leaves when the dialog is done.
     started_for_it: bool,
 }
 
@@ -79,6 +77,10 @@ impl Seek {
         });
         cx.spawn_in(window, async move |this, cx| {
             let Some((file, request)) = read.await else {
+                // The app is gone. A Seek started only for it leaves too.
+                if started_for_it {
+                    let _ = this.update_in(cx, |this, window, cx| this.quit(window, cx));
+                }
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| this.open_pick(file, request, started_for_it, window, cx));
@@ -94,8 +96,11 @@ impl Seek {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pick.is_some() {
-            // One dialog at a time: the second app gets Windows' own.
+        let self_owned = crate::instance::belongs_to_this_process(request.owner);
+        if self.pick.is_some() || self_owned || !crate::instance::is_enabled(window) {
+            // One dialog at a time, and never accept a dialog owned by Seek
+            // itself or while Seek's window is disabled by a modal dialog (such
+            // as OpenWith or a shell extension), which would deadlock input.
             let _ = proto::write_msg(&mut file, &Response { windows: true, ..Default::default() });
             return;
         }
@@ -106,7 +111,6 @@ impl Seek {
             .filter(|f| f.is_dir())
             .or_else(dirs_downloads)
             .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
-        let hidden_before = !crate::instance::is_visible(window);
         let minimized_before = crate::instance::is_minimized(window);
         self.close_settings_if_open(window, cx);
         self.new_tab(folder, window, cx);
@@ -138,7 +142,6 @@ impl Seek {
             tab,
             name,
             filter,
-            hidden_before,
             minimized_before,
             started_for_it,
         });
@@ -441,12 +444,12 @@ impl Seek {
         {
             self.close_tab(index, window, cx);
         }
-        // A Seek started for a dialog stays running, hidden: quitting
-        // meant every upload after it started Seek again from nothing (the
-        // index, the window), so the dialog took a while to appear. Opening
-        // Seek later shows this same window.
-        if session.started_for_it || session.hidden_before {
-            crate::instance::hide(window);
+        // A Seek started for this dialog leaves with it: nothing stays
+        // running in the background.
+        if session.started_for_it {
+            bring_forward(owner);
+            self.quit(window, cx);
+            return;
         } else if session.minimized_before {
             window.minimize_window();
         }
@@ -510,7 +513,7 @@ impl Seek {
         let types = (filters.len() > 1).then(|| {
             Button::new("pick-types")
                 .ghost()
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .px(px(10.))
                 .rounded(crate::tokens::RADIUS_CONTROL)
                 .border_1()
@@ -543,11 +546,12 @@ impl Seek {
                 .flex_1()
                 .min_w(px(160.))
                 .max_w(px(420.))
-                .child(Input::new(&name).h(px(28.)))
+                .child(Input::new(&name).h(crate::tokens::button_height()))
                 .into_any_element()
         });
         let button = |id: &'static str, label: String, primary: bool| {
-            super::settings_view::control(id, label, p, cx).when(!primary, |b| b.ghost())
+            super::settings_view::control(id, label, p, cx)
+                .when(primary, |b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
         };
         Some(
             div()
@@ -580,7 +584,7 @@ impl Seek {
                     // save often means making the folder first.
                     Button::new("pick-new-folder")
                         .ghost()
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .px(px(10.))
                         .rounded(crate::tokens::RADIUS_CONTROL)
                         .accessibility_label("New folder (Ctrl+Shift+N)")
@@ -603,7 +607,7 @@ impl Seek {
                 .child(
                     Button::new("pick-windows")
                         .ghost()
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .px(px(8.))
                         .rounded(crate::tokens::RADIUS_CONTROL)
                         .accessibility_label("Use Windows' dialog this time")

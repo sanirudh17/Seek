@@ -1468,7 +1468,6 @@ impl Seek {
         // Restrained Seek dark-glass destructive pill styling
         let danger_bg = rgba(0xE11D4826);
         let danger_border = rgba(0xE11D4866);
-        let danger_text = rgb(0xFDA4AF);
 
         // Optically centered compact pill button helper (quiet at rest, Save-a-Copy hover)
         let pill_btn = |id: &'static str, label: &'static str, active: bool| {
@@ -1476,7 +1475,7 @@ impl Seek {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .px(px(10.))
                 .rounded(crate::tokens::RADIUS_CONTROL)
                 .flex()
@@ -1486,7 +1485,7 @@ impl Seek {
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active { p.text } else { p.muted })
-                .when(active, |d| d.bg(p.accent.opacity(0.16)))
+                .when(active, |d| crate::liquid::lit(d.bg(p.accent.opacity(0.16)), p))
                 .hover(move |s| s.bg(p.accent.opacity(0.18)).text_color(p.text))
                 .child(super::interface::button_text(label))
         };
@@ -1497,25 +1496,16 @@ impl Seek {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(tip)
-                .size(px(30.))
-                .rounded(crate::tokens::RADIUS_CONTROL)
+                .h(super::interface::CAPSULE_TOOL)
+                .w(px(28.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .text_color(if active { p.text } else { p.muted })
-                .border_1()
-                .border_color(if active {
-                    p.accent.opacity(0.32)
-                } else {
-                    rgba(0).into()
-                })
-                .when(active, |d| d.bg(p.accent.opacity(0.16)))
-                .hover(move |s| {
-                    s.bg(p.accent.opacity(0.16))
-                        .border_color(p.accent.opacity(0.36))
-                        .text_color(p.text)
-                })
+                .when(active, |d| crate::liquid::on(d, p))
+                .hover(move |s| s.bg(p.accent.opacity(0.16)).text_color(p.text))
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                 })
@@ -1536,7 +1526,8 @@ impl Seek {
             .bg(p.chrome);
 
         // Left group: icon tools + transforms + 7 inks + S/M/L thickness
-        let mut left = div().flex().flex_wrap().items_center().gap(px(5.));
+        let mut left = div().flex().flex_wrap().items_center().gap(px(8.));
+        let mut tools = super::interface::tool_capsule(p);
         for tool in [
             Tool::Select,
             Tool::Crop,
@@ -1561,7 +1552,7 @@ impl Seek {
                 Tool::Redact => ("pic-tool-redact", "seek/edit-redact.svg"),
                 Tool::Eraser => ("pic-tool-eraser", "seek/edit-eraser.svg"),
             };
-            left = left.child(
+            tools = tools.child(
                 icon_btn(id, icon_path, tool.label(), active_tool == tool).when(!exporting, |d| {
                     d.on_click(cx.listener(move |this, _, window, cx| {
                         this.picture_edit_select_tool(tool, window, cx);
@@ -1571,8 +1562,7 @@ impl Seek {
         }
 
         // Quick 90° Rotate and Horizontal Flip icon buttons
-        left = left
-            .child(div().w(px(1.)).h(px(18.)).mx_2().bg(p.line))
+        let turns = super::interface::tool_capsule(p)
             .child(
                 icon_btn(
                     "pic-rotate-cw",
@@ -1610,14 +1600,8 @@ impl Seek {
 
         // 7 curated ink swatches: 22px outer with 2px border -> 18px inner -> 14px dot
         // yields an exact integer 2px gap on every side with zero subpixel drift.
-        let mut inks = div()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .ml_2()
-            .pl_2()
-            .border_l_1()
-            .border_color(p.line);
+        left = left.child(tools).child(turns);
+        let mut inks = super::interface::tool_capsule(p).px(px(6.)).gap(px(4.));
         for ink in Ink::ALL {
             let [r, g, b, _] = ink.rgba();
             let swatch_color =
@@ -1655,7 +1639,7 @@ impl Seek {
                             .rounded_full()
                             .bg(swatch_color)
                             .border_1()
-                            .border_color(if matches!(ink, Ink::Black) {
+                            .border_color(if matches!(ink, Ink::Black | Ink::White) {
                                 p.text.opacity(0.32)
                             } else {
                                 p.line
@@ -1675,11 +1659,11 @@ impl Seek {
             StrokeSize::Large => 2,
         };
         let stroke_motion = self.segment_motion.get("pic-stroke-size").copied();
-        left = left.child(div().ml_2().child(super::settings_view::segmented_compact(
+        left = left.child(div().child(super::settings_view::segmented_compact(
             "pic-stroke-size",
             &["S", "M", "L"],
             28.,
-            28.,
+            32.,
             stroke_idx,
             stroke_motion,
             self.motion_enabled,
@@ -1738,9 +1722,9 @@ impl Seek {
         )));
 
         if let Some(idx) = selected_idx {
-            left = left.child(div().w(px(1.)).h(px(16.)).mx_1().bg(p.line));
+            let mut mark = super::interface::tool_capsule(p);
             if selected_is_text {
-                left = left.child(
+                mark = mark.child(
                     icon_btn("pic-edit-text", "icons/pencil.svg", "Edit text", false).when(
                         !exporting,
                         |d| {
@@ -1760,7 +1744,7 @@ impl Seek {
                     ),
                 );
             }
-            left = left.child(
+            mark = mark.child(
                 icon_btn(
                     "pic-delete-mark",
                     "icons/trash.svg",
@@ -1773,13 +1757,14 @@ impl Seek {
                     }))
                 }),
             );
+            left = left.child(mark);
         }
 
         // Right group: Undo, Redo, Save split button, Done
         let owner = cx.entity().downgrade();
         let save_menu_btn = Button::new("pic-save-options")
             .ghost()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .w(px(26.))
             .px_0()
             .rounded_r(crate::tokens::RADIUS_CONTROL)
@@ -1836,8 +1821,8 @@ impl Seek {
         let right = div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .child(
+            .gap(px(8.))
+            .child(super::interface::tool_capsule(p).child(
                 icon_btn("pic-undo", "seek/edit-undo.svg", "Undo (Ctrl+Z)", false)
                     .when(!can_undo || exporting, |d| d.opacity(0.4).cursor_default())
                     .when(can_undo && !exporting, |d| {
@@ -1859,17 +1844,14 @@ impl Seek {
                         this.picture_edit_redo(window, cx);
                     }))
                 }),
-            )
+            ))
             .child(
                 div()
-                    .ml_1()
                     .flex()
                     .items_center()
-                    .h(px(28.))
+                    .h(px(32.))
                     .rounded(crate::tokens::RADIUS_CONTROL)
-                    .bg(p.accent.opacity(0.16))
-                    .border_1()
-                    .border_color(p.accent.opacity(0.45))
+                    .map(|d| crate::liquid::dress(d, crate::liquid::Pane::Main, p))
                     .child(
                         div()
                             .id("pic-save-copy")
@@ -1902,11 +1884,13 @@ impl Seek {
                     .child(save_menu_btn),
             )
             .child(
-                icon_btn("pic-done", "icons/x.svg", "Finish editing (Esc)", false)
-                    .ml_1()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.request_picture_edit_exit(host, window, cx);
-                    })),
+                super::interface::tool_capsule(p).child(
+                    icon_btn("pic-done", "icons/x.svg", "Finish editing (Esc)", false).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.request_picture_edit_exit(host, window, cx);
+                        }),
+                    ),
+                ),
             );
 
         toolbar = toolbar.child(left).child(right);
@@ -2012,20 +1996,15 @@ impl Seek {
                                 .id("pic-crop-apply")
                                 .role(Role::Button)
                                 .aria_label("Apply crop")
-                                .h(px(28.))
+                                .h(crate::tokens::button_height())
                                 .px(px(12.))
                                 .rounded(crate::tokens::RADIUS_CONTROL)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .bg(p.accent.opacity(0.22))
-                                .border_1()
-                                .border_color(p.accent.opacity(0.45))
                                 .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .hover(|s| s.bg(p.accent.opacity(0.32)))
+                                .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Main, p))
                                 .child(super::interface::button_text("Apply crop"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.picture_edit_apply_crop(window, cx);
@@ -2059,8 +2038,8 @@ impl Seek {
                         .rounded(crate::tokens::RADIUS_CARD)
                         .bg(crate::appearance::modal_surface(p))
                         .border_1()
-                        .border_color(crate::appearance::modal_border(p))
-                        .shadow_lg()
+                        .border_color(crate::appearance::float_edge(p))
+                        .shadow(crate::liquid::float_shadow(p))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().flex_1().child(Input::new(&prompt.input).h(px(30.))))
                         .child(
@@ -2068,20 +2047,15 @@ impl Seek {
                                 .id("pic-text-commit")
                                 .role(Role::Button)
                                 .aria_label("Place text")
-                                .h(px(28.))
+                                .h(crate::tokens::button_height())
                                 .px(px(12.))
                                 .rounded(crate::tokens::RADIUS_CONTROL)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .bg(p.accent.opacity(0.22))
-                                .border_1()
-                                .border_color(p.accent.opacity(0.45))
                                 .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .hover(|s| s.bg(p.accent.opacity(0.32)))
+                                .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Main, p))
                                 .child(super::interface::button_text("Place"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.picture_edit_commit_text(window, cx);
@@ -2142,20 +2116,15 @@ impl Seek {
                                     .id("pic-confirm-discard")
                                     .role(Role::Button)
                                     .aria_label("Discard")
-                                    .h(px(28.))
+                                    .h(crate::tokens::button_height())
                                     .px(px(12.))
                                     .rounded(crate::tokens::RADIUS_CONTROL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_text)
-                                    .hover(|s| s.bg(rgba(0xE11D4840)))
+                                    .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Danger, p))
                                     .child(super::interface::button_text("Discard"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_picture_edit_now(window, cx);
@@ -2208,20 +2177,15 @@ impl Seek {
                                     .id("pic-confirm-replace")
                                     .role(Role::Button)
                                     .aria_label("Replace Original")
-                                    .h(px(28.))
+                                    .h(crate::tokens::button_height())
                                     .px(px(12.))
                                     .rounded(crate::tokens::RADIUS_CONTROL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_text)
-                                    .hover(|s| s.bg(rgba(0xE11D4840)))
+                                    .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Danger, p))
                                     .child(super::interface::button_text("Replace Original"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.picture_edit_start_export(
@@ -2296,6 +2260,7 @@ impl Seek {
 
         // Interactive canvas: static baked image + 60 FPS GPU vector overlay + handles + 8-handle crop
         let bounds_cell = ed.canvas_bounds.clone();
+        let view = cx.entity().downgrade();
         let preview_image = ed.baked_preview.clone();
         let ibox = ed.image_box();
         let live_marks: Vec<Step> = ed.steps[live_start..].to_vec();
@@ -2306,8 +2271,16 @@ impl Seek {
             .inset_0()
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(Some(bounds));
+                    move |bounds, window, cx| {
+                        // The picture is placed from this size, known only
+                        // now: without another draw the first one stayed
+                        // empty until the pointer moved.
+                        if bounds_cell.replace(Some(bounds)) != Some(bounds) {
+                            let view = view.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -2594,7 +2567,7 @@ impl Seek {
             .child(
                 div()
                     .flex_shrink_0()
-                    .h(px(28.))
+                    .h(crate::tokens::button_height())
                     .px_4()
                     .flex()
                     .items_center()

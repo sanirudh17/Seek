@@ -5,7 +5,11 @@ use gpui_component_assets::IconName as Glyph;
 use std::collections::HashSet;
 
 pub(super) fn needs_shell(row: &Row) -> bool {
-    row.file.kind & 3 != seek_engine::walk::KIND_LINK
+    row.file.kind & 3 != seek_engine::walk::KIND_LINK && !plain_folder(row)
+}
+/// A folder wears Seek's own icon; a drive keeps the one Windows gives it.
+fn plain_folder(row: &Row) -> bool {
+    row.file.kind & 3 == seek_engine::walk::KIND_DIR && row.file.path.parent().is_some()
 }
 pub(super) fn request_media(
     worker: &media::Worker,
@@ -34,6 +38,13 @@ pub(super) fn file_image(
     cache: &Arc<Mutex<media::Cache>>,
     thumbnails: bool,
 ) -> AnyElement {
+    if plain_folder(row) {
+        return img(atlas.sized(crate::icons::Kind::Folder, size))
+            .size(px(size))
+            .object_fit(ObjectFit::Contain)
+            .flex_shrink_0()
+            .into_any_element();
+    }
     let edge = if size <= 24. {
         32
     } else if size <= 128. {
@@ -109,7 +120,7 @@ pub(super) fn file_image(
             (size <= 32.)
                 .then(|| crate::icons::type_icon(&row.file.path, folder))
                 .flatten()
-                .unwrap_or_else(|| atlas.get(crate::icons::kind(&row.file.path, folder)))
+                .unwrap_or_else(|| atlas.sized(crate::icons::kind(&row.file.path, folder), size))
         }
     };
     let display_size = {
@@ -152,6 +163,61 @@ pub(super) fn cloud_badge(row: &Row, p: crate::appearance::Palette) -> Option<An
             .into_any_element()
     })
 }
+/// Words exactly in the middle of the bordered button they are in, whatever
+/// fraction of a pixel it lies on. Laid out as text, a line is rounded apart
+/// from its box and can end up a pixel high or low, and the margins inside the
+/// first and last letters push it sideways. So these are drawn from the box as
+/// it is on screen and from the letters themselves.
+pub(super) fn centred_text(label: impl Into<SharedString>, size: Pixels) -> Div {
+    let label: SharedString = label.into();
+    let drawn = label.clone();
+    div()
+        .relative()
+        .h_full()
+        .flex()
+        .items_center()
+        // A dialog is drawn apart from the window, without its font.
+        .font_family(crate::tokens::FONT_UI)
+        .text_size(size)
+        .line_height(px(20.))
+        // Holds the width; what is seen is drawn over it.
+        .child(div().opacity(0.).child(label))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |area, _, window, cx| {
+                    let style = window.text_style();
+                    let text = window.text_system().clone();
+                    let font = text.resolve_font(&style.font());
+                    let scale = window.scale_factor();
+                    let line = text.shape_line(drawn.clone(), size, &[style.to_run(drawn.len())], None);
+                    let margin = |letter: Option<char>, last: bool| {
+                        let letter = letter.unwrap_or(' ');
+                        match (text.typographic_bounds(font, size, letter), text.advance(font, size, letter)) {
+                            (Ok(ink), Ok(whole)) if last => whole.width - ink.right(),
+                            (Ok(ink), Ok(_)) => ink.left(),
+                            _ => px(0.),
+                        }
+                    };
+                    let (before, after) = (margin(drawn.chars().next(), false), margin(drawn.chars().last(), true));
+                    // The button's own edges, in whole pixels of the screen.
+                    let edge = |at: Pixels| (at.as_f32() * scale).round();
+                    let border = px(1.);
+                    let (top, bottom) = (edge(area.top() - border), edge(area.bottom() + border));
+                    let capitals = (text.cap_height(font, size).as_f32() * scale).round();
+                    let baseline = px(((top + bottom + capitals) / 2.).round() / scale);
+                    let height = px(20.);
+                    let origin = point(
+                        area.center().x - line.width() / 2. + (after - before) / 2.,
+                        baseline - (height - line.ascent - line.descent) / 2. - line.ascent,
+                    );
+                    let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
 pub(super) fn button_text(label: impl Into<SharedString>) -> Div {
     div()
         .h_full()
@@ -160,6 +226,18 @@ pub(super) fn button_text(label: impl Into<SharedString>) -> Div {
         .justify_center()
         .line_height(px(20.))
         .child(label.into())
+}
+/// How full a drive is; it warms when little is left.
+pub(super) fn space_bar(used: u64, total: u64, p: crate::appearance::Palette) -> Div {
+    let used = used as f32 / total.max(1) as f32;
+    let fill = if used > 0.92 { p.tints.orange } else { p.accent.opacity(0.75) };
+    div().h(px(6.)).w_full().rounded(px(3.)).map(|d| crate::liquid::groove(d, p)).child(
+        div()
+            .h_full()
+            .w(relative(used.clamp(0.02, 1.)))
+            .rounded(px(3.))
+            .map(|d| crate::liquid::filled(d, fill, p)),
+    )
 }
 fn tool(id: &'static str, icon: Glyph, label: &'static str) -> Button {
     Button::new(id)
@@ -208,16 +286,25 @@ fn toolbar_state(button: Button, active: bool, p: crate::appearance::Palette, cx
         .custom(
             gpui_component::button::ButtonCustomVariant::new(cx)
                 .color(if active {
-                    p.accent.opacity(0.16)
+                    p.accent.opacity(0.10)
                 } else {
                     rgba(0).into()
                 })
                 .foreground(if active { p.text } else { p.muted })
-                .hover(p.accent.opacity(0.16))
-                .active(p.accent.opacity(0.24)),
+                .hover(p.accent.opacity(0.10))
+                .active(p.accent.opacity(0.16)),
         )
+        .when(active, |b| crate::liquid::lit(b, p))
         .selected(active)
 }
+/// The width the sidebar takes, its glass panel and the even gap around it.
+pub(super) const SIDEBAR: f32 = 232.;
+/// Related tools in one piece of glass, with the same gap all round them:
+/// the editors, Quick Look and page numbers.
+pub(super) fn tool_capsule(p: crate::appearance::Palette) -> Div {
+    toolbar_group(p).px(px(2.)).gap(px(2.))
+}
+pub(super) const CAPSULE_TOOL: Pixels = px(26.);
 fn toolbar_group(p: crate::appearance::Palette) -> Div {
     let dark = p.text.l > 0.5;
     let group = div()
@@ -809,7 +896,7 @@ impl Seek {
     }
     pub(super) fn toggle_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_hidden = !self.show_hidden;
-        if self.storage_page.is_none() && self.worktrees_page.is_none() {
+        if !self.on_page() {
             self.view_motion = self.view_motion.wrapping_add(1);
         }
         self.save_preferences(window, cx);
@@ -972,12 +1059,10 @@ impl Seek {
     /// Ordered list of discovered drives, user's custom order first.
     pub(super) fn ordered_locations(&self) -> Vec<PathBuf> {
         let order = &self.preferences.location_order;
-        let mut all: Vec<PathBuf> = order
-            .iter()
-            .filter(|p| self.roots.contains(p))
-            .cloned()
-            .collect();
-        all.extend(self.roots.iter().filter(|p| !order.contains(p)).cloned());
+        // What is indexed and still here, then what has been plugged in.
+        let here: Vec<&PathBuf> = self.roots.iter().filter(|path| !self.drive_gone(path)).chain(self.other_drives()).collect();
+        let mut all: Vec<PathBuf> = order.iter().filter(|p| here.contains(p)).cloned().collect();
+        all.extend(here.into_iter().filter(|p| !order.contains(p)).cloned());
         all
     }
     /// Put `moved` where `before` is in the Locations order.
@@ -1041,7 +1126,8 @@ impl Seek {
             .px_2()
             .pb_3()
             .flex()
-            .flex_col();
+            .flex_col()
+            .pt_2();
         let mut favorites_part = Some(self.favorites_section(p, cx));
         let mut locations_part: Vec<AnyElement> = Vec::with_capacity(2);
         let locations_collapsed = self.preferences.locations_collapsed && !self.editing_locations;
@@ -1059,11 +1145,7 @@ impl Seek {
                     div()
                         .id("locations-heading")
                         .role(Role::Button)
-                        .aria_label(if locations_collapsed {
-                            "Expand Locations"
-                        } else {
-                            "Collapse Locations"
-                        })
+                        .aria_label("This PC")
                         .flex_1()
                         .min_w_0()
                         .h_full()
@@ -1077,9 +1159,32 @@ impl Seek {
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.muted)
-                        .hover(move |s| s.text_color(p.text).bg(p.hover))
+                        .map(|d| match self.this_pc.is_some() {
+                            true if p.glass.on => crate::liquid::on(d, p).text_color(p.text),
+                            true => d.bg(p.hover).text_color(p.text),
+                            false => d.hover(move |s| s.text_color(p.text).bg(p.hover)),
+                        })
+                        // The arrow folds the list; the name opens the page.
                         .child(
                             div()
+                                .id("locations-fold-arrow")
+                                .role(Role::Button)
+                                .aria_label(if locations_collapsed { "Expand This PC" } else { "Collapse This PC" })
+                                .rounded(px(4.))
+                                .hover(move |s| s.bg(p.text.opacity(0.10)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.editing_locations = false;
+                                    this.preferences.locations_collapsed =
+                                        !this.preferences.locations_collapsed;
+                                    if this.motion_enabled {
+                                        this.sidebar_state.trigger_section_motion(
+                                            false,
+                                            !this.preferences.locations_collapsed,
+                                        );
+                                    }
+                                    this.save_preferences(window, cx);
+                                }))
                                 .size(px(16.))
                                 .flex_shrink_0()
                                 .flex()
@@ -1095,22 +1200,11 @@ impl Seek {
                                     .text_color(p.muted),
                                 ),
                         )
-                        .child("Locations")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.editing_locations = false;
-                            this.preferences.locations_collapsed =
-                                !this.preferences.locations_collapsed;
-                            if this.motion_enabled {
-                                this.sidebar_state.trigger_section_motion(
-                                    false,
-                                    !this.preferences.locations_collapsed,
-                                );
-                            }
-                            this.save_preferences(window, cx);
-                        })),
+                        .child("This PC")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_this_pc(window, cx))),
                 )
                 .when(
-                    self.roots.len() > 1 || !self.preferences.hidden_locations.is_empty(),
+                    self.ordered_locations().len() > 1 || !self.preferences.hidden_locations.is_empty(),
                     |row| {
                     row.child(
                         div()
@@ -1148,6 +1242,8 @@ impl Seek {
         // The user's order first, then any new locations; hidden ones are shown
         // in Edit mode or while "Show hidden" is on.
         let mut roots = self.ordered_locations();
+        // Network drives have a group of their own.
+        roots.retain(|root| !self.is_network_drive(root));
         let hidden_count = roots
             .iter()
             .filter(|p| self.preferences.hidden_locations.contains(p))
@@ -1172,12 +1268,9 @@ impl Seek {
                 let feedback_path = path.clone();
                 let tab_path = path.clone();
                 let tab_owner = cx.entity().downgrade();
-                let selected = self.scope.as_ref() == Some(&path);
+                let selected = self.scope.as_ref() == Some(&path) && !self.on_page();
                 let capacity = self.places.capacity.get(&path).cloned();
-                let name = path
-                    .to_string_lossy()
-                    .trim_start_matches(r"\\?\")
-                    .to_owned();
+                let name = self.location_name(&path);
                 let up_path = path.clone();
                 let down_path = path.clone();
                 let hide_path = path.clone();
@@ -1239,15 +1332,17 @@ impl Seek {
                         .px_2()
                         .rounded(crate::tokens::RADIUS_ROW)
                         .cursor_pointer()
-                        .bg(if selected && !editing_locations && !self.vertical_tabs() {
-                            p.hover
-                        } else {
-                            rgba(0).into()
-                        })
                         .text_color(p.text)
-                        .hover(move |s| s.bg(p.hover))
+                        .map(|d| {
+                            if selected && !editing_locations && !self.vertical_tabs() {
+                                if p.glass.on { crate::liquid::on(d, p) } else { d.bg(p.hover) }
+                            } else {
+                                d.hover(move |s| s.bg(p.hover))
+                            }
+                        })
                         .child(
-                            Icon::new(Glyph::HardDrive)
+                            Icon::empty()
+                                .path(self.location_icon(&path))
                                 .size(px(16.))
                                 .text_color(if selected { p.text } else { p.muted }),
                         )
@@ -1257,19 +1352,33 @@ impl Seek {
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .child(div().truncate().child(name))
-                                .when(!editing_locations, |view| {
-                                    view.when_some(capacity.clone(), |view, disk| {
-                                        view.child(
-                                            div().text_size(px(11.)).text_color(p.muted).child(
-                                                format!(
-                                                    "{} free of {}",
-                                                    super::storage_view::human(disk.free),
-                                                    super::storage_view::human(disk.total),
-                                                ),
-                                            ),
-                                        )
-                                    })
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(8.))
+                                        .line_height(px(18.))
+                                        .child(div().flex_1().min_w_0().truncate().child(name))
+                                        .when_some(
+                                            capacity.clone().filter(|_| !editing_locations),
+                                            |line, disk| {
+                                                line.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "{} free",
+                                                            super::storage_view::human(disk.free)
+                                                        )),
+                                                )
+                                            },
+                                        ),
+                                )
+                                // How full it is; it warms when little is left.
+                                .when_some(capacity.clone().filter(|_| !editing_locations), |view, disk| {
+                                    view.child(space_bar(disk.total.saturating_sub(disk.free), disk.total, p))
                                 }),
                         )
                         .when(selected && !editing_locations && self.vertical_tabs(), |row| {
@@ -1456,6 +1565,7 @@ impl Seek {
             };
             locations_part.push(loc_el);
         }
+        locations_part.extend(self.network_groups(p, cx));
         // Tools that look across locations, apart from the places you go.
         let active_tool = if self.storage_page.is_some() {
             Some(0usize)
@@ -1479,8 +1589,8 @@ impl Seek {
                 .left_0()
                 .right_0()
                 .h(px(32.))
-                .rounded(crate::tokens::RADIUS_ROW)
-                .bg(p.hover);
+                .rounded(crate::tokens::RADIUS_ROW);
+            let pill = if p.glass.on { crate::liquid::on(pill, p) } else { pill.bg(p.hover) };
             let pill: AnyElement = match slide {
                 Some((from, generation)) if self.motion_enabled => {
                     let from_y = from as f32 * TOOL_STRIDE;
@@ -1521,8 +1631,6 @@ impl Seek {
             .items_center()
             .justify_between()
             .px_3()
-            .border_t_1()
-            .border_color(p.line)
             .text_size(px(11.))
             .text_color(p.muted)
             .child(
@@ -1547,53 +1655,24 @@ impl Seek {
                     ),
             )
             .children(self.update_indicator(p, cx));
+        // The places sit straight on the frosted window, like the toolbar and
+        // the tabs; what floats is the card of files beside them.
         div()
-            .id("sidebar-content")
-            .w(px(220.))
+            .w(px(SIDEBAR))
             .flex_shrink_0()
             .h_full()
-            .flex()
-            .flex_col()
-            .bg(p.sidebar)
-            .border_r_1()
-            .border_color(p.line)
-            .when(self.vertical_tabs(), |d| d.child(self.tab_column(p, cx)))
-            .child(scroll)
-            .children(self.shelf_view(p, cx))
+            .px(px(4.))
             .child(
-                div().px_2().pb_2().child(
-                    Button::new("sidebar-jump")
-                        .ghost()
-                        .w_full()
-                        .h(px(32.))
-                        .px_2()
-                        .py_0()
-                        .rounded(px(8.))
-                        .accessibility_label("Jump to location or command (Ctrl+K)")
-                        .child(
-                            div()
-                                .w_full()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(Glyph::Keyboard).size(px(14.)).text_color(p.muted))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(13.))
-                                        .line_height(px(20.))
-                                        .child("Jump..."),
-                                ),
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_command_palette(window, cx)
-                            }),
-                        ),
-                ),
+                div()
+                    .id("sidebar-content")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(self.vertical_tabs(), |d| d.child(self.tab_column(p, cx)))
+                    .child(scroll)
+                    .child(footer),
             )
-            .child(footer)
             .into_any_element()
     }
     fn toolbar(
@@ -1716,7 +1795,7 @@ impl Seek {
             .text_color(p.muted)
             .selected(false)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)));
-        let on_tool_page = self.storage_page.is_some() || self.worktrees_page.is_some();
+        let on_tool_page = self.on_page();
         let nav = toolbar_group(p)
             .child(
                 tool("back", Glyph::ChevronLeft, "Back")
@@ -1750,9 +1829,10 @@ impl Seek {
                 .bottom_0()
                 .w(px(VIEW_BTN_W))
                 .rounded(px(6.))
-                .bg(p.accent.opacity(0.22))
+                .bg(p.accent.opacity(0.13))
                 .border_1()
-                .border_color(p.accent.opacity(0.35));
+                .border_color(p.accent.opacity(0.22))
+                .map(|d| crate::liquid::lit(d, p));
             let view_pill_el: AnyElement = match self
                 .segment_motion
                 .get("view-switcher")
@@ -1809,13 +1889,13 @@ impl Seek {
                         .relative()
                         .flex_shrink_0()
                         .w(px(VIEW_BTN_W))
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .children(pill)
                         .child(
                     tool(id, icon, label)
                         .relative()
                         .w(px(VIEW_BTN_W))
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .rounded(px(6.))
                         .custom(
                             gpui_component::button::ButtonCustomVariant::new(cx)
@@ -1866,7 +1946,7 @@ impl Seek {
                         "Show hidden and system files (Ctrl+H)",
                     )
                     .w(px(30.))
-                    .h(px(28.))
+                    .h(crate::tokens::button_height())
                     .rounded(px(6.)),
                     self.show_hidden,
                     p,
@@ -1879,11 +1959,12 @@ impl Seek {
             ).into_any_element()));
         }
         if layout.shows(ToolbarItem::Sort) {
+            let active_sort = self.table.read(cx).delegate().sort;
             tool_items.push((ToolbarItem::Sort, (
                 toolbar_state(
                     tool("sort", Glyph::ArrowDownUp, "Sort results")
                         .w(px(30.))
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .rounded(px(6.)),
                     self.sort_open,
                     p,
@@ -1893,12 +1974,12 @@ impl Seek {
                     menu = super::daily::menu_style(menu, window);
                     let best_owner = sort_owner.clone();
                     menu = menu.item(
-                        gpui_component::menu::PopupMenuItem::new("Best match").on_click(
-                            move |_, window, cx| {
+                        gpui_component::menu::PopupMenuItem::new("Best match")
+                            .checked(active_sort.is_none())
+                            .on_click(move |_, window, cx| {
                                 let _ = best_owner
                                     .update(cx, |this, cx| this.clear_sort(window, cx));
-                            },
-                        ),
+                            }),
                     );
                     for (i, label, direction) in [
                         (0, "Name A–Z", ColumnSort::Ascending),
@@ -1906,15 +1987,18 @@ impl Seek {
                         (1, "Newest first", ColumnSort::Descending),
                         (1, "Oldest first", ColumnSort::Ascending),
                         (2, "Size: largest first", ColumnSort::Descending),
+                        (2, "Size: smallest first", ColumnSort::Ascending),
                         (3, "Type", ColumnSort::Ascending),
                     ] {
                         let owner = sort_owner.clone();
-                        menu = menu.item(gpui_component::menu::PopupMenuItem::new(label).on_click(
-                            move |_, window, cx| {
-                                let _ = owner
-                                    .update(cx, |this, cx| this.sort_by(i, direction, window, cx));
-                            },
-                        ));
+                        menu = menu.item(
+                            gpui_component::menu::PopupMenuItem::new(label)
+                                .checked(active_sort == Some((i, direction)))
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner
+                                        .update(cx, |this, cx| this.sort_by(i, direction, window, cx));
+                                }),
+                        );
                     }
                     menu
                 })
@@ -1933,7 +2017,7 @@ impl Seek {
                 toolbar_state(
                     tool("info", Glyph::Info, "Info panel (Ctrl+I)")
                         .w(px(30.))
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .rounded(px(6.)),
                     panel_visible,
                     p,
@@ -1952,7 +2036,7 @@ impl Seek {
                 toolbar_state(
                     tool("settings", Glyph::Settings, "Settings (Ctrl+,)")
                         .w(px(30.))
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .rounded(px(6.)),
                     self.settings,
                     p,
@@ -1978,8 +2062,6 @@ impl Seek {
             .gap(px(8.))
             .bg(p.chrome)
             .window_control_area(WindowControlArea::Drag)
-            .border_b_1()
-            .border_color(p.line)
             .child(
                 div()
                     .w(px(160.))
@@ -2174,10 +2256,11 @@ impl Seek {
                     .collect();
                 *visible.lock().unwrap() = keys;
                 request_media(&this.media, &visible, &this.extra, &this.cache);
+                let unit_height = grid_row_height(view, options);
                 range
                     .map(|line| {
                         let mut line_view = div()
-                            .h(grid_row_height(view, options))
+                            .h(unit_height)
                             .w_full()
                             .flex()
                             .px_3()
@@ -2255,14 +2338,8 @@ impl Seek {
                             let label = div()
                                 .w_full()
                                 .when(!right, |d| d.text_center().px_1())
-                                .rounded_sm()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .line_height(px(18.))
-                                .when(!right, |d| d.bg(if chosen {
-                                    p.accent.opacity(0.26)
-                                } else {
-                                    rgba(0).into()
-                                }))
                                 .text_color(p.text)
                                 .truncate()
                                 .child(row.name.clone());
@@ -2287,20 +2364,11 @@ impl Seek {
                                     .items_center()
                                     .gap(px(if right { 10. } else { 4. }))
                                     .p_2()
-                                    .rounded(crate::tokens::RADIUS_ROW)
+                                    .rounded(crate::tokens::RADIUS_CARD)
                                     .cursor_pointer()
-                                    .bg(if chosen {
-                                        p.accent.opacity(0.26)
-                                    } else {
-                                        rgba(0).into()
-                                    })
-                                    .hover(move |s| {
-                                        s.bg(if chosen {
-                                            p.accent.opacity(0.26)
-                                        } else {
-                                            p.hover
-                                        })
-                                    })
+                                    // One pane of glass for the whole tile.
+                                    .when(chosen, |d| crate::liquid::chosen(d, p))
+                                    .when(!chosen, |d| d.hover(move |s| s.bg(p.hover)))
                                     .when(photos, |d| d
                                         .flex_none()
                                         .size(px(PHOTO_TILE))
@@ -2358,7 +2426,7 @@ impl Seek {
         .track_focus(&source_table.read(cx).focus_handle(cx))
         .size_full()
         // Tiles reach to their edges: start them a gap below the tab bar.
-        .when(photos, |list| list.pt(px(8.)));
+        .when(photos || view == View::Icons, |list| list.pt(px(8.)));
         // Items open their own menu first; the rest of the grid is empty space.
         let background = self.background_state(source_table.read(cx).delegate().sort, cx);
         let background_owner = cx.entity().downgrade();
@@ -2458,16 +2526,16 @@ impl Seek {
                         .absolute()
                         .bottom(px(12.))
                         .right(px(12.))
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .px_3()
                         .flex()
                         .items_center()
                         .gap_1()
                         .rounded_full()
                         .border_1()
-                        .border_color(p.line)
-                        .bg(p.chrome)
-                        .shadow_md()
+                        .border_color(crate::appearance::float_edge(p))
+                        .bg(crate::appearance::modal_surface(p))
+                        .shadow(crate::liquid::float_shadow(p))
                         .cursor_pointer()
                         .text_size(px(12.))
                         .text_color(p.muted)
@@ -2768,7 +2836,7 @@ impl Seek {
             .rounded(crate::tokens::RADIUS_CONTROL)
             .border_1()
             .border_color(if period.is_some() { p.accent.opacity(0.5) } else { p.line })
-            .when(period.is_some(), |b| b.bg(p.accent.opacity(0.14)))
+            .when(period.is_some(), |b| crate::liquid::lit(b.bg(p.accent.opacity(0.14)), p))
             .accessibility_label("Show dates")
             .child(
                 div()
@@ -3232,17 +3300,21 @@ impl Seek {
         }
         if let Some(sheet) = &preview.info.sheet {
             let expanded = self.preview_enlarged;
+            // A text table: its name says how much is shown, and its first
+            // row is nearly always the column names.
+            let csv = preview.info.source == "table";
             view = view.child(
                 div()
                     .id("first-sheet-title")
                     .role(Role::Group)
-                    .aria_label(format!("First sheet: {}", sheet.name))
+                    .aria_label(if csv { sheet.name.clone() } else { format!("First sheet: {}", sheet.name) })
                     .text_size(px(if expanded { 16. } else { 12. }))
                     .font_weight(FontWeight::MEDIUM)
                     .child(sheet.name.clone())
                     .tooltip({
                         let detail = format!(
-                            "First sheet, data only. {} of {} rows, {} of {} columns.",
+                            "{}{} of {} rows, {} of {} columns.",
+                            if csv { "" } else { "First sheet, data only. " },
                             sheet.rows.len(),
                             sheet.total_rows,
                             sheet.rows.iter().map(Vec::len).max().unwrap_or(0),
@@ -3313,6 +3385,7 @@ impl Seek {
                     .border_color(p.line)
                     .text_size(px(if expanded { 13. } else { 11. }))
                     .line_height(px(if expanded { 20. } else { 16. }))
+                    .when(csv && index == 0, |line| line.font_weight(FontWeight::SEMIBOLD))
                     .child(
                         div()
                             .w(px(row_label_width))
@@ -3360,11 +3433,101 @@ impl Seek {
                     div()
                         .text_size(px(12.))
                         .text_color(p.muted)
-                        .child("This sheet has no data."),
+                        .child(if csv { "This file has no rows." } else { "This sheet has no data." }),
                 );
             }
         }
+        if let Some(listing) = &preview.info.listing {
+            view = view.w_full().child(self.zip_listing(listing, p, window));
+        }
         view.into_any_element()
+    }
+    /// A ZIP file's top level: its folders and files with their sizes.
+    fn zip_listing(
+        &self,
+        listing: &crate::document_preview::Listing,
+        p: crate::appearance::Palette,
+        window: &Window,
+    ) -> Div {
+        use crate::tokens::*;
+        let files = |n: usize| format!("{} {}", thousands(n), if n == 1 { "file" } else { "files" });
+        let expanded = self.preview_enlarged;
+        let height = if expanded { 36. } else { 30. };
+        let mut list = div()
+            .id("zip-contents")
+            .role(Role::List)
+            .aria_label("Contents of this ZIP file")
+            .w_full()
+            .max_h(px(if expanded {
+                (f32::from(window.viewport_size().height) - 260.).max(160.)
+            } else {
+                280.
+            }))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        for (index, entry) in listing.entries.iter().enumerate() {
+            let icon = img(self.atlas.get(crate::icons::kind(std::path::Path::new(&entry.name), entry.folder)))
+                .size(px(18.));
+            list = list.child(
+                div()
+                    .id(("zip-entry", index))
+                    .role(Role::ListItem)
+                    .h(px(height))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .when(index > 0, |row| row.border_t_1().border_color(p.line))
+                    .child(div().flex_shrink_0().child(icon))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(if expanded { TEXT_BODY } else { TEXT_SMALL })
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(TEXT_SMALL)
+                            .text_color(p.muted)
+                            .child(if entry.folder {
+                                files(entry.files)
+                            } else {
+                                super::storage_view::human(entry.bytes)
+                            }),
+                    ),
+            );
+        }
+        if listing.more > 0 {
+            list = list.child(
+                div()
+                    .h(px(height))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_size(TEXT_SMALL)
+                    .text_color(p.muted)
+                    .child(format!("and {} more", thousands(listing.more))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(TEXT_SMALL)
+                    .text_color(p.muted)
+                    .child(if listing.files == 0 {
+                        "This ZIP file is empty.".to_string()
+                    } else {
+                        format!("{}, {} unpacked", files(listing.files), super::storage_view::human(listing.bytes))
+                    }),
+            )
+            .child(list)
     }
     pub(super) fn toggle_info_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let opening = !self.panel || self.info_closing;
@@ -3425,10 +3588,8 @@ impl Seek {
             .p_4()
             .flex()
             .flex_col()
-            .gap_3()
             .overflow_y_scroll();
-        let selection = self.inspector_selection(cx);
-        let multi = selection.len() > 1;
+        let multi = self.several_selected(cx);
         if multi {
             panel = panel
                 .child(self.inspector_totals(p, cx))
@@ -3454,51 +3615,22 @@ impl Seek {
                             panel.child(self.compact_text_preview(&row, p, window, cx))
                         } else if crate::document_preview::Key::new(&row, 0).is_some() {
                             panel.child(self.document_view(p, window, cx))
-                        } else if row.file.kind & 3 == seek_engine::walk::KIND_FILE
-                            && crate::video_edit::is_video(&row.file.path)
-                        {
-                            // Pre-decode metadata, Frame 0, and filmstrip silently in the
-                            // background for instant Quick Look without swapping out the
-                            // stable shell thumbnail in the Info panel.
-                            self.prewarm_video_preview(row.file.path.clone(), window, cx);
-                            panel.child(
-                                div()
-                                    .h(px(210.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(file_image(&row, 200., &self.atlas, &self.cache, true)),
-                            )
                         } else {
-                            self.cancel_video_prewarm();
-                            panel.child(
-                                div()
-                                    .h(px(210.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(file_image(&row, 200., &self.atlas, &self.cache, true)),
-                            )
+                            if row.file.kind & 3 == seek_engine::walk::KIND_FILE
+                                && crate::video_edit::is_video(&row.file.path)
+                            {
+                                // Pre-decode metadata, Frame 0, and filmstrip silently in the
+                                // background for instant Quick Look without swapping out the
+                                // stable shell thumbnail in the Info panel.
+                                self.prewarm_video_preview(row.file.path.clone(), window, cx);
+                            } else {
+                                self.cancel_video_prewarm();
+                            }
+                            panel.child(self.info_picture(&row, p))
                         }
                     },
                 )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(row.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(format!(
-                            "{} · {}",
-                            row.kind,
-                            folder_total.map_or(row.size.clone(), crate::backend::size_text)
-                        )),
-                )
+                .child(self.info_title(&row, folder_total, p, cx))
                 .when(self.content_mode && row.snippet.is_some(), |panel| {
                     let mut matches = div().flex().flex_col().gap_2().pt_3().child(
                         div()
@@ -3524,122 +3656,9 @@ impl Seek {
                         );
                     }
                     panel.child(matches)
-                })
-                .child(
-                    div()
-                        .pt_3()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Details"),
-                );
-            for (label, value) in [
-                (
-                    "Size",
-                    details.as_ref().map(|data| {
-                        data.bytes
-                            .or(folder_total)
-                            .map(|bytes| format!("{bytes} bytes"))
-                            .unwrap_or_else(|| {
-                                if row.file.kind & 3 == seek_engine::walk::KIND_DIR {
-                                    "Counting...".into()
-                                } else {
-                                    "Unavailable".into()
-                                }
-                            })
-                    }),
-                ),
-                (
-                    "Size on disk",
-                    details.as_ref().map(|data| {
-                        data.size_on_disk
-                            .map(|bytes| format!("{bytes} bytes"))
-                            .unwrap_or_else(|| {
-                                if row.file.kind & 3 == seek_engine::walk::KIND_DIR {
-                                    "Not counted for folders".into()
-                                } else {
-                                    "Unavailable".into()
-                                }
-                            })
-                    }),
-                ),
-            ] {
-                panel = panel.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .child(div().text_color(p.muted).child(label))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_right()
-                                .child(value.unwrap_or_else(|| "Loading...".into())),
-                        ),
-                );
-            }
-            panel = panel.child(
-                div()
-                    .pt_3()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Dates"),
-            );
-            for (label, value) in [
-                ("Created", details.as_ref().map(|d| d.created.clone())),
-                ("Modified", details.as_ref().map(|d| d.modified.clone())),
-                ("Last opened", details.as_ref().map(|d| d.opened.clone())),
-            ] {
-                panel = panel.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .child(div().text_color(p.muted).child(label))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_right()
-                                .child(value.unwrap_or_else(|| "Loading…".into())),
-                        ),
-                );
-            }
-            panel = panel
-                .child(
-                    div()
-                        .pt_3()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Storage"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(p.muted)
-                        .child(row.file.path.display().to_string()),
-                );
-            if row.file.kind & 3 == seek_engine::walk::KIND_DIR {
-                panel = panel.child(self.inspector_totals(p, cx));
-            }
+                });
+            panel = panel.child(self.info_facts(&row, details.as_deref(), folder_total, p, cx));
             if let Some(d) = details {
-                panel = panel
-                    .child(div().text_size(px(11.)).child(format!(
-                        "Volume: {}",
-                        d.volume.unwrap_or_else(|| "Unavailable".into())
-                    )))
-                    .child(div().text_size(px(11.)).child(format!(
-                        "Owner: {}",
-                        d.owner.unwrap_or_else(|| "Unavailable".into())
-                    )));
-                if let Some(attributes) = d.attributes {
-                    panel = panel.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .child(format!("Attributes: {attributes}")),
-                    );
-                }
                 if let Some(text) = d.text
                     && !super::text_reader::text_file(&row)
                 {
@@ -3677,25 +3696,13 @@ impl Seek {
                     .child(div().text_xs().child("Ctrl+I toggles this panel")),
             );
         }
-        if let Some(tools) = self.image_tools_menu(p, cx) {
-            panel = panel.child(div().pt_3().mt_2().border_t_1().border_color(p.line).child(tools));
-        }
         // The file actions stay on the panel's bottom edge whatever is above
         // them: a short archive's details or a long text preview scrolling.
         let mut action_row = None;
-        if !selection.is_empty() {
-            // One row of icon actions; Open is a click away on the row itself.
+        if !multi && self.selected(cx).is_some() {
+            // One tray of icon actions; Open is a click away on the row itself.
             use super::daily::Action;
-            let mut actions = div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .mx_4()
-                .pt_3()
-                .pb_4()
-                .border_t_1()
-                .border_color(p.line);
+            let mut actions = super::inspector_view::tray(p);
             for (id, icon, label, action) in [
                 (
                     "inspector-quick-look",
@@ -3736,21 +3743,15 @@ impl Seek {
                 ("inspector-share", "icons/share.svg", "Share", Action::Share),
             ] {
                 actions = actions.child(
-                    Button::new(id)
-                        .ghost()
-                        .h(crate::tokens::BUTTON_HEIGHT)
-                        .w(crate::tokens::BUTTON_HEIGHT)
-                        .p_0()
-                        .rounded(crate::tokens::RADIUS_CONTROL)
-                        .accessibility_label(label)
-                        .tooltip(label)
-                        .child(Icon::empty().path(icon).size(px(15.)).text_color(p.muted))
+                    super::inspector_view::tray_button(id, icon, label, p)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.file_action(action, None, window, cx);
                         })),
                 );
             }
-            action_row = Some(actions);
+            action_row = Some(actions.into_any_element());
+        } else if multi {
+            action_row = Some(self.selection_actions(p, cx));
         }
         let view = div()
             .relative()
@@ -3762,7 +3763,6 @@ impl Seek {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .bg(p.chrome)
                     .border_l_1()
                     .border_color(p.line)
                     .child(panel)
@@ -3796,7 +3796,8 @@ impl Render for Seek {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _profile = crate::metrics::span("shell_render");
         crate::tokens::set_scale(window.scale_factor());
-        let page = self.storage_page.is_some() || self.worktrees_page.is_some();
+        self.file_drag &= cx.has_active_drag();
+        let page = self.on_page();
         // Retired images leave the GPU atlas one full refresh later. The file
         // lists are cached views: an unchanged list replays last frame's
         // drawing, which names atlas tiles. Freeing a tile at once let the
@@ -3869,6 +3870,8 @@ impl Render for Seek {
             self.storage_view(p, cx)
         } else if self.worktrees_page.is_some() {
             self.worktrees_view(p, cx)
+        } else if self.this_pc.is_some() {
+            self.this_pc_view(p, cx)
         } else {
             // Fill the results viewport rather than leaving a fixed-width table at its left.
             // Only recalculate when the viewport or column set changes, preserving manual resizing.
@@ -3985,11 +3988,14 @@ impl Render for Seek {
                     }
                     continue;
                 }
-                let target = path.clone();
+                // A drive alone ("C:") means the current folder on it.
+                let target = if i == 0 { path.join("\\") } else { path.clone() };
                 // Too long for the bar: folders give way first, each ending
                 // in an ellipsis, then the item's own name; nothing is cut
                 // off at the edge.
                 let item = i == last;
+                let is_file = item
+                    && selected.as_ref().is_some_and(|r| r.file.kind & 3 != seek_engine::walk::KIND_DIR);
                 // A separator goes between crumbs, never before the first.
                 let leading = shown > 1 || (hidden > 0 && !keep_drive);
                 breadcrumb = breadcrumb
@@ -4030,12 +4036,21 @@ impl Render for Seek {
                                     .line_height(px(14.))
                                     .child(component.as_os_str().to_string_lossy().into_owned()),
                             )
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.backend.open(target.clone(), true);
+                            .hover(move |d| d.text_color(p.text))
+                            // Goes there in Seek; a selected file is shown in
+                            // its folder.
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if is_file {
+                                    this.show_in_folder(target.clone(), window, cx);
+                                } else {
+                                    this.scope_to(Some(target.clone()), window, cx);
+                                }
                             })),
                     );
             }
         }
+        // With the panel closed, the count of several files opens their actions.
+        let menu_for_selection = selected_count > 1 && !self.panel && !matches!(self.view, View::Gallery | View::Columns);
         let status = div()
             .h(px(30.))
             .flex_shrink_0()
@@ -4046,13 +4061,17 @@ impl Render for Seek {
             .text_size(px(11.))
             .text_color(p.muted)
             .child(format!(
-                "{count} items, {selected_count} selected{}",
+                "{} item{}{}{}",
+                thousands(count),
+                if count == 1 { "" } else { "s" },
+                if menu_for_selection || selected_count == 0 { String::new() } else { format!(", {} selected", thousands(selected_count)) },
                 if self.all_total.is_none() && !self.content_mode && count == 200 && (self.largest.is_some() || self.scope.is_none() || !self.input.read(cx).value().trim().is_empty()) {
                     " · showing top 200"
                 } else {
                     ""
                 }
             ))
+            .when(menu_for_selection, |bar| bar.child(self.selection_menu(selected_count, p, cx)))
             .children({
                 // The branch, and how many changes the repository has.
                 let git = self.table.read(cx).delegate().git.clone();
@@ -4077,6 +4096,19 @@ impl Render for Seek {
             ))
             .when(self.largest.is_some(),|bar|bar.child(div().id("largest-rounding").child("≈ Indexed sizes").text_size(px(10.)).tooltip(|window,cx|gpui_component::tooltip::Tooltip::new("Files below 2 GB have exact indexed sizes. Larger files are rounded down by less than 2 MiB each. Folder totals sum those indexed sizes; they are logical sizes, not allocated disk space.").build(window,cx))))
             .child(div().flex_1())
+            // What is left on this folder's drive, where there is room.
+            .children(
+                self.scope
+                    .as_ref()
+                    .filter(|_| !self.split_mode() && self.largest.is_none() && !self.content_mode)
+                    // Either may carry the long-path prefix.
+                    .and_then(|scope| {
+                        let plain = |path: &std::path::Path| path.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+                        let scope = plain(scope);
+                        self.places.capacity.iter().find(|(root, _)| scope.starts_with(&plain(root)))
+                    })
+                    .map(|(_, disk)| div().flex_shrink_0().child(format!("{} free", super::storage_view::human(disk.free)))),
+            )
             .child(
                 div()
                     .max_w(px(if self.split_mode() && !self.zoomed { 110. } else { 210. }))
@@ -4233,8 +4265,6 @@ impl Render for Seek {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .rounded_b(crate::tokens::RADIUS_CARD - px(1.))
-                    .bg(p.chrome)
                     .border_t_1()
                     .border_color(p.line)
                     .child(breadcrumb.flex_1().min_w_0())
@@ -4290,7 +4320,6 @@ impl Render for Seek {
         }
         div()
             .flex_1()
-            .bg(p.pane)
             .min_w_0()
             .min_h_0()
             .h_full()
@@ -4302,13 +4331,14 @@ impl Render for Seek {
                 let names=paths.iter().filter_map(|p|p.file_name()).map(|n|n.to_string_lossy()).collect::<Vec<_>>();
                 let locations=if names.len()<=2 {names.join(" and ")} else {format!("{} locations",names.len())};
                 let detail=self.message.clone().unwrap_or_else(||"Type to search contents".into());
+                let over=self.message.is_none() || crate::content::ended(&detail);
                 let tooltip=format!("{}\n4 MiB per file, 8 MiB expanded document text, Newest files first; continues until finished, cancelled or edited. Protected files, links, cloud-only files and unsupported types are skipped. Press F5 to rescan. Skipped and unreadable files are counted; PDF extraction is limited to 1 second per file.",paths.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>().join("; "));
                 d.child(div().id("content-status").role(Role::Group).aria_label(detail.clone()).flex_shrink_0().h(px(30.)).px_3().flex().items_center().gap_3().text_size(px(11.)).text_color(p.muted)
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window,cx))
                     .child(div().flex_1().min_w_0().truncate().child(if locations.is_empty(){"No content locations".into()}else{format!("Search in {locations}")}))
                     .child(div().min_w_0().truncate().child(detail))
-                    .when(!self.content_failures.is_empty(), |d| d.child(Button::new("content-unreadable-files").accessibility_label(format!("Unreadable files ({})",self.content_failures.len())).child(button_text(format!("Unreadable files ({})",self.content_failures.len()))).small().on_click(cx.listener(|this,_,window,cx|this.show_content_failures(window,cx)))))
-                    .child(Button::new("cancel-content").accessibility_label("Cancel").child(button_text("Cancel")).small().on_click(cx.listener(|this,_,_,cx| {this.pending_tab_restore=None;let cancel_generation=this.backend.generation.fetch_add(1,Ordering::Relaxed)+1;let _=this.backend.tx.send(Command::CancelContent(cancel_generation));this.message=Some("Cancelling content search...".into());cx.notify();}))))
+                    .when(!self.content_failures.is_empty(), |d| d.child(crate::liquid::button(Button::new("content-unreadable-files"), crate::liquid::Pane::Plain, p, cx).accessibility_label(format!("Unreadable files ({})",self.content_failures.len())).child(button_text(format!("Unreadable files ({})",self.content_failures.len()))).small().on_click(cx.listener(|this,_,window,cx|this.show_content_failures(window,cx)))))
+                    .when(!over, |d| d.child(crate::liquid::button(Button::new("cancel-content"), crate::liquid::Pane::Plain, p, cx).accessibility_label("Cancel").child(button_text("Cancel")).small().on_click(cx.listener(|this,_,_,cx| {this.pending_tab_restore=None;let cancel_generation=this.backend.generation.fetch_add(1,Ordering::Relaxed)+1;let _=this.backend.tx.send(Command::CancelContent(cancel_generation));this.message=Some("Cancelling content search...".into());cx.notify();})))))
             })
             .child(results)
             .into_any_element()
@@ -4323,13 +4353,13 @@ impl Render for Seek {
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .w(px(if self.sidebar { 220. } else { 0. }))
+            .w(px(if self.sidebar { SIDEBAR } else { 0. }))
             .child(self.sidebar_view(p, cx));
         let sidebar = if self.sidebar_motion == 0 || !self.motion_enabled {
             sidebar.into_any_element()
         } else {
             let from = self.sidebar_from;
-            let to = if self.sidebar { 220. } else { 0. };
+            let to = if self.sidebar { SIDEBAR } else { 0. };
             let width = self.sidebar_width.clone();
             sidebar
                 .with_animation(
@@ -4374,7 +4404,26 @@ impl Render for Seek {
                 .into_any_element(),
             None => main,
         };
-        body = body.child(sidebar).child(main);
+        // Split panes are cards of their own; anything else is one card.
+        let apart = split && !self.on_page();
+        let gap = px(crate::liquid::CARD_GAP);
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pb(gap)
+            .pr(gap)
+            .when(!self.sidebar, |d| d.pl(gap))
+            .bg(p.chrome)
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .overflow_hidden()
+                    .when(!apart, |d| crate::liquid::card(d, p))
+                    .child(main),
+            );
+        body = body.child(div().h_full().flex_shrink_0().bg(p.chrome).child(sidebar)).child(main);
         let glass_layers = self.glass_layers(p, cx);
         let mut view =
             div()
@@ -4388,6 +4437,7 @@ impl Render for Seek {
                 .font_family(crate::tokens::FONT_UI)
                 .text_size(px(13.))
                 .text_color(p.text)
+                .capture_action(cx.listener(|this, _: &ReopenTab, window, cx| this.reopen_tab(window, cx)))
                 .capture_action(cx.listener(|this, _: &NewTab, window, cx| {
                     if this.tabs_available(window,cx) { this.new_tab(None,window,cx); } cx.stop_propagation();
                 }))
@@ -4484,7 +4534,9 @@ impl Render for Seek {
                     let folder = this.scope.clone();
                     this.drop_external(paths, folder, window, cx)
                 }))
+                .on_drag_move(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.note_file_drag(cx)))
                 .on_drag_move(cx.listener(|this, event: &DragMoveEvent<super::daily::FilesDrag>, window, cx| {
+                    this.note_file_drag(cx);
                     let position = event.event.position;
                     let size = window.viewport_size();
                     if position.x >= px(0.) && position.y >= px(0.) && position.x < size.width && position.y < size.height {
@@ -4636,9 +4688,6 @@ impl Render for Seek {
                         .px_4()
                         .gap_3()
                         .window_control_area(WindowControlArea::Drag)
-                        .bg(p.sheet)
-                        .border_b_1()
-                        .border_color(p.line)
                         .child(div().flex_1().text_color(p.muted).child("Seek / Settings"))
                         .child(window_controls(p, window)),
                 )
@@ -4659,6 +4708,16 @@ impl Render for Seek {
         };
         let view = if self.image_job.is_some() {
             view.child(self.image_tool_view(p, cx))
+        } else {
+            view
+        };
+        let view = if self.pdf_job.is_some() {
+            view.child(self.pdf_tool_view(p, cx))
+        } else {
+            view
+        };
+        let view = if self.ask.is_some() {
+            view.child(self.ask_view(p, window, cx))
         } else {
             view
         };

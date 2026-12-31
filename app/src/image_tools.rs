@@ -144,7 +144,7 @@ fn dimensions(path: &Path) -> Result<(u32, u32), String> {
     image::image_dimensions(path).map_err(|_| "This picture can't be read".to_string())
 }
 
-fn decode(path: &Path) -> Result<DynamicImage, String> {
+pub(crate) fn decode(path: &Path) -> Result<DynamicImage, String> {
     let (width, height) = dimensions(path)?;
     if width > MAX_SIDE || height > MAX_SIDE || width as u64 * height as u64 > MAX_PIXELS {
         return Err("This picture is too large to edit here".into());

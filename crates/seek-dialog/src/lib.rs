@@ -56,7 +56,7 @@ mod com {
     use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_POINTER, ERROR_CANCELLED, HWND, S_FALSE, S_OK};
     use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IClassFactory, IClassFactory_Impl};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
     use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyDescriptionList, IPropertyStore};
     use windows::Win32::UI::Shell::*;
@@ -446,7 +446,8 @@ mod com {
                 let front = unsafe { GetForegroundWindow() } == owner;
                 crate::log(&format!("show: {:?}, owner {:?} of process {pid}, owner in front: {front}", req.mode, owner.0));
             }
-            if has_owner {
+            let was_enabled = has_owner && unsafe { IsWindowEnabled(owner).as_bool() };
+            if was_enabled {
                 unsafe {
                     let _ = EnableWindow(owner, false);
                 }
@@ -470,9 +471,13 @@ mod com {
             let answer = tests::CANNED.with(|c| c.borrow_mut().take());
             #[cfg(not(test))]
             let answer = crate::ipc::pick(&req, owner);
-            if has_owner {
+            if was_enabled {
                 unsafe {
                     let _ = EnableWindow(owner, true);
+                }
+            }
+            if has_owner {
+                unsafe {
                     let _ = SetForegroundWindow(owner);
                 }
             }
@@ -1067,15 +1072,16 @@ mod com {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// rustyfiles issue 977: the shell's own processes are left to Windows' dialog, whatever the case of the name; other apps are not.
+        /// rustyfiles issue 977: the shell's own processes (and OpenWith.exe) are left to Windows' dialog, whatever the case of the name; other apps are not.
         #[test]
         fn the_shell_gets_windows_own_class() {
-            for exe in ["explorer.exe", "EXPLORER.EXE", "sihost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe"] {
+            for exe in ["explorer.exe", "EXPLORER.EXE", "sihost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "OpenWith.exe", "OPENWITH.EXE"] {
                 assert!(is_shell(exe), "{exe}");
             }
             for exe in ["notepad.exe", "chrome.exe", "WhatsApp.Root.exe", "seek.exe", "explorer.exe.bak", ""] {
                 assert!(!is_shell(exe), "{exe}");
             }
+            assert!(UNTOUCHED.iter().any(|a| a.eq_ignore_ascii_case("seek.exe")));
         }
 
         /// rustyfiles issue 625: with a DLP agent's hook module in the app, the app gets Windows' class factory itself.
@@ -1357,7 +1363,9 @@ mod com {
     ///   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
     ///   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
     ///   keeps Windows' dialog.
-    const UNTOUCHED: [&str; 3] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe"];
+    /// * seek.exe: Seek itself must never wrap its own process (a shell
+    ///   extension opening a dialog inside Seek would deadlock on Seek's own window).
+    const UNTOUCHED: [&str; 4] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "seek.exe"];
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
@@ -1369,7 +1377,9 @@ mod com {
     /// dialog registered, explorer.exe and sihost.exe crashed again and again on one PC from 1.0.7 on, which took down the Start menu, the
     /// taskbar and packaged apps; with only the dialog turned off they ran normally (rustyfiles issue 977). The shell has no Open / Save dialog a
     /// user would want Seek in, so it is never wrapped there.
-    const SHELL: [&str; 12] = [
+    /// OpenWith.exe ("Choose an app on your PC") is also Windows' own shell picker: when launched from Seek's "Open with…",
+    /// wrapping it sends the pick back into Seek while Seek's window is disabled by the modal OpenWith dialog, causing a deadlock.
+    const SHELL: [&str; 13] = [
         "explorer.exe",
         "sihost.exe",
         "ShellExperienceHost.exe",
@@ -1382,6 +1392,7 @@ mod com {
         "RuntimeBroker.exe",
         "LockApp.exe",
         "taskhostw.exe",
+        "OpenWith.exe",
     ];
 
     fn is_shell(exe: &str) -> bool {

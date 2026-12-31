@@ -473,7 +473,7 @@ impl Engine {
     /// Explicit user-requested reconciliation; never a polling timer.
     pub fn rebuild(&self) {
         for root in &self.shared.roots {
-            let _ = self.control.tx.send(Change::Overflow(root.clone()));
+            let _ = self.control.tx.send(Change::Rebuild(root.clone()));
         }
     }
     pub fn refresh_parent(&self, path: &Path) {
@@ -666,10 +666,10 @@ fn run(
         .iter()
         .map(|p| crate::paths::internal(p))
         .collect();
-    let mut watchers = Vec::new();
+    let mut watchers: Vec<(Vec<u8>, Watch)> = Vec::new();
     for root in &root_bytes {
         match Watch::start(root.clone(), tx.clone()) {
-            Ok(watch) => watchers.push(watch),
+            Ok(watch) => watchers.push((root.clone(), watch)),
             Err(e) => {
                 walk::DENIED
                     .lock()
@@ -808,6 +808,9 @@ fn run(
             dirs
         };
         for path in dirs {
+            if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
             relist(shared, &path, false);
         }
     } else if !cached || helper_initial {
@@ -820,6 +823,31 @@ fn run(
         )
         .map_err(|e| e.to_string())?;
     }
+    // Drop duplicate ReadDirectoryChangesW watchers for drives actively tailed
+    // by seek-helper's USN journal: keeping both caused every write to be
+    // relisted twice and 64 KiB watcher buffer overflows to trigger full-drive
+    // recursive walks (high CPU and RAM spikes). Watchers stay active for any
+    // non-USN root and are re-armed automatically if the helper disconnects.
+    let mut helper_drives: Vec<u8> = if helper_initial && helper.is_some() {
+        let covered: Vec<u8> = shared
+            .journal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| {
+                s.cursors
+                    .iter()
+                    .map(|c| c.drive.to_ascii_uppercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        watchers.retain(|(root, _)| {
+            root_drive(root).is_none_or(|drive| !covered.contains(&drive))
+        });
+        covered
+    } else {
+        Vec::new()
+    };
     let mut catch_up_started = Some(started);
     let mut reconciliation = 0u64;
     let _ = tx.send(Change::Reconciled(reconciliation));
@@ -870,18 +898,71 @@ fn run(
                 let mut failed = None;
                 let mut reconciled = false;
                 if let Some(session) = helper.as_mut() {
+                    let mut pending_paths = std::collections::BTreeSet::new();
+                    let mut pending_cursors: Vec<crate::ntfs::Cursor> = Vec::new();
+                    let mut pending_dirs = 0usize;
+                    let mut pending_batches = 0usize;
+                    let flush_changes = |pending_paths: &mut std::collections::BTreeSet<Vec<u8>>,
+                                         pending_cursors: &mut Vec<crate::ntfs::Cursor>,
+                                         pending_dirs: &mut usize,
+                                         pending_batches: &mut usize| {
+                        if *pending_dirs == 0
+                            && *pending_batches == 0
+                            && pending_paths.is_empty()
+                            && pending_cursors.is_empty()
+                        {
+                            return;
+                        }
+                        helper_sync::apply_coalesced(
+                            shared,
+                            &root_bytes,
+                            std::mem::take(pending_paths),
+                            std::mem::take(pending_cursors),
+                            std::mem::take(pending_dirs),
+                            std::mem::take(pending_batches),
+                        );
+                    };
                     for turn in 0..64 {
                         let Some(response) = session.try_recv() else {
                             break;
                         };
-                        if matches!(response, crate::helper::Response::Overflow { .. }) {
-                            reconciliation = reconciliation.wrapping_add(1);
-                            reconciled = true;
-                            catch_up_started.get_or_insert_with(Instant::now);
-                        }
-                        if let Err(error) = helper_sync::apply(shared, &root_bytes, response) {
-                            failed = Some(error);
-                            break;
+                        match response {
+                            crate::helper::Response::Changes {
+                                paths,
+                                cursor,
+                                commit,
+                            } => {
+                                pending_dirs += paths.len();
+                                pending_batches += usize::from(commit);
+                                pending_paths.extend(paths);
+                                if commit {
+                                    if let Some(old) = pending_cursors
+                                        .iter_mut()
+                                        .find(|c| c.drive == cursor.drive)
+                                    {
+                                        *old = cursor;
+                                    } else {
+                                        pending_cursors.push(cursor);
+                                    }
+                                }
+                            }
+                            other => {
+                                flush_changes(
+                                    &mut pending_paths,
+                                    &mut pending_cursors,
+                                    &mut pending_dirs,
+                                    &mut pending_batches,
+                                );
+                                if matches!(other, crate::helper::Response::Overflow { .. }) {
+                                    reconciliation = reconciliation.wrapping_add(1);
+                                    reconciled = true;
+                                    catch_up_started.get_or_insert_with(Instant::now);
+                                }
+                                if let Err(error) = helper_sync::apply(shared, &root_bytes, other) {
+                                    failed = Some(error);
+                                    break;
+                                }
+                            }
                         }
                         if turn == 63 {
                             // Continuous journal traffic must not starve the
@@ -889,6 +970,12 @@ fn run(
                             let _ = tx.send(Change::HelperAvailable);
                         }
                     }
+                    flush_changes(
+                        &mut pending_paths,
+                        &mut pending_cursors,
+                        &mut pending_dirs,
+                        &mut pending_batches,
+                    );
                 }
                 if let Some(error) = failed {
                     // Cancelling the pipe during intentional shutdown is not
@@ -897,7 +984,21 @@ fn run(
                         break;
                     }
                     helper = None;
+                    helper_drives.clear();
                     *shared.journal.lock().unwrap() = None;
+                    for root in &root_bytes {
+                        if !watchers.iter().any(|(r, _)| r == root) {
+                            match Watch::start(root.clone(), tx.clone()) {
+                                Ok(watch) => watchers.push((root.clone(), watch)),
+                                Err(e) => {
+                                    walk::DENIED
+                                        .lock()
+                                        .unwrap()
+                                        .insert(root.clone(), e.raw_os_error().unwrap_or(0) as u32);
+                                }
+                            }
+                        }
+                    }
                     catch_up_started.get_or_insert_with(Instant::now);
                     {
                         let mut status = shared.status.lock().unwrap();
@@ -927,16 +1028,31 @@ fn run(
             Change::Opened(path) => {
                 record_open(shared, &options.dir, path)?;
             }
+            Change::Rebuild(root) => {
+                reconciliation = reconciliation.wrapping_add(1);
+                catch_up_started.get_or_insert_with(Instant::now);
+                shared.status.lock().unwrap().catching_up = true;
+                shared.announce();
+                relist(shared, &root, true);
+                let _ = tx.send(Change::Reconciled(reconciliation));
+            }
             change @ (Change::Directories(_) | Change::Overflow(_)) => {
                 let batch = changes::collect(change, &rx);
                 pending = batch.pending;
-                if batch.paths.iter().any(|(_, recursive)| *recursive) {
+                let paths: Vec<_> = batch
+                    .paths
+                    .into_iter()
+                    .filter(|(path, _)| {
+                        root_drive(path).is_none_or(|drive| !helper_drives.contains(&drive))
+                    })
+                    .collect();
+                if paths.iter().any(|(_, recursive)| *recursive) {
                     reconciliation = reconciliation.wrapping_add(1);
                     catch_up_started.get_or_insert_with(Instant::now);
                     shared.status.lock().unwrap().catching_up = true;
                     shared.announce();
                 }
-                for (path, recursive) in batch.paths {
+                for (path, recursive) in paths {
                     relist(shared, &path, recursive);
                 }
                 if catch_up_started.is_some() {
@@ -954,6 +1070,11 @@ fn run(
     }
     drop(watchers);
     Ok(())
+}
+
+fn root_drive(path: &[u8]) -> Option<u8> {
+    (path.len() >= 3 && path[0] == b'/' && path[1].is_ascii_alphabetic() && path[2] == b':')
+        .then(|| path[1].to_ascii_uppercase())
 }
 
 fn record_open(shared: &Shared, dir: &Path, path: Vec<u8>) -> Result<(), String> {
@@ -975,8 +1096,14 @@ fn relist(shared: &Shared, path: &[u8], recursive: bool) {
     let began = Instant::now();
     let (fetched, snapshot) = {
         let live = shared.live.read().unwrap();
-        let live = live.as_ref().unwrap();
+        let Some(live) = live.as_ref() else {
+            return;
+        };
         let fetched = live.fetch(path, recursive);
+        if live.is_unchanged(&fetched) {
+            shared.status.lock().unwrap().progress.read_ms += began.elapsed().as_secs_f64() * 1000.;
+            return;
+        }
         let snapshot = live.bulk_update(&fetched).then(|| live.fork_for_update());
         (fetched, snapshot)
     };
@@ -1001,13 +1128,9 @@ fn relist(shared: &Shared, path: &[u8], recursive: bool) {
         shared.status.lock().unwrap().progress.apply_ms += began.elapsed().as_secs_f64() * 1000.;
         return;
     }
-    shared
-        .live
-        .write()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .apply(fetched);
+    if let Some(live) = shared.live.write().unwrap().as_mut() {
+        live.apply(fetched);
+    }
     shared.status.lock().unwrap().progress.apply_ms += began.elapsed().as_secs_f64() * 1000.;
 }
 fn save(shared: &Shared, dir: &Path) -> Result<(), String> {
@@ -1043,7 +1166,15 @@ fn save_inner(shared: &Shared, dir: &Path, reload: bool) -> Result<(), String> {
     if !reload && shared.closing.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    let listings = shared.live.read().unwrap().as_ref().unwrap().to_listings();
+    let Some(listings) = shared
+        .live
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(Live::to_listings)
+    else {
+        return Ok(());
+    };
     if !reload && shared.closing.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
@@ -1067,6 +1198,12 @@ fn save_inner(shared: &Shared, dir: &Path, reload: bool) -> Result<(), String> {
         .as_ref()
         .and_then(|s| s.cursors.first())
         .map_or(0, |c| c.next_usn as u64);
+    // During shutdown, release the previous mmap/overlay before allocating the
+    // new Index so closing does not spike RAM by holding both snapshots at once.
+    if !reload {
+        let previous = shared.live.write().unwrap().take();
+        drop(previous);
+    }
     let index = Index::build(
         listings,
         event_id,
@@ -1076,30 +1213,34 @@ fn save_inner(shared: &Shared, dir: &Path, reload: bool) -> Result<(), String> {
     if !reload && shared.closing.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    // File-backed mappings are immutable snapshots; replacement is done after dropping the old map.
-    shared.install(index);
-    let path = dir.join("index.bin");
-    shared
-        .live
-        .read()
-        .unwrap()
+    let state_bytes = state
         .as_ref()
-        .unwrap()
-        .base
-        .save_with_state(
-            &path,
-            state
-                .as_ref()
-                .map(serde_json::to_vec)
-                .transpose()
-                .map_err(|e| e.to_string())?
-                .as_deref(),
-        )
+        .map(serde_json::to_vec)
+        .transpose()
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::write(dir.join("ranking.applied"), ranking_fingerprint());
+    let path = dir.join("index.bin");
     if reload {
+        // File-backed mappings are immutable snapshots; replacement is done after dropping the old map.
+        shared.install(index);
+        shared
+            .live
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .base
+            .save_with_state(&path, state_bytes.as_deref())
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::write(dir.join("ranking.applied"), ranking_fingerprint());
         let mapped = Index::load(&path).ok_or("Saved index failed validation")?;
         shared.install(mapped);
+    } else {
+        // Shutdown path: write directly without prefaulting the new snapshot back into RAM.
+        index
+            .save_with_state(&path, state_bytes.as_deref())
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::write(dir.join("ranking.applied"), ranking_fingerprint());
+        shared.install_fast(index);
     }
     shared.status.lock().unwrap().progress.save_ms += saving.elapsed().as_secs_f64() * 1000.;
     Ok(())

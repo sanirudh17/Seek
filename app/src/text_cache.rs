@@ -129,6 +129,8 @@ fn key(path: &Path, meta: &fs::Metadata, bytes: &[u8], pdf_version: &str) -> Key
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
         {
             pdf_version.into()
+        } else if crate::screenshot_text::reads(path) {
+            "screenshot-1".into()
         } else {
             "docx-1".into()
         },

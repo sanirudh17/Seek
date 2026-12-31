@@ -32,8 +32,11 @@ pub const TEXT_PAGE: Pixels = px(20.);
 
 /// Menu and picker rows.
 pub const MENU_ROW: Pixels = px(30.);
-/// Buttons in sheets and toolbars.
-pub const BUTTON_HEIGHT: Pixels = px(28.);
+/// Buttons in sheets and toolbars: 28 px, or the hair more that puts their
+/// words exactly in the middle at this scale.
+pub fn button_height() -> Pixels {
+    px(even_device_height(28.))
+}
 /// Text fields.
 pub const FIELD_HEIGHT: Pixels = px(32.);
 /// Padding inside floating surfaces.

@@ -42,7 +42,7 @@ impl Render for StepDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::ActiveTheme;
         div()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_3()
             .flex()
             .items_center()
@@ -393,7 +393,7 @@ impl Seek {
                 p,
                 cx,
             )
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .w(px(168.))
             .dropdown_menu(move |menu, window, _| {
                 let mut menu = super::daily::menu_style(menu, window);
@@ -495,6 +495,38 @@ impl Seek {
                             .child(small_label("At the start")),
                     )
                 }
+                Step::ChangeCase { case } => {
+                    let owner = cx.entity().downgrade();
+                    fields = fields.child(
+                        super::settings_view::choice_control(("step-case", row.id as usize), case.label(), p, cx)
+                            .h(button_height())
+                            .w(px(168.))
+                            .dropdown_menu(move |menu, window, _| {
+                                let mut menu = super::daily::menu_style(menu, window);
+                                for (choice, label) in crate::names::case::Case::ALL {
+                                    let owner = owner.clone();
+                                    menu = menu.item(PopupMenuItem::new(label).checked(choice == case).on_click(
+                                        move |_, _, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.advanced_edit(
+                                                    |a| {
+                                                        if let Some(row) = a.rows.get_mut(index) {
+                                                            row.step = Step::ChangeCase { case: choice };
+                                                        }
+                                                    },
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    )
+                }
+                Step::CleanUp => {
+                    fields = fields.child(small_label("Takes off (1), copy and final_v3. Dates become 2026-12-22."))
+                }
                 _ => {}
             }
             let drag = StepDrag {
@@ -579,14 +611,14 @@ impl Seek {
                                     })),
                             ),
                     )
-                    .when(!row.fields.is_empty() || matches!(row.step, Step::Replace { .. } | Step::Append { .. }), |d| {
+                    .when(!row.fields.is_empty() || matches!(row.step, Step::Replace { .. } | Step::Append { .. } | Step::ChangeCase { .. } | Step::CleanUp), |d| {
                         d.child(fields)
                     }),
             );
         }
         let add_owner = cx.entity().downgrade();
         let add = super::settings_view::control("add-step", "", p, cx)
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .disabled(advanced.rows.len() >= STEP_LIMIT)
             .child(
                 div()
@@ -610,7 +642,7 @@ impl Seek {
         // Variables: the picker adds to the field last typed in.
         let var_owner = cx.entity().downgrade();
         let variables = super::settings_view::control("rename-variables", "", p, cx)
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .child(
                 div()
                     .flex()
@@ -638,7 +670,7 @@ impl Seek {
             });
         let option = |id: &'static str, label: &'static str, on: bool, flip: fn(&mut Options)| {
             div()
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .flex()
                 .items_center()
                 .gap_2()
@@ -702,15 +734,18 @@ impl Seek {
                     ),
             );
         // Presets.
+        let ready = crate::rename_steps::ready_made();
         let presets = self.preferences.rename_presets.clone();
         let load_owner = cx.entity().downgrade();
-        let load = super::settings_view::choice_control("load-preset", "Load preset", p, cx)
-            .h(px(28.))
+        let load = super::settings_view::choice_control("load-preset", "Presets", p, cx)
+            .h(crate::tokens::button_height())
             .w(px(140.))
-            .disabled(presets.is_empty())
             .dropdown_menu(move |menu, window, _| {
                 let mut menu = super::daily::menu_style(menu, window);
-                for preset in &presets {
+                for (position, preset) in ready.iter().chain(&presets).enumerate() {
+                    if position == ready.len() {
+                        menu = menu.separator();
+                    }
                     let owner = load_owner.clone();
                     let chosen = preset.clone();
                     menu = menu.item(PopupMenuItem::new(preset.name.clone()).on_click(
@@ -727,16 +762,16 @@ impl Seek {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().flex_1().child(Input::new(&advanced.preset_name).h(px(28.))))
+                .child(div().flex_1().child(Input::new(&advanced.preset_name).h(crate::tokens::button_height())))
                 .child(
                     super::settings_view::control("confirm-preset", "Save", p, cx)
-                        .h(px(28.))
+                        .h(crate::tokens::button_height())
                         .on_click(cx.listener(|this, _, window, cx| this.save_preset(window, cx))),
                 )
                 .into_any_element()
         } else {
             super::settings_view::control("save-preset", "Save preset", p, cx)
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .on_click(cx.listener(|this, _, window, cx| {
                     let name = this.advanced_mut().map(|a| a.preset_name.clone());
                     if let Some(a) = this.advanced_mut() {

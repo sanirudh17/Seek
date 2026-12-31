@@ -155,6 +155,130 @@ impl Live {
         }
     }
 
+    /// Whether `apply(f)` would be a complete no-op. Checked under the read
+    /// lock so unchanged folders during startup/USN relists skip overlay
+    /// cloning (`fork_for_update`) and write-lock acquisition entirely.
+    pub(crate) fn is_unchanged(&self, f: &Fetched) -> bool {
+        if f.blocked {
+            return true;
+        }
+        if f.recursive || !f.scans.is_empty() {
+            return false;
+        }
+        let Some(listing) = &f.listing else {
+            return f.attrs.is_some();
+        };
+        if let Some(attrs) = f.attrs {
+            if let Some(entry) = self.base_alive(&f.path) {
+                if self.base.kind()[entry as usize] & 3 == KIND_DIR {
+                    let (cur_kind, _, cur_mtime) = self.attributes(entry as usize);
+                    if (cur_kind, cur_mtime) != (attrs.kind, attrs.mtime) {
+                        return false;
+                    }
+                }
+            } else if let Some(old) = self.over.get(&f.path)
+                && (old.kind, old.size, old.mtime) != (attrs.kind, attrs.size, attrs.mtime)
+            {
+                return false;
+            }
+        }
+        // Fast zero-allocation path: directory lives in base with no overlay
+        // entries anywhere below it (true for almost every folder on startup).
+        let (lo, hi) = subtree_bounds(&f.path);
+        if self.over.range(lo..hi).next().is_none()
+            && let Some(d) = self.base_alive(&f.path).and_then(|e| self.base.dir_of(e))
+        {
+            let range = self.base.children(d);
+            let alive_count = range.clone().filter(|&c| !self.is_dead(c as u32)).count();
+            if alive_count != listing.ents.len() {
+                return false;
+            }
+            for r in &listing.ents {
+                let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
+                let (mut lo_i, mut hi_i) = (range.start, range.end);
+                while lo_i < hi_i {
+                    let mid = (lo_i + hi_i) / 2;
+                    if crate::paths::cmp_ci(self.base.name(mid), name).is_lt() {
+                        lo_i = mid + 1;
+                    } else {
+                        hi_i = mid;
+                    }
+                }
+                let mut matched = None;
+                let mut i = lo_i;
+                while i < range.end && crate::paths::cmp_ci(self.base.name(i), name).is_eq() {
+                    if !self.is_dead(i as u32) && self.base.name(i) == name {
+                        matched = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                let Some(c) = matched else {
+                    return false;
+                };
+                let was_kind = self.base.kind()[c];
+                if was_kind & 3 != r.kind & 3 {
+                    return false;
+                }
+                if r.kind & 3 == KIND_DIR {
+                    let (cur_kind, _, cur_mtime) = self.attributes(c);
+                    if (cur_kind, cur_mtime) != (r.kind, r.mtime) {
+                        return false;
+                    }
+                } else if was_kind != r.kind
+                    || self.base.size_raw()[c] != enc_size(r.size)
+                    || self.base.mtime()[c] != r.mtime
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // When overlay entries exist under `f.path`, still avoid cloning the
+        // entire overlay (`fork_for_update`) for large unchanged directories.
+        if listing.ents.len() <= 512 {
+            return false;
+        }
+        let mut cur = self.current_children(&f.path);
+        if cur.len() != listing.ents.len() {
+            return false;
+        }
+        for r in &listing.ents {
+            let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
+            match cur.remove(name) {
+                None => return false,
+                Some(Some(c)) => {
+                    let c = c as usize;
+                    let was_kind = self.base.kind()[c];
+                    if was_kind & 3 != r.kind & 3 {
+                        return false;
+                    }
+                    if r.kind & 3 == KIND_DIR {
+                        let (cur_kind, _, cur_mtime) = self.attributes(c);
+                        if (cur_kind, cur_mtime) != (r.kind, r.mtime) {
+                            return false;
+                        }
+                    } else if was_kind != r.kind
+                        || self.base.size_raw()[c] != enc_size(r.size)
+                        || self.base.mtime()[c] != r.mtime
+                    {
+                        return false;
+                    }
+                }
+                Some(None) => {
+                    let child = join(&f.path, name);
+                    let Some(old) = self.over.get(&child) else {
+                        return false;
+                    };
+                    if (old.kind, old.size, old.mtime) != (r.kind, r.size, r.mtime) {
+                        return false;
+                    }
+                }
+            }
+        }
+        cur.is_empty()
+    }
+
     pub(crate) fn bulk_update(&self, fetched: &Fetched) -> bool {
         let candidate = fetched.recursive
             || !fetched.scans.is_empty()
@@ -773,5 +897,48 @@ mod bulk_tests {
         });
         assert!(!live.bulk_update(&fetched(root)));
         assert!(live.bulk_update(&fetched(empty)));
+    }
+
+    #[test]
+    fn unchanged_directory_skips_write_lock_and_overlay_fork_but_detects_any_change() {
+        let mut listing = Listing {
+            id: 0,
+            names: vec![],
+            ents: vec![],
+        };
+        for i in 0..600 {
+            let name = format!("item-{i:04}.txt");
+            listing.ents.push(RawEnt {
+                name_off: listing.names.len() as u32,
+                name_len: name.len() as u16,
+                kind: walk::KIND_FILE,
+                size: 100 + i as u64,
+                mtime: 1_700_000_000 + i,
+                child: NONE,
+            });
+            listing.names.extend(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![listing.clone()], 0, 0, &[]));
+        let mk = |l: Listing| Fetched {
+            path: b"/".to_vec(),
+            recursive: false,
+            blocked: false,
+            attrs: Some(OEnt::new(b"/", KIND_DIR, 0, 0)),
+            listing: Some(l),
+            scans: HashMap::new(),
+        };
+        assert!(live.is_unchanged(&mk(listing.clone())));
+        // Any single file mtime change invalidates unchanged.
+        let mut changed_mtime = listing.clone();
+        changed_mtime.ents[10].mtime += 1;
+        assert!(!live.is_unchanged(&mk(changed_mtime)));
+        // Any single file size change invalidates unchanged.
+        let mut changed_size = listing.clone();
+        changed_size.ents[10].size += 1;
+        assert!(!live.is_unchanged(&mk(changed_size)));
+        // A removed entry invalidates unchanged.
+        let mut removed = listing.clone();
+        removed.ents.pop();
+        assert!(!live.is_unchanged(&mk(removed)));
     }
 }

@@ -1849,14 +1849,13 @@ impl Seek {
 
         let danger_bg = rgba(0xE11D4826);
         let danger_border = rgba(0xE11D4866);
-        let danger_text = rgb(0xFDA4AF);
 
         let pill = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .px(px(10.))
                 .rounded(crate::tokens::RADIUS_CONTROL)
                 .flex()
@@ -1866,7 +1865,7 @@ impl Seek {
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active { p.text } else { p.muted })
-                .when(active, |d| d.bg(p.accent.opacity(0.16)))
+                .when(active, |d| crate::liquid::lit(d.bg(p.accent.opacity(0.16)), p))
                 .hover(move |s| s.bg(p.accent.opacity(0.18)).text_color(p.text))
                 .child(super::interface::button_text(label))
         };
@@ -1876,25 +1875,16 @@ impl Seek {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(tip)
-                .size(px(30.))
-                .rounded(crate::tokens::RADIUS_CONTROL)
+                .h(super::interface::CAPSULE_TOOL)
+                .w(px(28.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .text_color(if active { p.text } else { p.muted })
-                .border_1()
-                .border_color(if active {
-                    p.accent.opacity(0.32)
-                } else {
-                    rgba(0).into()
-                })
-                .when(active, |d| d.bg(p.accent.opacity(0.16)))
-                .hover(move |s| {
-                    s.bg(p.accent.opacity(0.16))
-                        .border_color(p.accent.opacity(0.36))
-                        .text_color(p.text)
-                })
+                .when(active, |d| crate::liquid::on(d, p))
+                .hover(move |s| s.bg(p.accent.opacity(0.16)).text_color(p.text))
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                 })
@@ -1929,7 +1919,7 @@ impl Seek {
             let owner = cx.entity().downgrade();
             let save_menu_btn = Button::new("vid-save-options")
                 .ghost()
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .w(px(26.))
                 .px_0()
                 .rounded_r(crate::tokens::RADIUS_CONTROL)
@@ -1988,15 +1978,8 @@ impl Seek {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .px(px(8.))
-                                    .h(px(26.))
-                                    .rounded(crate::tokens::RADIUS_CONTROL)
-                                    .bg(p.pane)
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .flex()
-                                    .items_center()
+                                super::interface::tool_capsule(p)
+                                    .px(px(10.))
                                     .gap(px(6.))
                                     .child(
                                         Icon::empty()
@@ -2012,7 +1995,7 @@ impl Seek {
                                             .child(trim_badge),
                                     ),
                             )
-                            .child(
+                            .child(super::interface::tool_capsule(p).child(
                                 icon_btn(
                                     "vid-trim-in",
                                     "seek/video-trim-in.svg",
@@ -2081,8 +2064,8 @@ impl Seek {
                                     )
                                 },
                             )
-                            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(p.line))
-                            .child(
+                            )
+                            .child(super::interface::tool_capsule(p).child(
                                 icon_btn(
                                     "vid-crop",
                                     "seek/edit-crop.svg",
@@ -2174,7 +2157,7 @@ impl Seek {
                                         this.video_save_frame(window, cx);
                                     }))
                                 }),
-                            ),
+                            )),
                     )
                     .child(
                         div()
@@ -2185,11 +2168,9 @@ impl Seek {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .h(px(28.))
+                                    .h(px(32.))
                                     .rounded(crate::tokens::RADIUS_CONTROL)
-                                    .bg(p.accent.opacity(0.16))
-                                    .border_1()
-                                    .border_color(p.accent.opacity(0.45))
+                                    .map(|d| crate::liquid::dress(d, crate::liquid::Pane::Main, p))
                                     .when(!dirty || exporting, |d| d.opacity(0.5))
                                     .child(
                                         div()
@@ -2221,7 +2202,7 @@ impl Seek {
                                     .child(div().w(px(1.)).h(px(16.)).bg(p.accent.opacity(0.32)))
                                     .child(save_menu_btn),
                             )
-                            .child(
+                            .child(super::interface::tool_capsule(p).child(
                                 icon_btn("vid-done-edit", "icons/x.svg", "Finish editing", false)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(v) = this.video_edit.as_mut() {
@@ -2235,7 +2216,7 @@ impl Seek {
                                         }
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .into_any_element(),
             );
@@ -2355,20 +2336,15 @@ impl Seek {
                                     .id("vid-crop-apply")
                                     .role(Role::Button)
                                     .aria_label("Apply crop")
-                                    .h(px(28.))
+                                    .h(crate::tokens::button_height())
                                     .px(px(12.))
                                     .rounded(crate::tokens::RADIUS_CONTROL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(p.accent.opacity(0.22))
-                                    .border_1()
-                                    .border_color(p.accent.opacity(0.45))
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .hover(|s| s.bg(p.accent.opacity(0.32)))
+                                    .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Main, p))
                                     .child(super::interface::button_text("Apply crop"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(v) = this.video_edit.as_mut() {
@@ -2420,20 +2396,15 @@ impl Seek {
                                     .id("vid-confirm-discard")
                                     .role(Role::Button)
                                     .aria_label("Discard")
-                                    .h(px(28.))
+                                    .h(crate::tokens::button_height())
                                     .px(px(12.))
                                     .rounded(crate::tokens::RADIUS_CONTROL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_text)
-                                    .hover(|s| s.bg(rgba(0xE11D4840)))
+                                    .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Danger, p))
                                     .child(super::interface::button_text("Discard"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(v) = this.video_edit.as_mut() {
@@ -2493,20 +2464,15 @@ impl Seek {
                                     .id("vid-confirm-replace")
                                     .role(Role::Button)
                                     .aria_label("Replace Original")
-                                    .h(px(28.))
+                                    .h(crate::tokens::button_height())
                                     .px(px(12.))
                                     .rounded(crate::tokens::RADIUS_CONTROL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_text)
-                                    .hover(|s| s.bg(rgba(0xE11D4840)))
+                                    .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Danger, p))
                                     .child(super::interface::button_text("Replace Original"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.video_start_export(
@@ -2577,6 +2543,7 @@ impl Seek {
 
         // Video stage canvas
         let bounds_cell = v.canvas_bounds.clone();
+        let bounds_cell_view = cx.entity().downgrade();
         let vbox = v.video_box();
         let frame_img = v.frame.clone();
         let active_crop = if cropping { v.crop_draft } else { v.edit.crop };
@@ -2586,8 +2553,15 @@ impl Seek {
             .inset_0()
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(Some(bounds));
+                    move |bounds, window, cx| {
+                        // What lies over it is placed from this size, known
+                        // only now: draw again when it has changed.
+                        if bounds_cell.replace(Some(bounds)) != Some(bounds) {
+                            let view = bounds_cell_view.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -2728,6 +2702,7 @@ impl Seek {
 
         // Filmstrip timeline & playback dock
         let tl_bounds_cell = v.timeline_bounds.clone();
+        let tl_bounds_cell_view = cx.entity().downgrade();
         let tl_bounds = v.timeline_bounds.get();
         let dur_safe = duration.max(0.001);
         let play_frac = (v.current_secs / dur_safe).clamp(0.0, 1.0) as f32;
@@ -2756,10 +2731,10 @@ impl Seek {
             .relative()
             .flex_1()
             .h(px(38.))
-            .rounded(px(6.))
-            .bg(p.pane)
+            .rounded(px(8.))
             .border_1()
-            .border_color(p.line)
+            .border_color(p.glass.rim)
+            .map(|d| crate::liquid::groove(d, p))
             .overflow_hidden()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::video_timeline_mouse_down))
@@ -2775,8 +2750,15 @@ impl Seek {
             .child(filmstrip_row)
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        tl_bounds_cell.set(Some(bounds));
+                    move |bounds, window, cx| {
+                        // What lies over it is placed from this size, known
+                        // only now: draw again when it has changed.
+                        if tl_bounds_cell.replace(Some(bounds)) != Some(bounds) {
+                            let view = tl_bounds_cell_view.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -2826,8 +2808,8 @@ impl Seek {
                             .top(px(0.))
                             .w(px(12.0))
                             .h_full()
-                            .rounded_l(px(4.))
-                            .bg(p.accent)
+                            .rounded_l(px(5.))
+                            .map(|d| crate::liquid::filled(d, p.accent, p))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2840,8 +2822,8 @@ impl Seek {
                             .top(px(0.))
                             .w(px(12.0))
                             .h_full()
-                            .rounded_r(px(4.))
-                            .bg(p.accent)
+                            .rounded_r(px(5.))
+                            .map(|d| crate::liquid::filled(d, p.accent, p))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2853,11 +2835,13 @@ impl Seek {
             timeline = timeline.child(
                 div()
                     .absolute()
-                    .left(px(play_x - 1.0))
+                    .left(px(play_x - 2.0))
                     .top(px(0.))
-                    .w(px(2.0))
+                    .w(px(4.0))
                     .h_full()
-                    .bg(rgb(0xFFFFFF)),
+                    .rounded_full()
+                    .bg(gpui_component::finish::knob_color())
+                    .shadow(gpui_component::finish::knob()),
             );
         }
 
@@ -2895,24 +2879,20 @@ impl Seek {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
+                    .child(super::interface::tool_capsule(p).child(
                         div()
                             .id("vid-play-pause")
                             .role(Role::Button)
                             .aria_label(if playing { "Pause (Space)" } else { "Play (Space)" })
-                            .size(px(30.))
-                            .rounded(crate::tokens::RADIUS_CONTROL)
+                            .h(super::interface::CAPSULE_TOOL)
+                            .w(px(28.))
+                            .rounded(px(6.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .border_1()
-                            .border_color(rgba(0))
                             .text_color(p.text)
-                            .hover(move |s| {
-                                s.bg(p.accent.opacity(0.16))
-                                    .border_color(p.accent.opacity(0.36))
-                            })
+                            .hover(move |s| s.bg(p.accent.opacity(0.16)))
                             .tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(if playing {
                                     "Pause (Space)"
@@ -2933,7 +2913,7 @@ impl Seek {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.video_toggle_play(window, cx);
                             })),
-                    )
+                    ))
                     .child(
                         div()
                             .font_family(crate::tokens::FONT_MONO)
@@ -2947,7 +2927,7 @@ impl Seek {
                     )
                     .child(timeline)
                     .when(!editing, |d| {
-                        d.child(
+                        d.child(super::interface::tool_capsule(p).child(
                             icon_btn(
                                 "vid-quick-mute",
                                 if playback_muted {
@@ -2999,7 +2979,7 @@ impl Seek {
                                 }
                                 cx.notify();
                             })),
-                        )
+                        ))
                     }),
             )
             .child(

@@ -284,7 +284,7 @@ impl Seek {
                         p,
                         cx,
                     )
-                    .h(px(28.))
+                    .h(crate::tokens::button_height())
                     .with_size(px(28.))
                     .px_3()
                     .text_size(px(13.))

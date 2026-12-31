@@ -185,6 +185,9 @@ fn shell_execute(path: &Path, reveal: bool) -> Result<(), String> {
     // prompt that never appeared; starting explorer.exe for it instead
     // took about ten seconds, a new Explorer warming up its own check.
     trace(&format!("shell_execute {}", path.display()));
+    if reveal {
+        crate::reveals::own_request();
+    }
     if !reveal && is_program(path) {
         set_starting(Some(path));
         let result = through_explorer(path);
@@ -292,7 +295,9 @@ fn watch_start(path: &Path) {
     let _ = std::thread::Builder::new().name("seek-launch-watch".into()).spawn(move || {
         let begun = std::time::Instant::now();
         let limit = std::time::Duration::from_secs(60);
-        let tick = std::time::Duration::from_millis(25);
+        // 200 ms keeps status updates responsive without taking 40 full process
+        // snapshots per second while waiting on UAC or SmartScreen prompts.
+        let tick = std::time::Duration::from_millis(200);
         let (pid, process) = loop {
             if let Some(found) = unsafe { find(&path, since) } {
                 break found;

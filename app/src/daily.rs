@@ -13,6 +13,9 @@ pub(super) enum OpToast {
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     CancelOperations,
+    PauseOperations,
+    /// A question about the selected files (ask_view.rs).
+    Ask,
     SaveSearch,
     Shortcuts,
     History,
@@ -95,7 +98,7 @@ impl Render for FilesDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::ActiveTheme;
         div()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_2()
             .flex()
             .items_center()
@@ -211,6 +214,18 @@ pub(super) fn actions_menu_selection(
             let _ = owner.update(cx, |this, cx| this.file_action(action, target.clone(), window, cx));
         })
     };
+    // What people reach for most, side by side at the top.
+    if selected {
+        let owner = owner.clone();
+        let target = target.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::element(move |_, cx| quick_row(owner.clone(), target.clone(), multiple, cx))
+                    .accessibility_label("Cut, copy, rename or delete")
+                    .disabled(true),
+            )
+            .separator();
+    }
     let open_icon = if target_is_folder { "menu/open-folder.svg" } else { "menu/open-file.svg" };
     menu = menu.item(act(keyed("Open", "Enter").icon(icon(open_icon)), Action::Open, selected));
     if target_is_folder {
@@ -239,17 +254,10 @@ pub(super) fn actions_menu_selection(
     }
     menu = menu
         .item(act(keyed("Quick Look", "Space").icon(icon("menu/quick-look.svg")), Action::QuickLook, selected))
+        .item(act(keyed("Ask about it…", "").icon(icon("seek/ask.svg")), Action::Ask, selected))
         .separator()
-        .item(act(keyed("Cut", "Ctrl+X").icon(icon("menu/cut.svg")), Action::Cut, selected))
-        .item(act(keyed("Copy", "Ctrl+C").icon(icon("menu/copy.svg")), Action::Copy, selected))
         .item(act(keyed("Paste", "Ctrl+V").icon(icon("menu/paste.svg")), Action::Paste, destination))
-        .item(if multiple {
-            act(keyed("Rename…", "F2").icon(icon("menu/rename.svg")), Action::BatchRename, selected)
-        } else {
-            act(keyed("Rename", "F2").icon(icon("menu/rename.svg")), Action::Rename, selected)
-        })
         .item(act(keyed("Copy as path", "Ctrl+Shift+C").icon(icon("menu/copy-path.svg")), Action::Path, selected))
-        .item(act(keyed("Delete", "Delete").icon(icon("menu/delete.svg")), Action::Recycle, selected))
         .separator();
     if archive {
         menu = menu.item(act(keyed("Extract here", "").icon(icon("menu/extract.svg")), Action::Extract, selected));
@@ -281,22 +289,22 @@ pub(super) fn actions_menu_selection(
             let elsewhere = target.as_ref().is_none_or(|p| p.parent() != here.as_deref());
             let mut more = menu_style(more, window).accessibility_label("More");
             if elsewhere {
-                more = more.item(act(keyed("Show in folder", "Ctrl+Shift+O"), Action::ShowInFolder, in_folder));
+                more = more.item(act(keyed("Show in folder", "Ctrl+Shift+O").icon(icon("menu/open-folder.svg")), Action::ShowInFolder, in_folder));
             }
             let mut more = more
-                .item(act(keyed("Reveal in Explorer", ""), Action::Reveal, selected))
-                .item(act(keyed("What's using this?", ""), Action::Unlock, selected));
+                .item(act(keyed("Reveal in Explorer", "").icon(icon("icons/external-link.svg")), Action::Reveal, selected))
+                .item(act(keyed("What's using this?", "").icon(icon("icons/monitor.svg")), Action::Unlock, selected));
             if !target_is_folder {
                 more = more
-                    .item(act(keyed("Open in document pane", ""), Action::DocumentPane, selected))
-                    .item(act(keyed("Suggest names…", ""), Action::SuggestNames, selected));
+                    .item(act(keyed("Open in document pane", "").icon(icon("menu/new-pane.svg")), Action::DocumentPane, selected))
+                    .item(act(keyed("Suggest names…", "").icon(icon("seek/magic.svg")), Action::SuggestNames, selected));
             } else if !multiple {
                 more = more
-                    .item(act(keyed("Organize folder…", ""), Action::Organize, selected))
-                    .item(act(keyed("Add to sidebar", ""), Action::AddToSidebar, selected));
+                    .item(act(keyed("Organize folder…", "").icon(icon("menu/organize.svg")), Action::Organize, selected))
+                    .item(act(keyed("Add to sidebar", "").icon(icon("icons/star.svg")), Action::AddToSidebar, selected));
             }
             let commands = owner.clone();
-            more.separator().item(keyed("More actions in Jump…", "").on_click(move |_, window, cx| {
+            more.separator().item(keyed("More actions in Jump…", "").icon(icon("icons/command.svg")).on_click(move |_, window, cx| {
                 let commands = commands.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = commands.update(cx, |this, cx| this.open_command_palette(window, cx));
@@ -313,6 +321,58 @@ pub(super) fn actions_menu_selection(
             Action::MoreOptions,
             selected,
         ))
+}
+/// Cut, Copy, Rename and Delete as one row of labelled buttons.
+fn quick_row(owner: WeakEntity<Seek>, target: Option<PathBuf>, multiple: bool, cx: &App) -> gpui::Div {
+    use gpui_component::ActiveTheme;
+    let text = cx.theme().foreground;
+    let rename = if multiple { Action::BatchRename } else { Action::Rename };
+    // The menu keeps an icon's column free before a custom row (14 px and its
+    // 12 px gap); this one starts at the menu's own edge, so its four buttons
+    // share the whole width.
+    div().flex().flex_1().ml(px(-26.)).min_w(px(262.)).gap(px(2.)).children(
+        [
+            ("quick-cut", "Cut", "Cut (Ctrl+X)", "menu/cut.svg", Action::Cut),
+            ("quick-copy", "Copy", "Copy (Ctrl+C)", "menu/copy.svg", Action::Copy),
+            ("quick-rename", "Rename", "Rename (F2)", "menu/rename.svg", rename),
+            ("quick-delete", "Delete", "Delete (Del)", "menu/delete.svg", Action::Recycle),
+        ]
+        .map(|(id, label, hint, path, action)| {
+            let owner = owner.clone();
+            let target = target.clone();
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_1()
+                .h(px(48.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .rounded(crate::tokens::RADIUS_ROW)
+                .cursor_pointer()
+                .text_color(text)
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .hover(move |s| s.bg(text.opacity(0.08)))
+                .child(icon(path).text_color(text))
+                .child(label)
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(hint).build(window, cx))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    // Close the menu first, so a dialog the action opens
+                    // keeps the focus.
+                    window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
+                    let owner = owner.clone();
+                    let target = target.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = owner.update(cx, |this, cx| this.file_action(action, target, window, cx));
+                    });
+                })
+        }),
+    )
 }
 /// A sidebar place's menu (a favourite, a drive, a tab): what suits a place
 /// you go to, not the file commands. It opens in Seek, a new tab or a new
@@ -361,17 +421,16 @@ pub(super) struct Background {
     pub sort: Option<(usize, gpui_component::table::ColumnSort)>,
     pub hidden: bool,
 }
-/// The New folder and Rename box's labels: in its 32px buttons the UI
-/// font's capitals sat a pixel below the middle, so they are lifted there.
+/// The New folder and Rename box's labels.
 fn edit_button_text(label: &'static str) -> gpui::Div {
-    interface::button_text(label).pb(px(2.))
+    interface::button_text(label)
 }
-fn icon(path: &'static str) -> gpui_component::Icon {
+pub(super) fn icon(path: &'static str) -> gpui_component::Icon {
     // Windows 11's menu icons are 16 px.
     gpui_component::Icon::empty().path(path).size(px(16.))
 }
 /// A menu row with its shortcut aligned on the right, as Windows shows them.
-fn keyed(label: &'static str, keys: &'static str) -> PopupMenuItem {
+pub(super) fn keyed(label: &'static str, keys: &'static str) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         use gpui_component::ActiveTheme;
         div()
@@ -435,7 +494,8 @@ pub(super) fn background_menu(
             let mut view_menu = menu_style(view_menu, window).accessibility_label("View");
             for (label, keys, view) in [
                 ("List", "Ctrl+1", View::List),
-                ("Grid", "Ctrl+2", View::Icons),
+                ("Icons", "Ctrl+2", View::Icons),
+                ("Gallery", "Ctrl+3", View::Gallery),
                 ("Columns", "Ctrl+4", View::Columns),
                 ("Photos", "Ctrl+5", View::Photos),
             ] {
@@ -462,18 +522,23 @@ pub(super) fn background_menu(
         let current = state.sort;
         PopupMenu::build(window, cx, move |sort_menu, window, _| {
             let mut sort_menu = menu_style(sort_menu, window).accessibility_label("Sort by");
-            for (label, column, direction) in [
+            for (label, column, default_direction) in [
                 ("Name", 0, ColumnSort::Ascending),
                 ("Date modified", 1, ColumnSort::Descending),
                 ("Size", 2, ColumnSort::Descending),
-                ("Kind", 3, ColumnSort::Ascending),
+                ("Type", 3, ColumnSort::Ascending),
             ] {
                 let owner = owner.clone();
+                let next_direction = match current {
+                    Some((c, ColumnSort::Descending)) if c == column => ColumnSort::Ascending,
+                    Some((c, ColumnSort::Ascending)) if c == column => ColumnSort::Descending,
+                    _ => default_direction,
+                };
                 sort_menu = sort_menu.item(
                     keyed(label, "")
                         .checked(current.is_some_and(|(c, _)| c == column))
                         .on_click(move |_, window, cx| {
-                            let _ = owner.update(cx, |this, cx| this.sort_by(column, direction, window, cx));
+                            let _ = owner.update(cx, |this, cx| this.sort_by(column, next_direction, window, cx));
                         }),
                 );
             }
@@ -685,6 +750,12 @@ impl Seek {
             self.cancel_file_operations(cx);
             return;
         }
+        if matches!(action, Action::PauseOperations) {
+            if let Some(paused) = self.transfer_paused() {
+                self.pause_transfer(!paused, cx);
+            }
+            return;
+        }
         if self.history_open
             || self.edit.is_some()
             || self.command_palette.is_some()
@@ -716,6 +787,10 @@ impl Seek {
             if let Some(folder) = folder {
                 self.pin_folder_to_sidebar(folder, window, cx);
             }
+            return;
+        }
+        if matches!(action, Action::Ask) {
+            self.open_ask(target, window, cx);
             return;
         }
         if matches!(action, Action::Organize) {
@@ -992,6 +1067,16 @@ impl Seek {
                     },
                 )
             };
+            let is_file = matches!(action, Action::NewFile)
+                || path.as_ref().is_some_and(|path| {
+                    self.table
+                        .read(cx)
+                        .delegate()
+                        .rows
+                        .iter()
+                        .any(|r| r.file.path == *path && r.file.kind & 3 == seek_engine::walk::KIND_FILE)
+                });
+            let name_part = is_file.then(|| name_end(&name)).flatten();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .context_menu(false)
@@ -1000,7 +1085,12 @@ impl Seek {
             });
             input.update(cx, |input, cx| {
                 input.focus(window, cx);
-                input.select_all(window, cx);
+                // The name without its extension, as in Explorer, so typing
+                // doesn't change what kind of file it is.
+                match name_part {
+                    Some(end) => input.set_selected_range(0..end, cx),
+                    None => input.select_all(window, cx),
+                }
             });
             let subscription = cx.subscribe(&input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1156,6 +1246,7 @@ impl Seek {
         } else {
             None
         };
+        let verb = super::transfer_view::verb(&op);
         match self.files.send(
             op,
             crate::instance::hwnd(window).unwrap_or(std::ptr::null_mut()) as usize,
@@ -1169,6 +1260,7 @@ impl Seek {
                 self.op_owners.push_back(owner);
                 self.op_toasts.push_back(pending_toast);
                 self.op_paths.push_back(paths);
+                self.op_verbs.push_back(verb);
             }
             Err(error) => {
                 if let Some(job) = &owner {
@@ -1658,7 +1750,7 @@ impl Seek {
         Button::new("file-actions")
             .ghost()
             .w(px(30.))
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .p_0()
             .rounded(px(6.))
             .child(Icon::new(gpui_component::IconName::Ellipsis).size(px(14.)))
@@ -1769,6 +1861,11 @@ impl Seek {
                             this.can_reverse_rename(true),
                         ),
                         (
+                            if this.transfer_paused() == Some(true) { "Resume file operations" } else { "Pause file operations" },
+                            Action::PauseOperations,
+                            this.transfer_paused().is_some(),
+                        ),
+                        (
                             "Stop file operations",
                             Action::CancelOperations,
                             this.files_pending != 0,
@@ -1841,6 +1938,9 @@ impl Seek {
             && self.unlock.is_none()
             && self.organize.is_none()
             && self.toast.is_none()
+            && self.shelf.is_empty()
+            && !self.shelf_moving(cx)
+            && !self.transfer_shown()
         {
             return div().into_any_element();
         }
@@ -1893,9 +1993,9 @@ impl Seek {
                             .rounded(px(12.))
                             .bg(crate::appearance::modal_surface(p))
                             .border_1()
-                            .border_color(crate::appearance::modal_border(p))
+                            .border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p))
                             .text_color(p.text)
-                            .child(if edit.batch.as_ref().is_some_and(|b| b.suggesting()) {
+                            .child(div().text_size(crate::tokens::TEXT_TITLE).font_weight(FontWeight::SEMIBOLD).child(if edit.batch.as_ref().is_some_and(|b| b.suggesting()) {
                                 "Suggest names"
                             } else if edit.batch.is_some() {
                                 "Batch rename"
@@ -1907,10 +2007,10 @@ impl Seek {
                                 "New file"
                             } else {
                                 "New folder"
-                            })
+                            }))
                             .child(
                                 if edit.batch.is_some() { self.batch_name_fields(cx) }
-                                else { Input::new(&edit.input).readonly(edit.pending).min_h(px(36.)).into_any_element() },
+                                else { Input::new(&edit.input).readonly(edit.pending).min_h(crate::tokens::FIELD_HEIGHT).into_any_element() },
                             )
                             .when(!edit.grouping.is_empty(), |dialog| {
                                 dialog.child(div().text_size(px(12.)).text_color(p.muted)
@@ -1938,6 +2038,10 @@ impl Seek {
                                     .gap_2()
                                     .child(
                                         Button::new("cancel-file-edit")
+                                            .map(|b| crate::liquid::button(b, crate::liquid::Pane::Plain, p, cx))
+                                            .h(crate::tokens::button_height())
+                                            .px(px(12.))
+                                            .rounded(crate::tokens::RADIUS_CONTROL)
                                             .track_focus(&edit.cancel_focus)
                                             .accessibility_label(if edit.pending {
                                                 "Stop operation"
@@ -1955,15 +2059,10 @@ impl Seek {
                                     )
                                     .child(
                                         Button::new("save-file-edit")
-                                            .custom(
-                                                gpui_component::button::ButtonCustomVariant::new(cx)
-                                                    .color(p.accent.opacity(0.22))
-                                                    .foreground(p.text)
-                                                    .hover(p.accent.opacity(0.32))
-                                                    .active(p.accent.opacity(0.42)),
-                                            )
-                                            .border_1()
-                                            .border_color(p.accent.opacity(0.55))
+                                            .h(crate::tokens::button_height())
+                                            .px(px(12.))
+                                            .rounded(crate::tokens::RADIUS_CONTROL)
+                                            .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
                                             .track_focus(&edit.save_focus)
                                             .accessibility_label(if edit.batch.is_some() { "Apply renames" } else { "Save" })
                                             .disabled(edit.pending || !self.batch_apply_ready())
@@ -1988,11 +2087,43 @@ impl Seek {
         if self.organize.is_some() {
             layer = layer.child(self.organize_view(window, cx));
         }
-        if let Some(toast) = self.toast_view(cx) {
-            layer = layer.child(toast);
+        // Over the files, not the whole window: the undo pill, and the shelf
+        // in the corner.
+        let p = crate::appearance::palette(&self.preferences, cx);
+        let toast = self.toast_view(cx);
+        let transfer = self.transfer_view(p, cx);
+        let shelf = if self.settings || self.preview_enlarged { None } else { self.shelf_view(p, cx) };
+        if toast.is_some() || transfer.is_some() || shelf.is_some() {
+            let left = if self.settings || self.preview_enlarged {
+                0.
+            } else {
+                f32::from_bits(self.sidebar_width.load(Ordering::Relaxed))
+            };
+            let width = if left == 0. {
+                f32::from(window.viewport_size().width)
+            } else {
+                self.panes_width(window, cx)
+            };
+            // The cleanup bar has the same place on the Storage page.
+            let bottom = if self.storage_page.is_some() { 84. } else { 44. };
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .bottom(px(bottom))
+                    .left(px(left))
+                    .w(px(width))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(shelf.map(|shelf| div().w_full().px(px(16.)).flex().justify_end().child(shelf)))
+                    .children(toast)
+                    .children(transfer),
+            );
         }
         deferred(layer)
-            .with_priority(gpui_base::POPUP_PRIORITY + if self.edit.is_some() { 10 } else { 0 })
+            // Under the menus that open from it, over everything else.
+            .with_priority(gpui_base::POPUP_PRIORITY - if self.edit.is_some() { 10 } else { 0 })
             .into_any_element()
     }
     pub(super) fn hover_drop_folder(
@@ -2137,5 +2268,22 @@ mod drop_tests {
         assert!(!drop_allowed(&paths, Path::new(r"C:\Owned")));
         assert!(drop_allowed(&paths, Path::new(r"C:\Owned\Folder-two")));
         assert!(!drop_allowed(&[], Path::new(r"C:\Owned")));
+    }
+}
+
+/// Where a file's name ends and its extension begins, when it has both.
+fn name_end(name: &str) -> Option<usize> {
+    name.rfind('.').filter(|&dot| dot > 0 && dot + 1 < name.len())
+}
+
+#[cfg(test)]
+mod rename_tests {
+    #[test]
+    fn rename_selects_the_name_and_leaves_the_extension() {
+        assert_eq!(super::name_end("Tax letter.txt"), Some(10));
+        assert_eq!(super::name_end("Überblick.v2.pdf"), Some("Überblick.v2".len()));
+        assert_eq!(super::name_end(".gitignore"), None);
+        assert_eq!(super::name_end("Makefile"), None);
+        assert_eq!(super::name_end("odd."), None);
     }
 }

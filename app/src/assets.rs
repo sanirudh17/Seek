@@ -11,11 +11,6 @@ impl AssetSource for Assets {
         if let Some(bytes) = crate::ui_icons::load(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        if path == "seek/hidden-files.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/hidden-files.svg"
-            ))));
-        }
         let bytes = gpui_component_assets::AllAssets.load(path)?;
         Ok(bytes.map(|bytes| {
             if path.starts_with("icons/") && path.ends_with(".svg") {

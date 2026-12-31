@@ -80,7 +80,7 @@ impl Render for Spike {
             )
             .child(
                 div()
-                    .h(px(28.))
+                    .h(crate::tokens::button_height())
                     .px_4()
                     .child("100,000 virtual rows · Foundation spike"),
             )

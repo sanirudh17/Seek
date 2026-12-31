@@ -221,17 +221,99 @@ impl Seek {
                 self.change_quick_look_zoom(0.8, window, cx)
             }
             "0" => {
-                self.quick_look_zoom = None;
-                self.reset_quick_look_pan();
-                cx.notify();
+                self.choose_quick_look_scale(0, cx);
             }
             "1" => {
-                self.quick_look_zoom = Some(1.);
-                cx.notify();
+                self.choose_quick_look_scale(1, cx);
             }
             _ => return false,
         }
         true
+    }
+    /// Which of Fit and 100% the picture is at; 2 when it is at neither.
+    fn quick_look_scale(&self) -> usize {
+        match self.quick_look_zoom {
+            None => 0,
+            Some(zoom) if (zoom - 1.).abs() < 0.0001 => 1,
+            Some(_) => 2,
+        }
+    }
+    fn choose_quick_look_scale(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.slide_segment("quick-look-scale", self.quick_look_scale(), index);
+        self.quick_look_zoom = (index == 1).then_some(1.);
+        self.reset_quick_look_pan();
+        cx.notify();
+    }
+    /// Fit and 100%, with the same sliding pane as Read and Source.
+    fn quick_look_scale_choice(&self, p: crate::appearance::Palette, cx: &mut Context<Self>) -> AnyElement {
+        const SEG: f32 = 48.;
+        let selected = self.quick_look_scale();
+        let slot = |at: f32| px(2. + at * SEG);
+        let pane = div()
+            .absolute()
+            .top(px(2.))
+            .h(interface::CAPSULE_TOOL)
+            .w(px(SEG))
+            .rounded(px(6.))
+            .map(|d| crate::liquid::on(d, p));
+        let motion = self
+            .segment_motion
+            .get("quick-look-scale")
+            .copied()
+            .filter(|(from, _)| self.motion_enabled && *from != selected);
+        let pane = (selected < 2).then(|| match motion {
+            Some((from, generation)) => pane
+                .left(slot(selected as f32))
+                .with_animation(
+                    ("quick-look-scale-slide", generation as usize),
+                    crate::motion::reversible(),
+                    move |d, t| {
+                        if from > 1 {
+                            // From another zoom: it appears where it belongs.
+                            d.opacity(t)
+                        } else {
+                            d.left(px(2. + (from as f32 + (selected as f32 - from as f32) * t) * SEG))
+                        }
+                    },
+                )
+                .into_any_element(),
+            None => pane.left(slot(selected as f32)).into_any_element(),
+        });
+        let mut choice = interface::tool_capsule(p)
+            .gap_0()
+            .id("quick-look-scale")
+            .role(Role::RadioGroup)
+            .aria_label("Picture size")
+            .relative()
+            .children(pane);
+        for (index, label, hint) in [
+            (0, "Fit", "Fit to the window (Ctrl+0)"),
+            (1, "100%", "Actual size (Ctrl+1)"),
+        ] {
+            let chosen = index == selected;
+            choice = choice.child(
+                div()
+                    .id(("quick-look-scale", index))
+                    .role(Role::RadioButton)
+                    .aria_label(label)
+                    .aria_selected(chosen)
+                    .relative()
+                    .h(interface::CAPSULE_TOOL)
+                    .w(px(SEG))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .line_height(px(16.))
+                    .text_color(if chosen { p.text } else { p.muted })
+                    .when(!chosen, |d| d.hover(move |s| s.text_color(p.text)))
+                    .child(label)
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(hint).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_quick_look_scale(index, cx))),
+            );
+        }
+        choice.into_any_element()
     }
     fn reset_quick_look_pan(&mut self) {
         self.quick_look_pan = None;
@@ -473,13 +555,13 @@ impl Seek {
                 .and_then(|ext| ext.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(extension.as_str(), "docx" | "xlsx") {
+            if matches!(extension.as_str(), "docx" | "xlsx" | "csv" | "tsv" | "zip") {
                 content = content.flex().flex_col().items_center().child(
                     div()
                         .w_full()
                         .max_w(px(900.))
                         .flex_shrink_0()
-                        .when(extension == "xlsx", |view| {
+                        .when(extension != "docx", |view| {
                             view.min_h(relative(1.)).flex().flex_col().justify_center()
                         })
                         .child(self.document_view(p, window, cx)),
@@ -600,18 +682,16 @@ impl Seek {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .border_b_1()
-                    .border_color(p.line)
                     .child(
-                        div()
+                        interface::tool_capsule(p)
                             .id("preview-file-navigation")
                             .role(Role::Group)
                             .aria_label("Browse files")
-                            .flex()
-                            .gap_1()
                             .child(
                                 control("preview-previous-file", "Previous file", p, cx)
-                                    .w(px(34.))
+                                    .h(interface::CAPSULE_TOOL)
+                                    .rounded(px(6.))
+                                    .w(px(28.))
                                     .px_0()
                                     .icon(Glyph::ChevronLeft)
                                     .tooltip("Previous file (Up)")
@@ -624,7 +704,9 @@ impl Seek {
                             )
                             .child(
                                 control("preview-next-file", "Next file", p, cx)
-                                    .w(px(34.))
+                                    .h(interface::CAPSULE_TOOL)
+                                    .rounded(px(6.))
+                                    .w(px(28.))
                                     .px_0()
                                     .icon(Glyph::ChevronRight)
                                     .tooltip("Next file (Down)")
@@ -646,13 +728,17 @@ impl Seek {
                             .child(row.name.clone()),
                     )
                     .child(
-                        control("close-enlarged-preview", "Close preview", p, cx)
-                            .w(px(34.))
-                            .px_0()
-                            .icon(Glyph::WindowClose)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.enlarged_key("escape", window, cx)
-                            })),
+                        interface::tool_capsule(p).child(
+                            control("close-enlarged-preview", "Close preview", p, cx)
+                                .h(interface::CAPSULE_TOOL)
+                                .w(px(28.))
+                                .px_0()
+                                .rounded(px(6.))
+                                .icon(Glyph::WindowClose)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.enlarged_key("escape", window, cx)
+                                })),
+                        ),
                     ),
             )
             .when(image_file && !editing_picture, |view| {
@@ -666,10 +752,6 @@ impl Seek {
                     Some(_) => "Preview size".into(),
                     None => String::new(),
                 };
-                let fit_mode = self.quick_look_zoom.is_none();
-                let actual_mode = self
-                    .quick_look_zoom
-                    .is_some_and(|zoom| (zoom - 1.).abs() < 0.0001);
                 let shown_scale = self
                     .quick_look_zoom
                     .or_else(|| self.quick_look_fit(window, cx));
@@ -682,18 +764,15 @@ impl Seek {
                         .gap_3()
                         .px_4()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .flex_shrink_0()
+                            interface::tool_capsule(p)
                                 .child(
                                     control("quick-look-zoom-out", "", p, cx)
                                         .accessibility_label("Zoom out")
                                         .tooltip("Zoom out (Ctrl+-)")
-                                        .h(crate::tokens::BUTTON_HEIGHT)
-                                        .w(crate::tokens::BUTTON_HEIGHT)
-                                        .min_w(crate::tokens::BUTTON_HEIGHT)
+                                        .h(interface::CAPSULE_TOOL)
+                                        .rounded(px(6.))
+                                        .w(px(28.))
+                                        .min_w(px(28.))
                                         .flex_shrink_0()
                                         .px_0()
                                         .icon(Glyph::WindowMinimize)
@@ -705,9 +784,10 @@ impl Seek {
                                     control("quick-look-zoom-in", "", p, cx)
                                         .accessibility_label("Zoom in")
                                         .tooltip("Zoom in (Ctrl++)")
-                                        .h(crate::tokens::BUTTON_HEIGHT)
-                                        .w(crate::tokens::BUTTON_HEIGHT)
-                                        .min_w(crate::tokens::BUTTON_HEIGHT)
+                                        .h(interface::CAPSULE_TOOL)
+                                        .rounded(px(6.))
+                                        .w(px(28.))
+                                        .min_w(px(28.))
                                         .flex_shrink_0()
                                         .px_0()
                                         .icon(Glyph::Plus)
@@ -716,53 +796,7 @@ impl Seek {
                                         })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .flex_shrink_0()
-                                .child(
-                                    control("quick-look-fit", "", p, cx)
-                                        .accessibility_label("Fit image")
-                                        .tooltip("Fit image to the frame and reset pan (Ctrl+0)")
-                                        .h(crate::tokens::BUTTON_HEIGHT)
-                                        .px_3()
-                                        .flex_shrink_0()
-                                        .when(fit_mode, |button| {
-                                            button
-                                                .bg(p.accent.opacity(0.16))
-                                                .border_1()
-                                                .border_color(p.accent.opacity(0.45))
-                                        })
-                                        .child(super::interface::button_text("Fit"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.quick_look_zoom = None;
-                                            this.reset_quick_look_pan();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    control("quick-look-actual", "", p, cx)
-                                        .accessibility_label("100% actual image pixels")
-                                        .tooltip("Actual decoded image pixels, without fitting (Ctrl+1); resolution is shown beside zoom")
-                                        .h(crate::tokens::BUTTON_HEIGHT)
-                                        .px_3()
-                                        .flex_shrink_0()
-                                        .when(actual_mode, |button| {
-                                            button
-                                                .bg(p.accent.opacity(0.16))
-                                                .border_1()
-                                                .border_color(p.accent.opacity(0.45))
-                                        })
-                                        .child(super::interface::button_text("100%"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.quick_look_zoom = Some(1.);
-                                            this.reset_quick_look_pan();
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                        .child(self.quick_look_scale_choice(p, cx))
                         .child(
                             div()
                                 .w(px(52.))
@@ -791,7 +825,7 @@ impl Seek {
                                 super::settings_view::control("quick-look-edit-picture", "Edit", p, cx)
                                     .accessibility_label("Edit picture")
                                     .tooltip("Edit picture (crop, rotate, flip, annotate, redact)")
-                                    .h(crate::tokens::BUTTON_HEIGHT)
+                                    .h(crate::tokens::button_height())
                                     .flex_shrink_0()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_picture_edit(
@@ -805,10 +839,22 @@ impl Seek {
                         }),
                 )
             })
-            .child(content)
+            // The file is a card on the frost, as the list of files is.
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mx(px(crate::liquid::CARD_GAP))
+                    .mb(px(crate::liquid::CARD_GAP))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .map(|d| crate::liquid::card(d, p))
+                    .child(content),
+            )
             .children(
                 self.document_navigation(p, cx)
-                    .map(|bar| div().px_4().border_t_1().border_color(p.line).child(bar)),
+                    .map(|bar| div().px_4().child(bar)),
             )
 ;
         if self.motion_enabled {

@@ -66,10 +66,14 @@ pub struct Settings {
     /// Controls (toolbar groups, search, tabs, the selected place) are
     /// drawn as glass: liquid over a see-through window, solid otherwise.
     pub glass_controls: bool,
+    /// How visible the glass is, 0-100: the light in its panes and how much
+    /// of the desktop shows through.
+    pub glass_strength: u8,
     pub blur: Blur,
     /// A named palette (appearance::PALETTES): tint, text and accent. The
     /// accent comes only from the palette; there is no separate override.
     pub palette: String,
+    /// Folders wear the palette's colour, or stay neutral grey.
     /// 0 for settings written before the hue-aware glass (missing field).
     #[serde(default)]
     pub glass_version: u8,
@@ -116,6 +120,8 @@ pub struct Settings {
     pub agents_can_change: bool,
     /// The only folders agents may change.
     pub agent_folders: Vec<PathBuf>,
+    /// Which agent answers in Seek: "claude-code" or "codex"; empty is the first found.
+    pub ask_agent: String,
     /// Offer agents every tool, not only the core set.
     pub agent_tools_all: bool,
     /// Hide secret values in `.env` previews (11.3); on by default.
@@ -130,6 +136,10 @@ pub struct Settings {
     /// Sidebar Favorites and Locations independent fold state (11.8).
     pub favorites_collapsed: bool,
     pub locations_collapsed: bool,
+    pub network_collapsed: bool,
+    pub wsl_collapsed: bool,
+    /// Shared folders added to the sidebar's Network group.
+    pub network_places: Vec<PathBuf>,
     /// Tabs listed at the top of the sidebar instead of in a row above the
     /// files (single pane; split panes keep their own rows).
     pub vertical_tabs: bool,
@@ -141,9 +151,6 @@ pub struct Settings {
     /// Right-click opens the Windows (Explorer) menu instead of Seek's.
     /// Shift+right-click opens the other one either way.
     pub windows_context_menu: bool,
-    /// Closing the window hides it and Seek stays running, so the next
-    /// launch shows a window at once instead of starting the app again.
-    pub keep_running: bool,
     /// Each folder opens in the view and sort it was last given.
     pub remember_folder_looks: bool,
     pub folder_looks: Vec<crate::folder_looks::FolderLook>,
@@ -172,6 +179,7 @@ impl Default for Settings {
             background_scope: crate::background::Scope::All,
             grain: false,
             glass_controls: true,
+            glass_strength: 100,
             blur: Blur::Strong,
             palette: "graphite".into(),
             glass_version: GLASS_VERSION,
@@ -203,6 +211,7 @@ impl Default for Settings {
             worktree_repos: vec![],
             agents_can_change: false,
             agent_folders: vec![],
+            ask_agent: String::new(),
             agent_tools_all: false,
             hide_env_secrets: true,
             agent_read_secrets: false,
@@ -210,11 +219,13 @@ impl Default for Settings {
             show_confirmations: true,
             favorites_collapsed: false,
             locations_collapsed: false,
+            network_collapsed: false,
+            wsl_collapsed: false,
+            network_places: vec![],
             vertical_tabs: false,
             new_tabs_on_top: false,
             folder_sizes: true,
             windows_context_menu: false,
-            keep_running: false,
             remember_folder_looks: true,
             folder_looks: vec![],
             layout: Default::default(),
@@ -222,7 +233,7 @@ impl Default for Settings {
     }
 }
 /// The glass settings' format; see `read`.
-pub const GLASS_VERSION: u8 = 4;
+pub const GLASS_VERSION: u8 = 5;
 
 /// How the backdrop behind dark glass is made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,18 +285,27 @@ pub fn read(data: &Path) -> Settings {
             let id = settings.palette.clone();
             crate::appearance::apply_palette(&mut settings, &id);
         }
+        // Version 5: coloured glass is gone; its preset becomes Frost.
+        if settings.glass_version < 5 && (settings.glass_opacity, settings.sidebar_opacity) == (74, 60) {
+            crate::appearance::Preset::Frost.apply(&mut settings);
+        }
         settings.glass_version = GLASS_VERSION;
     }
+    // The glass always follows the palette; it has no colour of its own.
+    let id = settings.palette.clone();
+    crate::appearance::apply_palette(&mut settings, &id);
     settings.rename_presets.truncate(32);
     // Fixed now that it is no longer a setting.
     settings.drag_hover_ms = Settings::default().drag_hover_ms;
     settings.palette_intensity = settings.palette_intensity.min(100);
+    settings.glass_strength = settings.glass_strength.min(100);
     // No longer choices: folders always show sizes, remember their view and
     // reopen as they were left.
     settings.folder_sizes = true;
     settings.remember_folder_looks = true;
     settings.restore_layout = true;
     settings.location_order.truncate(64);
+    settings.network_places.truncate(64);
     settings.hidden_locations.truncate(64);
     settings.worktree_repos.truncate(64);
     settings.agent_folders.truncate(64);
@@ -517,7 +537,7 @@ mod tests {
         assert_eq!(moved.glass_version, GLASS_VERSION);
         // Presets change how see-through the glass is, never its colour.
         let mut tinted = moved.clone();
-        crate::appearance::Preset::Tinted.apply(&mut tinted);
+        crate::appearance::Preset::Clear.apply(&mut tinted);
         assert_eq!(tinted.shell_saturation, moved.shell_saturation);
     }
     #[test]
@@ -531,7 +551,10 @@ mod tests {
                 settings.shell_saturation,
                 settings.shell_lightness
             ),
-            (360, 100, 30)
+            {
+                let own = crate::appearance::palette_tint(crate::appearance::named(&settings.palette));
+                (own.0, own.1, own.2)
+            },
         );
         assert_eq!(
             (settings.sidebar_opacity, settings.background_opacity),
@@ -544,7 +567,7 @@ mod tests {
         assert_eq!(defaults.glass_version, GLASS_VERSION);
     }
     #[test]
-    fn old_black_glass_becomes_the_frost_tint_once_and_chosen_tints_stay() {
+    fn old_black_glass_becomes_frost_and_the_tint_follows_the_palette() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("settings.json");
         std::fs::write(&file, r#"{"glass":true,"glass_opacity":72,"shell_hue":0,"shell_saturation":0,"shell_lightness":0,"sidebar_opacity":0,"background_blur":false}"#).unwrap();
@@ -565,33 +588,19 @@ mod tests {
         assert_eq!(settings.glass_opacity, 62, "capped to the preset's opacity");
         assert_eq!(settings.background_effect, crate::background::Effect::None);
         assert_eq!(settings.glass_version, GLASS_VERSION);
-        // A tint someone picked survives, and the migration runs only once.
+        // A tint picked with the old sliders gives way to the palette's, and
+        // the coloured preset to Frost.
         std::fs::write(
             &file,
-            r#"{"shell_hue":30,"shell_saturation":40,"shell_lightness":12}"#,
+            r#"{"glass":true,"glass_version":4,"palette":"moss","shell_hue":30,"shell_saturation":40,"shell_lightness":12,"glass_opacity":74,"sidebar_opacity":60}"#,
         )
         .unwrap();
         let chosen = read(temp.path());
         assert_eq!(
-            (
-                chosen.shell_hue,
-                chosen.shell_saturation,
-                chosen.shell_lightness
-            ),
-            (30, 40, 12)
+            (chosen.shell_hue, chosen.shell_saturation, chosen.shell_lightness),
+            crate::appearance::palette_tint(crate::appearance::named("moss"))
         );
-        std::fs::write(
-            &file,
-            format!(
-                r#"{{"glass_version":{GLASS_VERSION},"shell_saturation":0,"shell_lightness":0}}"#
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            read(temp.path()).shell_lightness,
-            0,
-            "a later black choice is kept"
-        );
+        assert_eq!((chosen.glass_opacity, chosen.sidebar_opacity), (62, 40));
     }
     #[test]
     fn a_temporary_windows_reader_lock_does_not_lose_the_latest_preferences() {

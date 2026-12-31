@@ -1,4 +1,4 @@
-//! The shelf: a place in the sidebar to gather files from several folders,
+//! The shelf: a tray floating over the files to gather files from several folders,
 //! then move or copy them all into one. Drop files on it (or "Add to shelf"
 //! from the palette), browse to the destination and press Move here or Copy
 //! here, or drag the shelf onto a folder. The shelf lasts for the session.
@@ -9,14 +9,14 @@ use gpui_component_assets::IconName as Glyph;
 const SHOWN: usize = 4;
 
 /// The drop zone's height.
-const ZONE: f32 = 40.;
+const ZONE: f32 = 52.;
 
 /// What the shelf shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Look {
     #[default]
     Nothing,
-    /// Empty, while something is dragged.
+    /// Empty, while files are dragged.
     Zone,
     /// Holding items.
     Card,
@@ -122,26 +122,29 @@ impl Seek {
         cx.notify();
     }
 
+    /// Files started moving over the window: the shelf offers itself.
+    pub(super) fn note_file_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.file_drag {
+            self.file_drag = true;
+            cx.notify();
+        }
+    }
+
     /// The shelf's frame, which takes files, tabs and sidebar places. Under
     /// a drag it answers with one quiet tint, nothing more.
-    fn shelf_frame(&self, zone: bool, p: crate::appearance::Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn shelf_frame(&self, p: crate::appearance::Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let under = crate::appearance::modal_surface(p);
         let over = move |style: StyleRefinement| {
-            style.bg(p.accent.opacity(0.08)).border_color(p.accent.opacity(0.6)).text_color(p.accent)
+            style.bg(under.blend(p.accent.opacity(0.16))).border_color(p.accent.opacity(0.6))
         };
-        div()
+        crate::liquid::float(div(), p)
             .id("shelf")
-            .mx_2()
-            .mb_2()
-            .p_2()
+            .occlude()
+            .w(px(300.))
+            .p(px(12.))
             .flex()
             .flex_col()
-            .gap_1()
-            .rounded(crate::tokens::RADIUS_CARD)
-            .border_1()
-            // The empty zone is only an outline, so it reads as a place to
-            // drop rather than one more card.
-            .when(zone, |d| d.border_dashed().border_color(p.muted.opacity(0.4)))
-            .when(!zone, |d| d.border_color(p.line).bg(p.control))
+            .rounded(px(16.))
             .drag_over::<super::daily::FilesDrag>(move |style, _, _, _| over(style))
             .drag_over::<super::panes::TabDrag>(move |style, _, _, _| over(style))
             .drag_over::<super::drag_split::PlaceDrag>(move |style, _, _, _| over(style))
@@ -169,34 +172,42 @@ impl Seek {
             }))
     }
 
-    /// The empty shelf shown while something is dragged: one line, the
-    /// icon and the words centred with room between them.
+    /// The empty shelf shown while files are dragged: the icon and the words,
+    /// centred, on a pane tinted with the accent.
     fn shelf_zone(&self, p: crate::appearance::Palette, cx: &mut Context<Self>) -> AnyElement {
-        self.shelf_frame(true, p, cx)
+        self.shelf_frame(p, cx)
+            .w(px(220.))
             .h(px(ZONE))
             .p_0()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(8.))
-            .text_size(crate::tokens::TEXT_SMALL)
-            .text_color(p.muted)
-            .child(Icon::new(Glyph::Inbox).size(px(14.)))
-            .child("Drop to shelve")
+            .gap(px(9.))
+            .bg(crate::appearance::modal_surface(p).blend(p.accent.opacity(0.09)))
+            .border_color(p.accent.opacity(0.34))
+            .text_size(crate::tokens::TEXT_BODY)
+            .line_height(px(18.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(Icon::new(Glyph::Inbox).size(px(17.)).text_color(p.accent))
+            .child("Keep on the shelf")
             .into_any_element()
     }
 
-    /// The shelf in the sidebar: a drop zone while something is dragged, and
-    /// a small card with its items and actions when it holds any. The zone
-    /// eases open and closed, and the card fades in, so the sidebar never
-    /// jumps under the pointer.
+    /// Whether the shelf is easing away, still to be drawn.
+    pub(super) fn shelf_moving(&self, cx: &App) -> bool {
+        let shown = self.shelf_shown.get();
+        self.file_drag && cx.has_active_drag() || shown.now != Look::Nothing || shown.at.is_some_and(|at| at.elapsed() < crate::motion::EXIT)
+    }
+
+    /// The tray: a drop zone while files are dragged, and its items and
+    /// actions when it holds any.
     pub(super) fn shelf_view(&self, p: crate::appearance::Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Items moved or deleted since they were shelved are left out.
         let shelf = present(&self.shelf);
         let count = shelf.len();
         let now = if count > 0 {
             Look::Card
-        } else if cx.has_active_drag() {
+        } else if self.file_drag && cx.has_active_drag() {
             Look::Zone
         } else {
             Look::Nothing
@@ -205,14 +216,12 @@ impl Seek {
         self.shelf_shown.set(shown);
         let fresh = shown.at.is_some_and(|at| at.elapsed() < crate::motion::ENTER) && crate::motion::enabled();
         let key = ("shelf-motion", shown.turn as usize);
-        // The zone's height with its margin, eased from or to nothing.
         let sized = |zone: AnyElement, opening: bool| {
             div()
-                .overflow_hidden()
                 .child(zone)
                 .with_animation(key, if opening { crate::motion::enter() } else { crate::motion::exit() }, move |el, t| {
                     let t = if opening { t } else { 1. - t };
-                    el.h(px((ZONE + 8.) * t)).opacity(t)
+                    el.opacity(t).mt(px(8. * (1. - t)))
                 })
                 .into_any_element()
         };
@@ -229,7 +238,7 @@ impl Seek {
                 _ => None,
             };
         }
-        let mut card = self.shelf_frame(false, p, cx);
+        let mut card = self.shelf_frame(p, cx);
         let paths = Arc::new(shelf.clone());
         let drag = super::daily::FilesDrag {
             label: if count == 1 {
@@ -262,45 +271,46 @@ impl Seek {
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .child(Icon::new(glyph).size(px(13.)))
         };
-        let action = |id: &'static str, moving: bool, glyph: Glyph, cx: &mut Context<Self>| {
-            let verb = if moving { "Move" } else { "Copy" };
-            let label = match &here {
-                Some(name) => format!("{verb} into {name}"),
+        let action = |id: &'static str, moving: bool, cx: &mut Context<Self>| {
+            let verb = if moving { "Move here" } else { "Copy here" };
+            let tip = match &here {
+                Some(name) => format!("{} into {name}", if moving { "Move" } else { "Copy" }),
                 None => "Open a folder to move or copy into".into(),
             };
-            icon_button(id.into(), label, glyph, here.is_some()).when(here.is_some(), |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| this.shelf_to_here(moving, window, cx)))
-            })
+            let kind = if moving { crate::liquid::Pane::Main } else { crate::liquid::Pane::Plain };
+            div().flex_1().child(
+                crate::liquid::button(Button::new(id), kind, p, cx)
+                    .h(px(crate::tokens::even_device_height(30.)))
+                    .w_full()
+                    .rounded(crate::tokens::RADIUS_CONTROL)
+                    .accessibility_label(tip.clone())
+                    .tooltip(tip)
+                    .disabled(here.is_none())
+                    .child(super::interface::button_text(verb))
+                    .on_click(cx.listener(move |this, _, window, cx| this.shelf_to_here(moving, window, cx))),
+            )
         };
-        // One row: what it is and how many, then what to do with it.
         card = card
             .on_drag(drag, |drag, offset, _, cx| super::drag_preview::near_cursor(drag.clone(), offset, cx))
             .child(
                 div()
                     .h(px(24.))
-                    .pl_1()
+                    .mb(px(6.))
+                    .pl(px(6.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .text_size(crate::tokens::TEXT_SMALL)
-                    .text_color(p.muted)
-                    .child(Icon::new(Glyph::Inbox).size(px(14.)))
-                    .child(div().text_color(p.text).child("Shelf"))
-                    .child(div().flex_1().child(count.to_string()))
+                    .gap(px(7.))
+                    .text_size(crate::tokens::TEXT_BODY)
+                    .line_height(px(18.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Shelf"))
+                    .child(div().flex_1().text_color(p.muted).child(count.to_string()))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(action("shelf-move", true, Glyph::FolderInput, cx))
-                            .child(action("shelf-copy", false, Glyph::Copy, cx))
-                            .child(
-                                icon_button("shelf-clear".into(), "Clear the shelf".into(), Glyph::Close, true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shelf.clear();
-                                        cx.notify();
-                                    })),
-                            ),
+                        icon_button("shelf-clear".into(), "Clear the shelf".into(), Glyph::Close, true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.shelf.clear();
+                                cx.notify();
+                            }),
+                        ),
                     ),
             );
         for path in shelf.iter().take(SHOWN) {
@@ -313,19 +323,22 @@ impl Seek {
                 div()
                     .id(SharedString::from(format!("shelf-item-{key}")))
                     .group("shelf-item")
-                    .h(px(26.))
-                    .pl_1()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .px(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(6.))
+                    .rounded(crate::tokens::RADIUS_ROW)
                     .hover(move |s| s.bg(p.hover))
-                    .text_size(crate::tokens::TEXT_SMALL)
+                    .text_size(crate::tokens::TEXT_BODY)
                     .text_color(p.text)
                     .child(
-                        Icon::new(if folder { Glyph::Folder } else { Glyph::File })
-                            .size(px(14.))
-                            .text_color(p.muted),
+                        img(crate::icons::type_icon(path, folder)
+                            .unwrap_or_else(|| self.atlas.get(crate::icons::kind(path, folder))))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(
@@ -347,8 +360,8 @@ impl Seek {
         if count > SHOWN {
             card = card.child(
                 div()
-                    .h(px(22.))
-                    .pl_1()
+                    .h(px(26.))
+                    .pl(px(32.))
                     .flex()
                     .items_center()
                     .text_size(crate::tokens::TEXT_SMALL)
@@ -356,6 +369,14 @@ impl Seek {
                     .child(format!("{} more", count - SHOWN)),
             );
         }
+        card = card.child(
+            div()
+                .mt(px(10.))
+                .flex()
+                .gap(px(8.))
+                .child(action("shelf-copy", false, cx))
+                .child(action("shelf-move", true, cx)),
+        );
         if fresh && shown.was != Look::Card {
             return Some(
                 card.with_animation(key, crate::motion::enter(), |el, t| el.opacity(t)).into_any_element(),

@@ -18,10 +18,31 @@ fn key(path: &Path) -> Vec<u8> {
     k.make_ascii_lowercase();
     k
 }
+/// What an empty listing of `folder` says.
+pub fn nothing_in(folder: &Path) -> &'static str {
+    if crate::network::server_of(folder).is_some() {
+        "This computer shares no folders."
+    } else {
+        "This folder has no visible items."
+    }
+}
 pub fn read(folder: &Path) -> Result<Vec<Found>, String> {
     // A ZIP file, or a folder inside one, lists its entries read-only.
     if let Some((zip, inner)) = crate::archive::split(folder) {
         return crate::archive::list(&zip, &inner);
+    }
+    // A computer on the network holds the folders it shares.
+    if let Some(server) = crate::network::server_of(folder) {
+        return Ok(crate::network::shares(&server)?
+            .into_iter()
+            .map(|share| Found {
+                path: PathBuf::from(format!(r"\\{server}\{share}")),
+                kind: seek_engine::walk::KIND_DIR,
+                size: 0,
+                mtime: 0,
+                score: 0,
+            })
+            .collect());
     }
     if !std::fs::metadata(folder)
         .map_err(|e| e.to_string())?

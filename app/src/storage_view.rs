@@ -1,12 +1,11 @@
 //! Storage overview (Phase 9.1), shown in place of the file list: free space,
-//! a coloured bar by category, and the largest folders with drill-down. All
+//! the drive as one band by kind, and the largest folders and files. All
 //! numbers come from the index (seek_engine Engine::storage), never a walk of
 //! the disk; measuring is bounded and says why it stopped.
 use super::*;
 use super::interface::thousands;
 use seek_engine::live::storage::{CATEGORIES, Storage};
 use gpui_component::menu::DropdownMenu;
-use gpui_component_assets::IconName as Glyph;
 use std::sync::atomic::AtomicBool;
 
 pub(super) struct StoragePage {
@@ -30,11 +29,18 @@ pub(super) struct StoragePage {
     /// bottom) into view once the measurement has laid the page out.
     scroll: ScrollHandle,
     reveal_duplicates: bool,
+    /// The kind pointed at, on the band or in its key.
+    lit: Option<usize>,
+    /// Lists opened past their first rows.
+    all_folders: bool,
+    all_files: bool,
     /// A search started from Jump: show its results when they arrive.
     reveal_results: bool,
     _task: Task<()>,
 }
 
+/// Rows a list shows before "Show more".
+const ROWS: usize = 8;
 /// How long one measurement may run before it reports what it has.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -94,24 +100,59 @@ fn cluster_size(root: &std::path::Path) -> u64 {
     }
 }
 
-/// Each category's tint; Windows and Other stay neutral.
-pub(super) fn category_color(index: usize, p: crate::appearance::Palette) -> Hsla {
-    // Ten hues spaced far apart so neighbours never blur together, lighter on
-    // dark themes and deeper on light ones. Windows and Other stay quiet.
-    let dark = p.text.l > 0.5;
-    let (s, l) = if dark { (0.68, 0.62) } else { (0.62, 0.46) };
-    let hue = |deg: f32| hsla(deg / 360., s, l, 1.);
-    match index {
-        0 => hue(265.), // Developer: violet
-        1 => hue(214.), // Apps: blue
-        2 => hsla(215. / 360., 0.16, if dark { 0.58 } else { 0.5 }, 1.), // Windows: slate
-        3 => hue(40.),  // Documents: amber
-        4 => hue(328.), // Pictures: pink
-        5 => hue(6.),   // Videos: red
-        6 => hue(145.), // Music: green
-        7 => hue(188.), // Cloud: cyan
-        8 => hue(82.),  // Temp and caches: lime
-        _ => hsla(0., 0., if dark { 0.5 } else { 0.62 }, 1.), // Other: grey
+/// What a tool on this page says before it has run: its icon, what it does in
+/// a line, and nothing else.
+pub(super) fn invitation(icon: &'static str, title: &'static str, text: String, p: crate::appearance::Palette) -> Div {
+    use crate::tokens::*;
+    div()
+        .px_4()
+        .py(px(18.))
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .child(
+            div()
+                .size(px(40.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(11.))
+                .map(|d| if p.glass.on { crate::liquid::raised(d, &p.glass) } else { d.bg(p.text.opacity(0.06)) })
+                .child(Icon::empty().path(icon).size(px(19.)).text_color(p.accent)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(div().text_size(TEXT_BODY).line_height(px(19.)).font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(TEXT_SMALL).line_height(px(17.)).text_color(p.muted).child(text)),
+        )
+}
+
+/// Where a file is, short enough to read: the last folders of its path, from
+/// the person's own folder where it is inside it.
+pub(super) fn trail(folder: &std::path::Path) -> String {
+    let text = folder.to_string_lossy();
+    let plain = PathBuf::from(text.trim_start_matches(r"\\?\"));
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let inside = home.as_deref().and_then(|home| plain.strip_prefix(home).ok());
+    let parts: Vec<String> = match inside {
+        Some(rest) if rest.as_os_str().is_empty() => return "Your folder".into(),
+        Some(rest) => rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect(),
+        None => plain
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::RootDir))
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect(),
+    };
+    if parts.len() > 3 {
+        format!("… › {}", parts[parts.len() - 3..].join(" › "))
+    } else {
+        parts.join(" › ")
     }
 }
 
@@ -225,6 +266,9 @@ impl Seek {
             scroll: ScrollHandle::new(),
             reveal_duplicates: false,
             reveal_results: false,
+            lit: None,
+            all_folders: false,
+            all_files: false,
             _task: Task::ready(()),
         });
         self.refresh_capacity(cx);
@@ -263,6 +307,7 @@ impl Seek {
     }
 
     pub(super) fn close_storage(&mut self) {
+        self.this_pc = None;
         if let Some(page) = self.storage_page.take() {
             page.cancel.store(true, Ordering::Relaxed);
         }
@@ -371,6 +416,26 @@ impl Seek {
         cx.notify();
     }
 
+    /// Sends one of the largest files to the Recycle Bin, with the usual Undo.
+    fn recycle_large_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.files_pending;
+        self.run_file_op(crate::file_ops::Operation::Recycle { paths: vec![path.clone()] }, window, cx);
+        if self.files_pending == before {
+            return;
+        }
+        // Off the lists now; the next measurement has the new sizes.
+        for report in self
+            .storage_page
+            .iter_mut()
+            .filter_map(|page| page.report.as_mut())
+            .chain(self.storage_cache.values_mut())
+        {
+            report.largest.retain(|(p, _)| *p != path);
+        }
+        self.cleanup_changed(cx);
+        cx.notify();
+    }
+
     pub(super) fn storage_view(
         &self,
         p: crate::appearance::Palette,
@@ -394,7 +459,7 @@ impl Seek {
         }
         let drive_name = page.drive.to_string_lossy().trim_start_matches(r"\\?\").to_string();
         let picker = super::settings_view::choice_control("storage-drive", drive_name.clone(), p, cx)
-            .h(BUTTON_HEIGHT)
+            .h(button_height())
             .w(px(180.))
             .dropdown_menu(move |menu, window, _| {
                 let mut menu = super::daily::menu_style(menu, window);
@@ -431,122 +496,117 @@ impl Seek {
                 human(report.on_disk)
             )
         };
-        // Two bars: the drive (used against free), then what this
-        // measurement found, by category, scaled to fill its own bar so the
-        // shares can be read even when it covers a small part of the drive.
-        let used = capacity
-            .as_ref()
-            .map(|c| c.total.saturating_sub(c.free));
+        // One band: the drive by kind with its free space, or, inside a
+        // folder, that folder's own contents.
         let measured: u64 = report.categories.iter().map(|(b, _)| *b).sum();
-        let mut order: Vec<usize> = (0..CATEGORIES.len()).collect();
-        order.sort_by(|a, b| report.categories[*b].0.cmp(&report.categories[*a].0));
-        let drive_anim = page.drive_anim;
-        let bar_anim = page.bar_anim;
-        let motion_on = self.motion_enabled;
-        let track = |h: f32| {
-            div()
-                .h(px(h))
-                .w_full()
-                .flex()
-                .rounded(px(h / 2.))
-                .overflow_hidden()
-                .bg(p.text.opacity(0.08))
+        let mut kinds: Vec<(usize, u64)> =
+            report.categories.iter().enumerate().map(|(i, (bytes, _))| (i, *bytes)).collect();
+        kinds.sort_by(|a, b| b.1.cmp(&a.1));
+        let drive = capacity.as_ref().filter(|_| at_drive);
+        let (used, whole) = match drive {
+            Some(c) => (c.total.saturating_sub(c.free), c.total),
+            None => (measured, measured),
         };
-        // One pill, clipped round at both ends. Every kind in the key shows
-        // in the bar in its own colour: a kind under a pixel would otherwise
-        // blend into its neighbours as a colour the key doesn't have, so each
-        // gets at least 3px, taken from the largest (flex shrinks in
-        // proportion to size), and a 2px gap keeps colours apart. The key
-        // gives the exact shares.
-        let segment = |key: String, share: f32, color: Hsla| {
-            div()
-                .h_full()
-                .w(relative(share))
-                .min_w(px(3.))
-                .flex_shrink_1()
-                .bg(color)
-                .with_animation(
-                    SharedString::from(key),
-                    crate::motion::enter(),
-                    move |d, t| if motion_on { d.w(relative(share * t)) } else { d },
-                )
+        // What the ticked cleanup frees at once on this drive.
+        let frees = if at_drive { self.cleanup_frees(&page.drive) } else { 0 };
+        let stretches = super::storage_chart::stretches(&kinds, used, whole);
+        let colors = crate::appearance::kind_colors(&self.preferences.palette, p.text.l > 0.5);
+        let lit = page.lit;
+        let hover = |kind: usize| {
+            cx.listener(move |this: &mut Self, over: &bool, _, cx| {
+                if let Some(page) = &mut this.storage_page {
+                    let next = if *over { Some(kind) } else { page.lit.filter(|lit| *lit != kind) };
+                    if next != page.lit {
+                        page.lit = next;
+                        cx.notify();
+                    }
+                }
+            })
         };
-        let drive_bar = used.zip(capacity.as_ref()).map(|(used, c)| {
-            track(6.).child(segment(
-                format!("storage-drive-{drive_name}-{drive_anim}"),
-                used as f32 / c.total.max(1) as f32,
-                p.text.opacity(0.55),
-            ))
-        });
-        let mut bar = track(10.).gap(px(2.));
-        for (n, index) in order.iter().enumerate() {
-            let bytes = report.categories[*index].0;
-            if bytes == 0 {
-                continue;
+        // The band's stretches answer the pointer like the key does.
+        let mut spots = div().absolute().inset_0();
+        for stretch in &stretches {
+            if let Some(kind) = stretch.kind {
+                let (bytes, files) = report.categories[kind];
+                spots = spots.child(
+                    div()
+                        .id(("storage-stretch", kind))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(stretch.from))
+                        .w(relative(stretch.to - stretch.from))
+                        .on_hover(hover(kind))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(format!(
+                                "{} · {} · {} files",
+                                CATEGORIES[kind],
+                                human(bytes),
+                                thousands(files as usize)
+                            ))
+                            .build(window, cx)
+                        }),
+                );
             }
-            bar = bar.child(segment(
-                format!("storage-bar-{bar_anim}-{n}"),
-                bytes as f32 / measured.max(1) as f32,
-                category_color(*index, p),
-            ));
         }
-        let mut legend = div().w_full().grid().grid_cols(3).gap_x_6().gap_y_2();
-        for index in order {
-            let (bytes, files) = report.categories[index];
-            if bytes == 0 {
-                continue;
-            }
+        let back = frees as f32 / whole.max(1) as f32;
+        let band = div()
+            .relative()
+            .w_full()
+            .h(px(super::storage_chart::HEIGHT))
+            .child(if self.motion_enabled {
+                div()
+                    .size_full()
+                    .with_animation(
+                        SharedString::from(format!("storage-band-{}-{}", page.drive_anim, page.bar_anim)),
+                        crate::motion::enter(),
+                        move |d, t| d.child(super::storage_chart::band(stretches.clone(), back, lit, t, colors, p)),
+                    )
+                    .into_any_element()
+            } else {
+                super::storage_chart::band(stretches.clone(), back, lit, 1., colors, p).into_any_element()
+            })
+            .child(spots);
+        let mut legend = div().w_full().grid().grid_cols(3).gap_x_4().gap_y(px(2.));
+        for (kind, bytes) in kinds.iter().copied().filter(|(_, bytes)| *bytes > 0) {
+            let files = report.categories[kind].1;
             let share = bytes as f64 * 100. / measured.max(1) as f64;
+            let dimmed = lit.is_some_and(|lit| lit != kind);
             legend = legend.child(
                 div()
-                    .id(("storage-category", index))
+                    .id(("storage-category", kind))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(RADIUS_ROW)
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .min_w_0()
+                    .text_size(TEXT_SMALL)
+                    .when(lit == Some(kind), |d| d.bg(p.hover))
+                    .when(dimmed, |d| d.opacity(0.55))
+                    .on_hover(hover(kind))
                     .child(
                         div()
-                            .size(px(10.))
+                            .size(px(11.))
                             .flex_shrink_0()
-                            .rounded(px(3.))
-                            .bg(category_color(index, p)),
+                            .rounded(px(3.5))
+                            .bg(super::storage_chart::paint(colors[kind])),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(TEXT_SMALL)
-                            .child(CATEGORIES[index]),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(CATEGORIES[kind]))
                     .child(
                         div()
                             .flex_shrink_0()
                             .font_family(FONT_MONO)
-                            .text_size(TEXT_SMALL)
                             .text_color(p.muted)
                             .child(format!("{} · {}", human(bytes), percent(share))),
                     )
                     .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(format!(
-                            "{} files",
-                            thousands(files as usize)
-                        ))
-                        .build(window, cx)
+                        gpui_component::tooltip::Tooltip::new(format!("{} files", thousands(files as usize)))
+                            .build(window, cx)
                     }),
             );
         }
-        let measured_label = div()
-            .flex()
-            .items_baseline()
-            .justify_between()
-            .text_size(TEXT_SMALL)
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(if page.scope == page.drive { "By kind" } else { "By kind, in this folder" }),
-            )
-            .child(div().text_color(p.muted).child(format!("{} measured", human(measured))));
         let summary = div()
             .p_5()
             .flex()
@@ -574,12 +634,12 @@ impl Seek {
                                 div()
                                     .text_size(TEXT_TITLE)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(match &capacity {
+                                    .child(match drive {
                                         Some(c) => format!("{} free of {}", human(c.free), human(c.total)),
                                         None => human(report.bytes),
                                     }),
                             )
-                            .when_some(capacity.as_ref(), |d, c| {
+                            .when_some(drive, |d, c| {
                                 let used = c.total.saturating_sub(c.free);
                                 d.child(
                                     div()
@@ -600,28 +660,16 @@ impl Seek {
                             .child(status),
                     ),
             )
-            .children(drive_bar)
-            .when(measured > 0, |d| d.child(measured_label).child(bar).child(legend))
-            .when(measured == 0 && page.measuring, |d| {
+            .child(band)
+            .when(frees > 0, |d| {
                 d.child(
                     div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
                         .text_size(TEXT_SMALL)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(if page.scope == page.drive {
-                                    "By kind"
-                                } else {
-                                    "By kind, in this folder"
-                                }),
-                        )
-                        .child(div().text_color(p.muted).child("Measuring…")),
+                        .text_color(p.muted)
+                        .child(format!("Hatched: the {} your ticked cleanup below gives back", human(frees))),
                 )
-                .child(track(10.))
-            });
+            })
+            .when(measured > 0, |d| d.child(legend));
         // Where we are: the drive, then each folder drilled into.
         let mut crumbs = div().flex().items_center().gap_1().text_size(TEXT_SMALL);
         let mut walk = page.drive.clone();
@@ -646,7 +694,7 @@ impl Seek {
                 Err(_) => vec![page.scope.to_string_lossy().into_owned()],
             }
         };
-        let mut parts = vec![(page.drive.clone(), "Largest folders".to_string())];
+        let mut parts = vec![(page.drive.clone(), drive_name.clone())];
         let outside = !at_top && rest.len() == 1 && PathBuf::from(&rest[0]).is_absolute();
         for part in rest {
             walk = if outside { PathBuf::from(&part) } else { walk.join(&part) };
@@ -674,61 +722,107 @@ impl Seek {
                     })),
             );
         }
-        let largest = report.children.first().map_or(1, |(_, b)| (*b).max(1));
-        let mut rows = div().flex().flex_col();
-        for (index, (path, bytes)) in report.children.iter().take(40).enumerate() {
-            let name = path
-                .file_name()
+        let title = |label: &'static str| {
+            div()
+                .h(crate::tokens::button_height())
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .text_size(TEXT_BODY)
+                .font_weight(FontWeight::MEDIUM)
+                .child(label)
+        };
+        // A list's row: its share of the largest one is a wash behind it.
+        let row = |id: ElementId, share: f32| {
+            div()
+                .id(id)
+                .group("storage-row")
+                .relative()
+                .h(px(44.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(RADIUS_CONTROL)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(2.))
+                        .bottom(px(2.))
+                        .w(relative(share.clamp(0., 1.)))
+                        .min_w(px(2.))
+                        .rounded(RADIUS_CONTROL)
+                        .bg(p.accent.opacity(0.10)),
+                )
+        };
+        let amount = |bytes: u64| {
+            div()
+                .flex_shrink_0()
+                .font_family(FONT_MONO)
+                .text_size(TEXT_SMALL)
+                .text_color(p.muted)
+                .child(human(bytes))
+        };
+        let name_of = |path: &std::path::Path| {
+            path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        };
+        let more = |id: &'static str, open: bool, rest: usize| {
+            super::settings_view::control(
+                id,
+                if open { "Show fewer".to_string() } else { format!("Show {rest} more") },
+                p,
+                cx,
+            )
+            .h(button_height())
+            .mt_1()
+        };
+        let nothing = |text: String| {
+            div()
+                .h(px(88.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(TEXT_SMALL)
+                .text_color(p.muted)
+                .child(text)
+        };
+        let waiting = matches!(
+            report.stopped.as_deref(),
+            Some("The index is still loading" | "This folder isn't in the index yet")
+        );
+        let empty = |what: &str| {
+            if page.measuring || waiting {
+                format!("Measuring {what}…")
+            } else {
+                match &report.stopped {
+                    Some(reason) => reason.clone(),
+                    None => format!("No {what} here"),
+                }
+            }
+        };
+        let folder_count = report.children.len().min(40);
+        let shown = if page.all_folders { folder_count } else { folder_count.min(ROWS) };
+        let largest = report.children.first().map_or(1, |(_, b)| (*b).max(1));
+        let mut folders = div().flex().flex_col();
+        for (index, (path, bytes)) in report.children.iter().take(shown).enumerate() {
             let target = path.clone();
-            let reveal = path.clone();
-            let share = *bytes as f64 / largest as f64;
-            rows = rows.child(
-                div()
-                    .id(("storage-folder", index))
-                    .h(px(38.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded(RADIUS_ROW)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.hover))
-                    .child(Icon::new(Glyph::Folder).size(px(15.)).text_color(p.muted))
-                    .child(div().w(px(220.)).flex_shrink_0().truncate().text_size(TEXT_BODY).child(name))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(6.))
-                            .rounded(px(3.))
-                            .bg(p.text.opacity(0.06))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded(px(3.))
-                                    .w(relative(share as f32))
-                                    .bg(p.accent.opacity(0.7)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(84.))
-                            .flex_shrink_0()
-                            .text_right()
-                            .font_family(FONT_MONO)
-                            .text_size(TEXT_SMALL)
-                            .text_color(p.muted)
-                            .child(human(*bytes)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.measure_storage(target.clone(), cx)
-                    }))
+            let open = path.clone();
+            folders = folders.child(
+                row(("storage-folder", index).into(), *bytes as f32 / largest as f32)
+                    .child(img(self.atlas.get(crate::icons::Kind::Folder)).size(px(20.)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(TEXT_BODY).child(name_of(path)))
+                    .child(amount(*bytes))
+                    .on_click(cx.listener(move |this, _, _, cx| this.measure_storage(target.clone(), cx)))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, window, cx| {
                             this.close_storage();
-                            this.scope_to(Some(reveal.clone()), window, cx);
+                            this.scope_to(Some(open.clone()), window, cx);
                         }),
                     )
                     .tooltip(|window, cx| {
@@ -737,84 +831,178 @@ impl Seek {
                     }),
             );
         }
-        if !at_drive && report.here > 0 {
-            rows = rows.child(
+        if folder_count == 0 {
+            folders = folders.child(nothing(empty("folders")));
+        }
+        if !at_top && report.here > 0 {
+            folders = folders.child(
                 div()
                     .h(px(34.))
-                    .px_3()
+                    .px(px(10.))
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_size(TEXT_SMALL)
                     .text_color(p.muted)
-                    .child("Files in this folder")
+                    .child("Files directly in this folder")
                     .child(div().font_family(FONT_MONO).child(human(report.here))),
             );
         }
+        if folder_count > ROWS {
+            folders = folders.child(
+                more("storage-all-folders", page.all_folders, folder_count - ROWS).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(page) = &mut this.storage_page {
+                            page.all_folders = !page.all_folders;
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+        }
+        let file_count = report.largest.len();
+        let shown = if page.all_files { file_count } else { file_count.min(ROWS) };
+        let largest = report.largest.first().map_or(1, |(_, b)| (*b).max(1));
+        let busy = self.files_pending != 0;
+        let mut files = div().flex().flex_col();
+        for (index, (path, bytes)) in report.largest.iter().take(shown).enumerate() {
+            let name = name_of(path);
+            let target = path.clone();
+            let recycled = path.clone();
+            // Where it is, from the folder being looked at.
+            let folder = path.parent().map_or_else(String::new, |parent| {
+                let parent = parent.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+                let scope = page.scope.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\').to_string();
+                match parent.get(scope.len()..) {
+                    Some(rest) if parent[..scope.len()].eq_ignore_ascii_case(&scope) => {
+                        let rest = rest.trim_matches('\\');
+                        if rest.is_empty() { "In this folder".into() } else { rest.replace('\\', " › ") }
+                    }
+                    _ => parent,
+                }
+            });
+            let icon = crate::icons::type_icon(path, false)
+                .unwrap_or_else(|| self.atlas.get(crate::icons::kind(path, false)));
+            files = files.child(
+                row(("storage-file", index).into(), *bytes as f32 / largest as f32)
+                    .child(img(icon).size(px(20.)).flex_shrink_0().object_fit(ObjectFit::Contain))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_size(TEXT_BODY).line_height(px(18.)).child(name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(TEXT_CAPTION)
+                                    .line_height(px(15.))
+                                    .text_color(p.muted)
+                                    .child(folder),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("storage-recycle", index))
+                            .role(Role::Button)
+                            .aria_label(format!("Move {name} to the Recycle Bin"))
+                            .invisible()
+                            .group_hover("storage-row", |d| d.visible())
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .text_color(p.muted)
+                            .when(!busy, |d| d.hover(move |s| s.bg(p.text.opacity(0.1)).text_color(p.text)))
+                            .child(Icon::empty().path("icons/trash.svg").size(px(15.)))
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new("Move to Recycle Bin").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.recycle_large_file(recycled.clone(), window, cx);
+                            })),
+                    )
+                    .child(amount(*bytes))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_storage();
+                        this.show_in_folder(target.clone(), window, cx);
+                    }))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Show in its folder").build(window, cx)
+                    }),
+            );
+        }
+        if file_count == 0 {
+            files = files.child(nothing(empty("files")));
+        }
+        if file_count > ROWS {
+            files = files.child(
+                more("storage-all-files", page.all_files, file_count - ROWS).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(page) = &mut this.storage_page {
+                            page.all_files = !page.all_files;
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+        }
+        // Side by side where they fit, one above the other in a narrow window.
+        let column = |label: &'static str, list: Div| {
+            div()
+                .flex_1()
+                .min_w(px(330.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(title(label))
+                .child(
+                    div()
+                        .p(px(6.))
+                        .rounded(RADIUS_CARD)
+                        .border_1()
+                        .border_color(p.text.opacity(0.1))
+                        .bg(p.settings_card)
+                        .child(list),
+                )
+        };
         let folders = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
+            .when(!at_top, |d| {
+                let drive = page.drive.clone();
+                let up = page
+                    .scope
+                    .parent()
+                    .filter(|parent| parent.starts_with(&page.drive) && parent != &page.drive.as_path())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or(drive);
+                d.child(
+                    div().px_1().flex().items_center().justify_between().child(crumbs).child(
+                        super::settings_view::control("storage-back", "Back", p, cx)
+                            .h(button_height())
+                            .on_click(cx.listener(move |this, _, _, cx| this.measure_storage(up.clone(), cx))),
+                    ),
+                )
+            })
             .child(
                 div()
-                    .px_1()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(crumbs)
-                    .when(!at_top, |d| {
-                        let drive = page.drive.clone();
-                        let up = page
-                            .scope
-                            .parent()
-                            .filter(|parent| parent.starts_with(&page.drive) && parent != &page.drive.as_path())
-                            .map(std::path::Path::to_path_buf)
-                            .unwrap_or(drive);
-                        d.child(
-                            super::settings_view::control("storage-back", "Back", p, cx)
-                                .h(BUTTON_HEIGHT)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.measure_storage(up.clone(), cx)
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .p_2()
-                    .rounded(RADIUS_CARD)
-                    .border_1()
-                    .border_color(p.text.opacity(0.1))
-                    .bg(p.settings_card)
-                    .child(if report.children.is_empty() && !page.measuring {
-                        let empty = match report.stopped.as_deref() {
-                            Some("The index is still loading" | "This folder isn't in the index yet") => {
-                                "Updating folder sizes…"
-                            }
-                            Some(reason) => reason,
-                            None => "No folders here",
-                        };
-                        div()
-                            .py_6()
-                            .text_center()
-                            .text_size(TEXT_SMALL)
-                            .text_color(p.muted)
-                            .child(empty.to_string())
-                            .into_any_element()
-                    } else if report.children.is_empty() && page.measuring {
-                        div()
-                            .py_6()
-                            .text_center()
-                            .text_size(TEXT_SMALL)
-                            .text_color(p.muted)
-                            .child("Measuring folders…")
-                            .into_any_element()
-                    } else {
-                        rows.into_any_element()
-                    }),
+                    .flex_wrap()
+                    .items_start()
+                    .gap_4()
+                    .child(column("Largest folders", folders))
+                    .child(column("Largest files", files)),
             );
         let return_tip = format!("Back to {} (Alt+Left / Esc)", self.return_folder_label());
-        div()
+        let clear_bar = self.cleanup_bar(p, cx);
+        let floating = clear_bar.is_some();
+        let page_view = div()
             .id("storage-page")
             .track_focus(&self.page_focus)
             .role(Role::Region)
@@ -824,7 +1012,6 @@ impl Seek {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&page.scroll)
-            .bg(p.pane)
             .child(
                 div()
                     .w_full()
@@ -846,14 +1033,7 @@ impl Seek {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .border_1()
-                            .border_color(rgba(0))
-                            .text_color(p.muted)
-                            .hover(move |s| {
-                                s.bg(p.accent.opacity(0.16))
-                                    .border_color(p.accent.opacity(0.40))
-                                    .text_color(p.text)
-                            })
+                            .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Plain, p))
                             .tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(return_tip.clone())
                                     .build(window, cx)
@@ -894,6 +1074,16 @@ impl Seek {
                     )
                     .child(div().w(px(32.)).flex_shrink_0()),
             )
+            // Room for the last row above the floating bar.
+            .when(floating, |d| d.child(div().h(px(72.)).flex_shrink_0()));
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(page_view)
+            .children(clear_bar)
             .into_any_element()
     }
 }

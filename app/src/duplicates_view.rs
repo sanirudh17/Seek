@@ -421,7 +421,7 @@ impl Seek {
         } else if state.running {
             div().child(
                 super::settings_view::control("stop-duplicates", "Stop", p, cx)
-                    .h(BUTTON_HEIGHT)
+                    .h(button_height())
                     .on_click(cx.listener(|this, _, _, cx| this.stop_duplicates(cx))),
             )
         } else {
@@ -439,12 +439,12 @@ impl Seek {
                         p,
                         cx,
                     )
-                    .h(BUTTON_HEIGHT)
+                    .h(button_height())
                     .on_click(cx.listener(|this, _, _, cx| this.find_duplicates(None, cx))),
                 )
                 .child(
                     super::settings_view::control("pick-duplicates", "In a folder…", p, cx)
-                        .h(BUTTON_HEIGHT)
+                        .h(button_height())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.pick_duplicates_folder(window, cx)
                         })),
@@ -513,7 +513,7 @@ impl Seek {
                     .child(
                         div().flex_shrink_0().child(
                             super::settings_view::control("duplicates-undo", "Undo", p, cx)
-                                .h(BUTTON_HEIGHT)
+                                .h(button_height())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.undo_duplicates(window, cx)
                                 })),
@@ -543,16 +543,19 @@ impl Seek {
         } else {
             match &state.report {
                 None => {
-                    card = card.child(note(
-                        "Search everywhere compares every file of 64 KB or more in your own folders, byte for byte. Windows, programs, app data (including hidden folders such as .codex), projects (Git repositories) and app document bundles are left out, because their copies are needed where they are. In a folder… checks one folder completely. Nothing is selected for you: tick the copies you want to move to the Recycle Bin.".into(),
+                    card = card.child(super::storage_view::invitation(
+                        "icons/copy.svg",
+                        "Find files you have twice",
+                        "Compares contents, not names. System files, apps and projects are left out.".into(),
+                        p,
                     ))
                 }
                 Some(report) if report.groups.is_empty() => {
-                    let mut text = format!("No duplicates among {} files in {place}.", report.files);
+                    let mut text = format!("{} files checked in {place}.", report.files);
                     if let Some(why) = &report.stopped {
                         text = format!("{why}. {text}");
                     }
-                    card = card.child(note(text));
+                    card = card.child(super::storage_view::invitation("icons/copy.svg", "No duplicates", text, p));
                 }
                 Some(report) => card = self.duplicate_results(report, card, p, cx),
             }
@@ -587,13 +590,10 @@ impl Seek {
             }
         }
         let groups = report.groups.len();
-        let mut summary = format!(
-            "{groups} {} · up to {} to free",
-            if groups == 1 { "group" } else { "groups" },
-            human(total)
-        );
+        let mut summary =
+            format!("to free in {groups} {}", if groups == 1 { "set of copies" } else { "sets of copies" });
         if let Some(why) = &report.stopped {
-            summary = format!("{why} · {summary}");
+            summary = format!("{summary} · {why}");
         }
         let rule = state.rule;
         let rules = super::settings_view::segmented(
@@ -643,7 +643,15 @@ impl Seek {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(div().text_size(TEXT_SMALL).text_color(p.muted).child(summary))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_size(TEXT_TITLE).font_weight(FontWeight::SEMIBOLD).child(human(total)))
+                            .child(div().min_w_0().truncate().text_size(TEXT_SMALL).text_color(p.muted).child(summary)),
+                    )
                     .children(view),
             )
             .child(
@@ -655,7 +663,7 @@ impl Seek {
                     .gap_2()
                     .child(
                         super::settings_view::control("duplicates-select", "Select extras, keeping", p, cx)
-                            .h(BUTTON_HEIGHT)
+                            .h(button_height())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.duplicates.select_extras();
                                 cx.notify();
@@ -665,7 +673,7 @@ impl Seek {
                     .when(chosen > 0, |d| {
                         d.child(
                             super::settings_view::control("duplicates-clear", "Clear", p, cx)
-                                .h(BUTTON_HEIGHT)
+                                .h(button_height())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.duplicates.clear();
                                     cx.notify();
@@ -693,20 +701,18 @@ impl Seek {
                     .text_size(TEXT_SMALL)
                     .text_color(p.muted)
                     .child(if chosen == 0 {
-                        "Tick the copies to move to the Recycle Bin".to_string()
+                        "Tick the copies you don't need".to_string()
                     } else {
-                        "One copy of each file always stays · Undo puts them back".to_string()
+                        "One of each always stays".to_string()
                     }),
             )
             .child(
                 div().flex_shrink_0().child(
                     Button::new("duplicates-recycle")
-                        .h(BUTTON_HEIGHT)
+                        .h(button_height())
                         .px_3()
                         .rounded(RADIUS_CONTROL)
-                        .bg(p.text)
-                        .text_color(crate::appearance::modal_surface(p))
-                        .font_weight(FontWeight::MEDIUM)
+                        .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
                         .disabled(chosen == 0 || self.files_pending != 0 || state.checking)
                         .child(super::interface::button_text(if state.checking {
                             "Checking…".to_string()
@@ -731,7 +737,7 @@ impl Seek {
         (left > 0).then(|| {
             div().px_4().py_3().border_t_1().border_color(p.line).child(
                 super::settings_view::control(id, format!("Show {} more", left.min(PAGE)), p, cx)
-                    .h(BUTTON_HEIGHT)
+                    .h(button_height())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.duplicates.shown += PAGE;
                         cx.notify();
@@ -761,18 +767,22 @@ impl Seek {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let icon = crate::icons::type_icon(&group.copies[0].path, false)
+                .unwrap_or_else(|| self.atlas.get(crate::icons::kind(&group.copies[0].path, false)));
             let mut block = div()
                 .px_4()
                 .py_3()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(2.))
                 .when(index > 0, |d| d.border_t_1().border_color(p.line))
                 .child(
                     div()
+                        .mb(px(2.))
                         .flex()
-                        .items_baseline()
-                        .gap_3()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(img(icon).size(px(20.)).flex_shrink_0().object_fit(ObjectFit::Contain))
                         .child(
                             div()
                                 .flex_1()
@@ -788,29 +798,30 @@ impl Seek {
                                 .text_size(TEXT_SMALL)
                                 .text_color(p.muted)
                                 .child(format!(
-                                    "{} copies · {} each{}",
+                                    "{}{} × {}",
+                                    if names_differ { "other names · " } else { "" },
                                     group.copies.len(),
                                     human(group.size),
-                                    if names_differ { " · same contents, different names" } else { "" }
                                 )),
                         ),
                 );
             for (i, copy) in group.copies.iter().enumerate() {
                 let ticked = state.ticked.contains(&(index, i));
                 let folder = if names_differ {
-                    copy.path.to_string_lossy().into_owned()
+                    super::storage_view::trail(&copy.path)
                 } else {
-                    copy.path
-                        .parent()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .unwrap_or_default()
+                    copy.path.parent().map(super::storage_view::trail).unwrap_or_default()
                 };
+                let whole = SharedString::from(copy.path.to_string_lossy().into_owned());
                 block = block.child(
                     div()
-                        .h(px(26.))
+                        .id(("duplicate-copy", index * 1_000 + i))
+                        .h(px(28.))
+                        .pl(px(2.))
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .gap(px(12.))
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(whole.clone()).build(window, cx))
                         .child(
                             Checkbox::new(("duplicate", index * 1_000 + i))
                                 .checked(ticked)
@@ -840,7 +851,7 @@ impl Seek {
                                     .flex_shrink_0()
                                     .text_size(TEXT_SMALL)
                                     .text_color(p.muted)
-                                    .child("Recycle"),
+                                    .child("To the Recycle Bin"),
                             )
                         }),
                 );

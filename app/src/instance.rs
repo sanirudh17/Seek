@@ -56,6 +56,19 @@ static CLOSING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 /// hands over the single-instance lock without a 10-second delay.
 static RELAUNCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// Raised to bring this Seek forward and open what the request file names.
+static WAKE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Does to this Seek what a second launch would: comes forward and opens the
+/// item left in `request_file`.
+pub fn wake() {
+    if let Some(event) = WAKE.get() {
+        unsafe {
+            SetEvent(*event as HANDLE);
+        }
+    }
+}
+
 /// Tells a Seek started now that this one is on its way out (it still has its
 /// index to save), so the new one waits and opens its own window instead of
 /// asking this one to come forward.
@@ -186,6 +199,7 @@ pub fn acquire(data: &Path, request: Option<&Path>) -> Result<Option<Instance>, 
         handle: event as usize,
         stop: AtomicBool::new(false),
     });
+    let _ = WAKE.set(event as usize);
     let worker = signal.clone();
     let (tx, rx) = async_channel::bounded(1);
     std::thread::Builder::new()
@@ -225,28 +239,26 @@ pub fn hwnd(window: &gpui::Window) -> Option<HWND> {
         _ => None,
     }
 }
-/// Set while the window is hidden by "Keep running in the background".
-static HIDDEN_TO_STAY_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Whether Seek's window is on screen (not hidden to the background).
-pub fn is_visible(window: &gpui::Window) -> bool {
-    hwnd(window).is_some_and(|hwnd| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0 })
-}
 /// Whether Seek's window is minimized to the taskbar.
 pub fn is_minimized(window: &gpui::Window) -> bool {
     hwnd(window).is_some_and(|hwnd| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) != 0 })
 }
-/// Closing with "Keep running in the background": hide, don't exit.
-pub fn hide(window: &gpui::Window) {
-    if let Some(h) = hwnd(window) {
-        HIDDEN_TO_STAY_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                h,
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-            );
-        }
+/// Whether Seek's window can accept user input (false when disabled by a modal dialog).
+pub fn is_enabled(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) != 0
+    })
+}
+/// Whether `raw_hwnd` belongs to this Seek process.
+pub fn belongs_to_this_process(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
     }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(raw_hwnd as HWND, &mut pid);
+    }
+    pid == std::process::id()
 }
 /// Takes the window off the screen as Seek exits. WHY (the window stayed on
 /// screen for about five seconds after Close): the last window's close saves
@@ -263,19 +275,6 @@ pub fn hide_for_exit(window: &gpui::Window) {
     }
 }
 pub fn restore(window: &mut gpui::Window) {
-    // A window hidden to keep running is shown again first. Otherwise the
-    // backend restores minimized windows and defers startup activation
-    // until the first painted frame; a direct ShowWindow would bypass that.
-    if HIDDEN_TO_STAY_RUNNING.swap(false, std::sync::atomic::Ordering::Relaxed)
-        && let Some(h) = hwnd(window)
-    {
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                h,
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
-            );
-        }
-    }
     window.activate_window();
 }
 pub fn round(window: &gpui::Window) {

@@ -57,7 +57,7 @@ impl SidebarSection {
     pub fn label(self) -> &'static str {
         match self {
             SidebarSection::Favorites => "Favorites",
-            SidebarSection::Locations => "Locations",
+            SidebarSection::Locations => "This PC, Network and WSL",
             SidebarSection::Tools => "Tools",
         }
     }

@@ -3,6 +3,7 @@
 //! a list of names that `batch_rename::preview` validates (Windows rules,
 //! conflicts, existing files) and the guarded batch rename applies as one
 //! undoable operation.
+use crate::names::{case::Case, details::Details};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -31,10 +32,15 @@ pub enum Step {
     Lowercase,
     /// Remove every occurrence of `text`.
     RemoveText { text: String },
+    /// Take off "(1)", "copy", "final_v3" and the like, and write dates as
+    /// 2026-12-22.
+    CleanUp,
+    /// Write the words in one style, such as `my-file-name`.
+    ChangeCase { case: Case },
 }
 
 impl Step {
-    pub const KINDS: [&'static str; 11] = [
+    pub const KINDS: [&'static str; 13] = [
         "Replace",
         "Append",
         "Overwrite",
@@ -46,6 +52,8 @@ impl Step {
         "Uppercase",
         "Lowercase",
         "Remove Text",
+        "Clean Up",
+        "Change Case",
     ];
     pub fn of_kind(kind: usize) -> Step {
         match kind {
@@ -71,9 +79,11 @@ impl Step {
             7 => Step::CapitalizeWords,
             8 => Step::Uppercase,
             9 => Step::Lowercase,
-            _ => Step::RemoveText {
+            10 => Step::RemoveText {
                 text: String::new(),
             },
+            11 => Step::CleanUp,
+            _ => Step::ChangeCase { case: Case::default() },
         }
     }
     pub fn kind(&self) -> usize {
@@ -89,6 +99,8 @@ impl Step {
             Step::Uppercase => 8,
             Step::Lowercase => 9,
             Step::RemoveText { .. } => 10,
+            Step::CleanUp => 11,
+            Step::ChangeCase { .. } => 12,
         }
     }
 }
@@ -141,8 +153,62 @@ pub const VARIABLES: &[(&str, &str)] = &[
     ("$UUID", "A new unique id"),
     ("$WIDTH", "Image width in pixels"),
     ("$HEIGHT", "Image height in pixels"),
+    ("$TAKEN", "Date a photo or video was taken"),
+    ("$PLACE", "Town where a photo was taken"),
+    ("$COUNTRY", "Country where a photo was taken"),
+    ("$CAMERA", "Camera or phone"),
+    ("$TITLE", "Title of a song or document"),
+    ("$ARTIST", "Artist"),
+    ("$ALBUM", "Album"),
+    ("$TRACK", "Track number"),
     ("$$", "A dollar sign"),
 ];
+
+/// Variables read from inside the file.
+const DETAILS: [&str; 8] = ["$TAKEN", "$PLACE", "$COUNTRY", "$CAMERA", "$TITLE", "$ARTIST", "$ALBUM", "$TRACK"];
+
+fn uses_details(template: &str) -> bool {
+    DETAILS.iter().any(|name| template.contains(name))
+}
+/// Whether any step needs the files opened and read.
+fn need_details(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Replace { with: text, .. }
+        | Step::Append { text, .. }
+        | Step::Overwrite { text, .. }
+        | Step::NewName { template: text } => uses_details(text),
+        _ => false,
+    })
+}
+/// Closes what missing details leave: doubled spaces and separators, and any
+/// at either end.
+fn without_gaps(name: &str) -> String {
+    let mut words: Vec<&str> = vec![];
+    for word in name.split_whitespace() {
+        let separator = matches!(word, "-" | "_" | "," | "()" | "[]");
+        if !separator || (words.last().is_some_and(|last| !matches!(*last, "-" | "_" | ",")) && word.len() == 1) {
+            words.push(word);
+        }
+    }
+    words.join(" ").trim_matches(|c: char| " -_,".contains(c)).to_string()
+}
+
+/// Ready-made steps, offered above the saved presets.
+pub fn ready_made() -> Vec<Preset> {
+    let preset = |name: &str, steps: Vec<Step>| Preset {
+        name: name.into(),
+        steps,
+        options: Options { auto_increment: true, ..Options::default() },
+    };
+    let named = |template: &str| Step::NewName { template: template.into() };
+    vec![
+        preset("Clean up names", vec![Step::CleanUp]),
+        preset("Clean up, in Title Case", vec![Step::CleanUp, Step::ChangeCase { case: Case::Title }]),
+        preset("Clean up, in kebab-case", vec![Step::CleanUp, Step::ChangeCase { case: Case::Kebab }]),
+        preset("Photos by date and place", vec![named("$TAKEN $PLACE")]),
+        preset("Songs by track, artist and title", vec![named("$TRACK $ARTIST - $TITLE")]),
+    ]
+}
 
 /// What the variables read for one file. Built off the interface thread.
 #[derive(Clone, Debug, Default)]
@@ -154,12 +220,14 @@ pub struct Facts {
     pub modified: Option<chrono::DateTime<chrono::Local>>,
     pub now: Option<chrono::DateTime<chrono::Local>>,
     pub dimensions: Option<(u32, u32)>,
+    /// Read only when a step uses them.
+    pub details: Details,
 }
 
 impl Facts {
     /// Reads metadata and, for images only, the header's size. Never reads a
     /// cloud placeholder's contents.
-    pub fn read(path: &Path, index: u64, now: chrono::DateTime<chrono::Local>) -> Facts {
+    pub fn read(path: &Path, index: u64, now: chrono::DateTime<chrono::Local>, details: bool) -> Facts {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -191,6 +259,11 @@ impl Facts {
             dimensions: (image && !placeholder)
                 .then(|| image::image_dimensions(path).ok())
                 .flatten(),
+            details: if details && !folder && !placeholder {
+                crate::names::details::read(path)
+            } else {
+                Details::default()
+            },
         }
     }
 }
@@ -208,8 +281,7 @@ pub fn split(name: &str, folder: bool) -> (&str, Option<&str>) {
 }
 
 /// .NET-style date patterns: yyyy, yy, MM, dd, HH, mm, ss; other text stays.
-fn format_date(date: &chrono::DateTime<chrono::Local>, pattern: &str) -> String {
-    use chrono::{Datelike, Timelike};
+fn format_date(date: &(impl chrono::Datelike + chrono::Timelike), pattern: &str) -> String {
     let mut out = String::new();
     let mut rest = pattern;
     while !rest.is_empty() {
@@ -297,6 +369,16 @@ pub fn expand(template: &str, facts: &Facts, options: &Options) -> String {
             "UUID" => Some(uuid()),
             "WIDTH" => Some(facts.dimensions.map(|d| d.0.to_string()).unwrap_or_default()),
             "HEIGHT" => Some(facts.dimensions.map(|d| d.1.to_string()).unwrap_or_default()),
+            "TAKEN" => Some(
+                facts.details.taken.map(|d| format_date(&d, format.unwrap_or("yyyy-MM-dd"))).unwrap_or_default(),
+            ),
+            "PLACE" => Some(facts.details.place.as_ref().map(|p| p.town.clone()).unwrap_or_default()),
+            "COUNTRY" => Some(facts.details.place.as_ref().map(|p| p.country.clone()).unwrap_or_default()),
+            "CAMERA" => Some(facts.details.camera.clone().unwrap_or_default()),
+            "TITLE" => Some(facts.details.title.clone().unwrap_or_default()),
+            "ARTIST" => Some(facts.details.artist.clone().unwrap_or_default()),
+            "ALBUM" => Some(facts.details.album.clone().unwrap_or_default()),
+            "TRACK" => Some(facts.details.track.clone().unwrap_or_default()),
             _ => None,
         };
         match value {
@@ -408,7 +490,19 @@ pub fn apply(step: &Step, text: &str, facts: &Facts, options: &Options) -> Resul
             let keep = text.chars().count().saturating_sub(*count);
             text[..chars_at(text, keep)].into()
         }
-        Step::NewName { template } => expand(template, facts, options),
+        Step::NewName { template } => {
+            let name = expand(template, facts, options);
+            if !uses_details(template) {
+                name
+            } else {
+                // A photo with no place leaves no gap where the place would
+                // be, and a file that says nothing keeps its name.
+                let name = without_gaps(&name);
+                if name.is_empty() { text.into() } else { name }
+            }
+        }
+        Step::CleanUp => crate::names::clean::clean(text),
+        Step::ChangeCase { case } => case.apply(text),
         Step::CapitalizeFirst => {
             let mut chars = text.chars();
             match chars.next() {
@@ -501,8 +595,11 @@ pub fn plan(
 }
 
 /// Facts for every path; `$INDEX` from the head or the tail.
-pub fn facts(paths: &[PathBuf], options: &Options) -> Vec<Facts> {
+pub fn facts(paths: &[PathBuf], steps: &[Step], options: &Options) -> Vec<Facts> {
     let now = chrono::Local::now();
+    let details = need_details(steps);
+    // Held for the batch, so the towns are unpacked once.
+    let _towns = details.then(crate::names::places::hold);
     let count = paths.len() as u64;
     paths
         .iter()
@@ -513,7 +610,7 @@ pub fn facts(paths: &[PathBuf], options: &Options) -> Vec<Facts> {
             } else {
                 position as u64
             };
-            Facts::read(path, options.index_start.saturating_add(offset), now)
+            Facts::read(path, options.index_start.saturating_add(offset), now, details)
         })
         .collect()
 }
@@ -533,6 +630,7 @@ mod tests {
             modified: Some(day),
             now: Some(day),
             dimensions: Some((1920, 1080)),
+            details: Details::default(),
         }
     }
 
@@ -653,6 +751,32 @@ mod tests {
     }
 
     #[test]
+    fn clean_up_and_change_case_work_together() {
+        let o = Options::default();
+        let steps = vec![Step::CleanUp, Step::ChangeCase { case: Case::Kebab }];
+        let run = |stem: &str| rename(&steps, &facts(stem, Some("pdf")), &o).unwrap();
+        assert_eq!(run("Project Brief_final_v3 (1)"), "project-brief.pdf");
+        assert_eq!(run("Invoice 22 Dec 2026 - Copy"), "invoice-2026-12-22.pdf");
+        assert_eq!(run("Contract v2"), "contract-v2.pdf");
+    }
+
+    #[test]
+    fn details_fill_a_name_and_leave_no_gaps() {
+        let o = Options::default();
+        let mut f = facts("IMG_1", Some("jpg"));
+        f.details.taken = f.now.map(|d| d.naive_local());
+        let named = |template: &str, f: &Facts| rename(&[Step::NewName { template: template.into() }], f, &o).unwrap();
+        assert_eq!(named("$TAKEN $PLACE", &f), "2026-03-09.jpg", "no position in the photo");
+        f.details.place =
+            Some(crate::names::places::Place { town: "Panjim".into(), region: "Goa".into(), country: "India".into() });
+        assert_eq!(named("$TAKEN $PLACE", &f), "2026-03-09 Panjim.jpg");
+        assert_eq!(named("$TAKEN{yyyy} $PLACE, $COUNTRY", &f), "2026 Panjim, India.jpg");
+        assert_eq!(named("$TRACK $ARTIST - $TITLE", &f), "IMG_1.jpg", "a file that says nothing keeps its name");
+        f.details.title = Some("Dawn".into());
+        assert_eq!(named("$TRACK $ARTIST - $TITLE", &f), "Dawn.jpg");
+    }
+
+    #[test]
     fn auto_increment_avoids_batch_and_disk_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.txt");
@@ -670,7 +794,7 @@ mod tests {
         let steps = vec![Step::NewName {
             template: "same".into(),
         }];
-        let facts = super::facts(&paths, &options);
+        let facts = super::facts(&paths, &steps, &options);
         let names: Vec<String> = plan(&paths, &facts, &steps, &options)
             .into_iter()
             .map(Result::unwrap)
@@ -694,7 +818,7 @@ mod tests {
             index_start: 10,
             ..Options::default()
         };
-        let indexes: Vec<u64> = super::facts(&paths, &options).iter().map(|f| f.index).collect();
+        let indexes: Vec<u64> = super::facts(&paths, &[], &options).iter().map(|f| f.index).collect();
         assert_eq!(indexes, [12, 11, 10]);
         let preset = Preset {
             name: "Photos".into(),

@@ -58,10 +58,10 @@ fn reader_icon(
 ) -> Button {
     Button::new(id)
         .ghost()
-        .h(crate::tokens::BUTTON_HEIGHT)
-        .w(crate::tokens::BUTTON_HEIGHT)
+        .h(super::interface::CAPSULE_TOOL)
+        .w(px(28.))
         .p_0()
-        .rounded(crate::tokens::RADIUS_CONTROL)
+        .rounded(px(6.))
         .accessibility_label(label)
         .tooltip(label)
         .child(Icon::empty().path(icon).size(px(15.)).text_color(p.text))
@@ -69,12 +69,12 @@ fn reader_icon(
 fn reader_control(id: &'static str, label: &'static str, p: crate::appearance::Palette) -> Button {
     Button::new(id)
         .ghost()
-        .h(px(28.))
+        .h(crate::tokens::button_height())
         .px_2()
         .py_0()
-        .rounded(px(5.))
+        .rounded(crate::tokens::RADIUS_CONTROL)
         .text_size(px(12.))
-        .text_color(p.text)
+        .map(|b| crate::liquid::dress(b, crate::liquid::Pane::Plain, p))
         .accessibility_label(label)
         .child(super::interface::button_text(label))
 }
@@ -241,10 +241,7 @@ impl Seek {
                     self.text_reader.tasks = crate::markdown_tasks::tasks(&document.text);
                     self.text_reader.show_formatted = matches!(
                         &pretty,
-                        Some(crate::prettify::Outcome::Formatted {
-                            was_minified: true,
-                            ..
-                        })
+                        Some(crate::prettify::Outcome::Formatted { .. })
                     );
                     self.text_reader.pretty = pretty;
                     self.text_reader.env_masked = env_masked;
@@ -300,10 +297,7 @@ impl Seek {
                             this.text_reader.tasks = crate::markdown_tasks::tasks(&document.text);
                             this.text_reader.show_formatted = matches!(
                                 &pretty,
-                                Some(crate::prettify::Outcome::Formatted {
-                                    was_minified: true,
-                                    ..
-                                })
+                                Some(crate::prettify::Outcome::Formatted { .. })
                             );
                             this.text_reader.pretty = pretty;
                             this.text_reader.env_masked = env_masked;
@@ -809,7 +803,7 @@ impl Seek {
         let mut preview = div()
             .id("compact-text-preview")
             .w_full()
-            .h(px(280.))
+            .h(px(200.))
             .flex_shrink_0()
             .overflow_y_scroll()
             .text_size(px(13.))
@@ -988,15 +982,12 @@ impl Seek {
                 let lang = crate::code_highlight::language(&row.file.path);
                 let pretty = crate::prettify::analyze(&row.file.path, &text);
                 let (shown_text, pretty_toggle, pretty_note) = match pretty {
-                    Some(crate::prettify::Outcome::Formatted {
-                        text: formatted,
-                        was_minified,
-                    }) => {
+                    Some(crate::prettify::Outcome::Formatted { text: formatted }) => {
                         let show_fmt = self
                             .info_pretty
                             .as_ref()
                             .filter(|(path, _)| *path == row.file.path)
-                            .map_or(was_minified, |(_, on)| *on);
+                            .is_none_or(|(_, on)| *on);
                         (
                             if show_fmt { formatted } else { text },
                             Some(show_fmt),
@@ -1057,7 +1048,7 @@ impl Seek {
                 }
                 let editor = self.info_editor.as_ref().unwrap().editor.clone();
                 let has_top_bar = pretty_toggle.is_some() || pretty_note.is_some();
-                let box_h = if has_top_bar { 250. } else { 280. };
+                let box_h = if has_top_bar { 170. } else { 200. };
                 let editor_box = div()
                     .id("compact-code-preview")
                     .w_full()
@@ -1074,6 +1065,7 @@ impl Seek {
                     })
                     .child(
                         Editor::new(&editor)
+                            .gutter_style(crate::liquid::numbers(p, 11., crate::tokens::RADIUS_CONTROL - px(1.)))
                             .aria_label("File preview")
                             .readonly(true)
                             .bordered(false)
@@ -1261,24 +1253,15 @@ impl Seek {
             // segmented controls.
             let selected = self.text_reader.source as usize;
             const SEG: f32 = 30.;
-            let dark = p.text.l > 0.5;
             let slot = |i: usize| px(2. + i as f32 * SEG);
-            // Styled like the settings pill: raised, with an edge and shadow,
-            // and nothing else in the track paints a fill.
+            // The same lit pane as the toolbar's view switch.
             let indicator = div()
                 .absolute()
                 .top(px(2.))
-                .h(px(24.))
+                .h(super::interface::CAPSULE_TOOL)
                 .w(px(SEG))
-                .rounded(px(5.))
-                .bg(if dark {
-                    Hsla::from(rgba(0xffffff1f))
-                } else {
-                    Hsla::from(rgba(0xffffffff))
-                })
-                .border_1()
-                .border_color(p.text.opacity(if dark { 0.14 } else { 0.1 }))
-                .shadow_sm();
+                .rounded(px(6.))
+                .map(|d| crate::liquid::on(d, p));
             let indicator: AnyElement = match self
                 .segment_motion
                 .get("text-view-mode")
@@ -1297,18 +1280,12 @@ impl Seek {
                     .into_any_element(),
                 None => indicator.left(slot(selected)).into_any_element(),
             };
-            let mut modes = div()
+            let mut modes = super::interface::tool_capsule(p)
+                .gap_0()
                 .id("text-view-mode")
                 .role(Role::RadioGroup)
                 .aria_label("Document view")
                 .relative()
-                .flex()
-                .items_center()
-                .p(px(2.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(p.text.opacity(0.08))
-                .bg(p.text.opacity(if dark { 0.04 } else { 0.05 }))
                 .child(indicator);
             for (id, label, icon, source) in [
                 ("text-read", "Read", "icons/eye.svg", false),
@@ -1322,7 +1299,7 @@ impl Seek {
                         .aria_label(label)
                         .aria_selected(chosen)
                         .relative()
-                        .h(px(24.))
+                        .h(super::interface::CAPSULE_TOOL)
                         .w(px(SEG))
                         .flex()
                         .items_center()
@@ -1359,9 +1336,7 @@ impl Seek {
                         )),
                 );
             }
-            controls = controls
-                .child(modes)
-                .child(div().w(px(1.)).h(px(16.)).bg(p.line));
+            controls = controls.child(modes);
         }
         if markdown(&document.path)
             && !self.text_reader.source
@@ -1380,16 +1355,10 @@ impl Seek {
         if markdown(&document.path) && self.text_reader.source && self.text_reader.editing {
             // The format bar: acts on the selection (or inserts the marks).
             use crate::markdown_extra::Format;
-            let mut bar = div()
+            let mut bar = super::interface::tool_capsule(p)
                 .id("markdown-format-bar")
                 .role(Role::Toolbar)
-                .aria_label("Format")
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(7.))
-                .bg(p.text.opacity(0.045));
+                .aria_label("Format");
             for (id, label, glyph, format) in [
                 ("format-bold", "Bold", gpui_component_assets::IconName::Bold, Format::Bold),
                 ("format-italic", "Italic", gpui_component_assets::IconName::Italic, Format::Italic),
@@ -1402,10 +1371,10 @@ impl Seek {
                 bar = bar.child(
                     Button::new(id)
                         .ghost()
-                        .h(px(24.))
-                        .w(px(26.))
+                        .h(super::interface::CAPSULE_TOOL)
+                        .w(px(28.))
                         .p_0()
-                        .rounded(px(5.))
+                        .rounded(px(6.))
                         .accessibility_label(label)
                         .tooltip(label)
                         .child(
@@ -1436,9 +1405,7 @@ impl Seek {
                         )),
                 );
             }
-            controls = controls
-                .child(bar)
-                .child(div().w(px(1.)).h(px(16.)).bg(p.line));
+            controls = controls.child(bar);
         }
         if env_hiding {
             let revealed = self.text_reader.env_reveal_all;
@@ -1515,7 +1482,7 @@ impl Seek {
                     )),
             );
         }
-        controls = controls.child(
+        let mut tools = super::interface::tool_capsule(p).child(
             reader_icon("text-find", "icons/search.svg", "Find (Ctrl+F)", p).on_click(
                 Self::reader_listener::<ClickEvent>(target, cx, |this, _, window, cx| {
                     this.slide_segment("text-view-mode", this.text_reader.source as usize, 1);
@@ -1532,7 +1499,7 @@ impl Seek {
         );
         if document.read_only.is_none() {
             if !self.text_reader.editing {
-                controls = controls.child(
+                tools = tools.child(
                     reader_icon("text-edit", "icons/pencil.svg", "Edit", p).on_click(
                         Self::reader_listener::<ClickEvent>(target, cx, |this, _, window, cx| {
                             let needs_env_notice = this.preferences.hide_env_secrets
@@ -1564,10 +1531,10 @@ impl Seek {
                     self.text_reader.save_motion += 1;
                 }
                 self.text_reader.shown_dirty = dirty;
-                let (fill, ink, rule) = if dirty {
-                    (p.text, crate::appearance::modal_surface(p), crate::appearance::modal_surface(p).opacity(0.25))
+                let (kind, ink, rule) = if dirty {
+                    (crate::liquid::Pane::Main, p.text, p.text.opacity(0.16))
                 } else {
-                    (p.text.opacity(0.06), p.muted, p.line)
+                    (crate::liquid::Pane::Plain, p.muted, p.line)
                 };
                 // Both halves paint only what this control chooses: the
                 // component's own hover drew its ink over this fill.
@@ -1585,14 +1552,20 @@ impl Seek {
                         .id("text-save-split")
                         .flex()
                         .items_center()
-                        .h(px(28.))
-                        .rounded(px(7.))
+                        .h(px(32.))
+                        .rounded(crate::tokens::RADIUS_CONTROL)
                         .overflow_hidden()
-                        .bg(fill)
+                        .map(|d| {
+                            if !dirty && p.glass.on {
+                                crate::liquid::raised(d, &p.glass)
+                            } else {
+                                crate::liquid::dress(d, kind, p)
+                            }
+                        })
                         .child(
                             Button::new("text-save")
                                 .custom(variant(cx))
-                                .h(px(28.))
+                                .h_full()
                                 .pl(px(12.))
                                 .pr(px(10.))
                                 .rounded(px(0.))
@@ -1613,7 +1586,7 @@ impl Seek {
                         .child(
                             Button::new("text-save-options")
                                 .custom(variant(cx))
-                                .h(px(28.))
+                                .h_full()
                                 .w(px(26.))
                                 .p_0()
                                 .rounded(px(0.))
@@ -1649,11 +1622,7 @@ impl Seek {
                                 if !motion_on || save_motion == 0 {
                                     return d;
                                 }
-                                // 0 = nothing to save, 1 = filled.
-                                let on = if dirty { t } else { 1. - t };
-                                let mut fill = if dirty { p.text } else { p.text.opacity(0.06) };
-                                fill.a = 0.06 + (p.text.a - 0.06) * on;
-                                d.bg(fill).opacity(0.6 + 0.4 * t)
+                                d.opacity(0.6 + 0.4 * t)
                             },
                         ),
                 );
@@ -1664,7 +1633,7 @@ impl Seek {
         let saving = self.text_reader.saving;
         let undo = document.can_undo();
         let editing = self.text_reader.editing;
-        controls = controls.child(
+        tools = tools.child(
             reader_icon("text-actions", "icons/ellipsis.svg", "More", p).dropdown_menu(
                 move |menu, window, _| {
                     let mut menu = super::daily::menu_style(menu, window);
@@ -1730,6 +1699,7 @@ impl Seek {
                 },
             ),
         );
+        controls = controls.child(tools);
         let status = if self.text_reader.saving {
             "Saving..."
         } else if self.text_reader.autosave_paused {
@@ -1883,6 +1853,7 @@ impl Seek {
                 .size_full()
                 .child(
                     Editor::new(&editor)
+                        .gutter_style(crate::liquid::numbers(p, 12., px(0.)))
                         .aria_label("File contents")
                         .readonly(
                             !self.text_reader.editing
@@ -2113,7 +2084,7 @@ impl Seek {
             ] {
                 prompt = prompt.child(
                     super::settings_view::control(id, label, p, cx)
-                        .h(crate::tokens::BUTTON_HEIGHT)
+                        .h(crate::tokens::button_height())
                         .track_focus(&focus[choice])
                         .disabled(self.text_reader.saving)
                         .on_click(Self::reader_listener::<ClickEvent>(
@@ -2149,7 +2120,7 @@ impl Seek {
                 )
                 .child(
                     super::settings_view::control("env-edit-confirm", "Reveal and edit", p, cx)
-                        .h(crate::tokens::BUTTON_HEIGHT)
+                        .h(crate::tokens::button_height())
                         .on_click(Self::reader_listener::<ClickEvent>(
                             target,
                             cx,
@@ -2162,7 +2133,7 @@ impl Seek {
                 )
                 .child(
                     super::settings_view::control("env-edit-cancel", "Cancel", p, cx)
-                        .h(crate::tokens::BUTTON_HEIGHT)
+                        .h(crate::tokens::button_height())
                         .on_click(Self::reader_listener::<ClickEvent>(
                             target,
                             cx,

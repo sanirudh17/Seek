@@ -44,10 +44,40 @@ pub struct Storage {
     pub categories: [(u64, u64); 10],
     /// The scope's direct child folders, largest first: (path, bytes).
     pub children: Vec<(std::path::PathBuf, u64)>,
+    /// The largest files anywhere under the scope, largest first: (path,
+    /// bytes). Files kept only in the cloud take no space here, so aren't in it.
+    pub largest: Vec<(std::path::PathBuf, u64)>,
     /// Bytes in files directly inside the scope.
     pub here: u64,
     /// Why measuring stopped early, if it did.
     pub stopped: Option<String>,
+}
+
+/// How many of the largest files are kept.
+pub const LARGEST: usize = 100;
+
+/// A file seen while measuring: an entry of the index, or a recent change.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    Base(u32),
+    Over(Vec<u8>),
+}
+/// The largest files so far; the smallest of them is on top, to be replaced.
+#[derive(Default)]
+struct Largest(std::collections::BinaryHeap<std::cmp::Reverse<(u64, Seen)>>);
+impl Largest {
+    fn offer(&mut self, bytes: u64, kind: u8, file: impl FnOnce() -> Seen) {
+        if bytes == 0 || kind & walk::FLAG_CLOUD != 0 {
+            return;
+        }
+        if self.0.len() == LARGEST {
+            if self.0.peek().is_some_and(|smallest| smallest.0.0 >= bytes) {
+                return;
+            }
+            self.0.pop();
+        }
+        self.0.push(std::cmp::Reverse((bytes, file())));
+    }
 }
 
 fn lower(name: &[u8]) -> Vec<u8> {
@@ -148,6 +178,7 @@ impl Live {
             parent_is_drive = part.ends_with(b":");
         }
         let mut children: Vec<(Vec<u8>, u64)> = vec![];
+        let mut largest = Largest::default();
         if let Some(scope_dir) = base_dir {
             let d_count = self.base.d;
             let start = self.base.dir_start()[scope_dir as usize] as usize;
@@ -207,6 +238,7 @@ impl Live {
                 out.on_disk += on_disk(size, cluster, kind);
                 out.categories[cat as usize].0 += size;
                 out.categories[cat as usize].1 += 1;
+                largest.offer(size, kind, || Seen::Base(i as u32));
                 if dir == scope_dir as usize {
                     out.here += size;
                 } else if top[dir] != u32::MAX {
@@ -282,6 +314,7 @@ impl Live {
                 out.on_disk += on_disk(e.size, cluster, e.kind);
                 out.categories[cat as usize].0 += e.size;
                 out.categories[cat as usize].1 += 1;
+                largest.offer(e.size, e.kind, || Seen::Over(p.clone()));
                 if parts.len() > 1 {
                     let mut child = canonical_scope.clone();
                     child.push(b'/');
@@ -306,6 +339,19 @@ impl Live {
             .into_iter()
             .map(|(p, b)| (crate::paths::native(&p), b))
             .collect();
+        let mut files: Vec<(Vec<u8>, u64)> = largest
+            .0
+            .into_iter()
+            .map(|std::cmp::Reverse((bytes, file))| match file {
+                Seen::Base(i) => {
+                    self.base.path(i as usize, &mut path);
+                    (path.clone(), bytes)
+                }
+                Seen::Over(p) => (p, bytes),
+            })
+            .collect();
+        files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| crate::paths::cmp_ci(&a.0, &b.0)));
+        out.largest = files.into_iter().map(|(p, b)| (crate::paths::native(&p), b)).collect();
         out
     }
 
@@ -516,11 +562,43 @@ mod tests {
                 ("Empty".into(), 0),
             ]
         );
+        let files: Vec<_> = s
+            .largest
+            .iter()
+            .map(|(p, b)| (p.file_name().unwrap().to_string_lossy().into_owned(), *b))
+            .collect();
+        assert_eq!(
+            files,
+            [("kernel.dll".into(), 120), ("photo.jpg".into(), 80), ("doc.pdf".into(), 40)]
+        );
         // Drilling into an overlay-only subfolder also works (and matches case-insensitively).
         let windows = live.storage(b"/c:/windows", 4096, never, &AtomicBool::new(false));
         assert_eq!(windows.stopped, None);
         assert_eq!(windows.bytes, 120);
         assert_eq!(windows.here, 120);
         assert_eq!(windows.categories[WINDOWS as usize], (120, 1));
+    }
+
+    #[test]
+    fn the_largest_files_are_bounded_and_in_order() {
+        const N: u32 = crate::walk::NONE;
+        let names: Vec<String> = (0..300).map(|i| format!("f{i:03}.bin")).collect();
+        let mut rows: Vec<(&str, u8, u64, u32)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), walk::KIND_FILE, (i as u64 * 7919) % 300 + 1, N))
+            .collect();
+        rows.push(("online.mp4", walk::KIND_FILE | walk::FLAG_CLOUD, 9_000, N));
+        let live = Live::new(crate::index::Index::build(
+            vec![listing(0, &[("C:", walk::KIND_DIR, 0, 1)]), listing(1, &rows)],
+            0,
+            0,
+            &[],
+        ));
+        let never = Instant::now() + std::time::Duration::from_secs(60);
+        let s = live.storage(b"/C:", 4096, never, &AtomicBool::new(false));
+        assert_eq!(s.largest.len(), LARGEST);
+        let sizes: Vec<u64> = s.largest.iter().map(|(_, b)| *b).collect();
+        assert_eq!(sizes, (201..=300).rev().collect::<Vec<u64>>());
     }
 }

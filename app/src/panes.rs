@@ -95,7 +95,7 @@ impl Render for TabDrag {
                 .child(div().flex_1().min_w_0().truncate().child(self.label.clone()));
         }
         div()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_2()
             .flex()
             .items_center()
@@ -184,7 +184,7 @@ pub(super) fn tab_gaps(
     let _ = p;
     let gap = move |amount: f32| {
         let d = div().flex_shrink_0();
-        if vertical { d.w_full().h(px(size * amount)) } else { d.h(px(28.)).w(px(size * amount)) }
+        if vertical { d.w_full().h(px(size * amount)) } else { d.h(crate::tokens::button_height()).w(px(size * amount)) }
     };
     let mut gaps = Vec::new();
     let moving = this.motion_enabled && this.tab_drop_at.elapsed() < crate::motion::SPRING;
@@ -535,6 +535,7 @@ impl Seek {
         slot.load_revision = slot.load_revision.wrapping_add(1);
         let revision = slot.load_revision;
         let id = slot.id;
+        let nothing = crate::browse::nothing_in(&folder);
         slot.load = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -558,7 +559,7 @@ impl Seek {
                 };
                 let (rows, message) = match result {
                     Ok(rows) if rows.is_empty() => {
-                        (rows, "This folder has no visible items.".into())
+                        (rows, nothing.into())
                     }
                     Ok(rows) => (rows, "Folder contents".to_string()),
                     Err(error) => (vec![], format!("Folder unavailable: {error}")),
@@ -944,10 +945,12 @@ impl Seek {
             self.tabs[self.active_tab] = self.capture_tab(cx);
             let active = self.tabs[self.active_tab].id;
             reorder(&mut self.tabs, |t| t.id == tab, slot);
+            super::tab_groups::settle(&mut self.tabs, tab);
             self.active_tab = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
         } else if let Some(target) = self.panes.iter_mut().find(|s| s.id == pane) {
             let active = target.tabs[target.active_tab].id;
             reorder(&mut target.tabs, |t| t.id == tab, slot);
+            super::tab_groups::settle(&mut target.tabs, tab);
             target.active_tab = target.tabs.iter().position(|t| t.id == active).unwrap_or(0);
         }
         self.remember_session(cx);
@@ -974,12 +977,15 @@ impl Seek {
             ));
             return;
         }
-        let Some(tab) = self.take_from_slot(source, drag.tab, cx) else {
+        let Some(mut tab) = self.take_from_slot(source, drag.tab, cx) else {
             return;
         };
+        tab.group = None;
         self.tabs[self.active_tab] = self.capture_tab(cx);
         let index = slot.unwrap_or(self.tabs.len()).min(self.tabs.len());
         self.tabs.insert(index, tab);
+        super::tab_groups::settle(&mut self.tabs, drag.tab);
+        let index = self.tabs.iter().position(|t| t.id == drag.tab).unwrap_or(0);
         self.activate_tab(index, window, cx);
         self.remember_session(cx);
     }
@@ -1071,7 +1077,7 @@ impl Seek {
                 .size(px(28.))
                 .flex_shrink_0()
                 .rounded(px(6.))
-                .when(zoomed, |b| b.bg(p.accent.opacity(0.18)))
+                .when(zoomed, |b| crate::liquid::lit(b.bg(p.accent.opacity(0.18)), p))
                 .hover(move |d| d.bg(p.hover))
                 .child(
                     Icon::new(if zoomed {
@@ -1109,7 +1115,6 @@ impl Seek {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .p(px(DIVIDER / 2.))
             .flex();
         if self.zoomed {
             // Only the focused pane, expanding from a slight inset.
@@ -1488,8 +1493,6 @@ impl Seek {
                     .items_center()
                     .gap_3()
                     .px_3()
-                    .rounded_b(crate::tokens::RADIUS_CARD - px(1.))
-                    .bg(p.chrome)
                     .border_t_1()
                     .border_color(p.line)
                     .text_size(px(11.))
@@ -1536,6 +1539,12 @@ impl Seek {
             }));
         for (position, tab) in slot.tabs.iter().enumerate() {
             let active = position == slot.active_tab;
+            if let Some((group, count)) = super::tab_groups::starts(&slot.tabs, position) {
+                tabs = tabs.child(self.tab_group_chip(pane, &group, count, false, p, cx));
+            }
+            if super::tab_groups::folded(tab, active) {
+                continue;
+            }
             let label = tab.label();
             let folder = !tab.is_all_locations();
             tabs = tabs.children(tab_gaps(self, pane, position, false, p));
@@ -1550,17 +1559,27 @@ impl Seek {
             tabs = tabs.child(tab_drag_source(
                 div()
                     .id(("pane-tab", tab.id))
-                    .h(px(28.))
-                    .w(px(200.))
+                    .group("tab")
+                    .h(super::tabs::tab_height())
+                    .relative()
+                    .map(|d| {
+                        if tab.pinned {
+                            d.max_w(px(170.))
+                        } else {
+                            d.w(px(200.)).min_w(px(96.))
+                        }
+                    })
                     .flex_shrink_1()
-                    .min_w(px(96.))
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .rounded(px(6.))
+                    .rounded(super::tabs::TAB_RADIUS)
+                    .border_1()
+                    .border_color(rgba(0))
                     .when(carried, |tab| tab.opacity(0.4))
-                    .bg(p.text.opacity(if active { 0.08 } else { 0.03 }))
-                    .hover(move |d| d.bg(p.text.opacity(0.07)))
+                    // The pane in use has the brighter open tab.
+                    .when(active, |tab| super::tabs::glass_tab(tab, p).opacity(if carried { 0.4 } else { 0.72 }))
+                    .when(!active, |tab| tab.hover(move |d| d.bg(p.text.opacity(0.06)).text_color(p.text)))
                     .text_color(if active { p.text } else { p.muted })
                     .child(
                         gpui_base::Button::new(("pane-switch-tab", tab.id))
@@ -1573,57 +1592,28 @@ impl Seek {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .px_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .size(px(20.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(4.))
-                                            .bg(p.text.opacity(0.06))
-                                            .child(
-                                                Icon::new(if folder {
-                                                    gpui_component::IconName::Folder
-                                                } else {
-                                                    gpui_component::IconName::Search
-                                                })
-                                                .size(px(13.)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .line_height(px(20.))
-                                            .child(label.clone()),
-                                    ),
-                            )
+                            .child(super::tabs::tab_face(tab.pinned, folder, label.clone(), active, p))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.focus_pane(pane, window, cx) {
                                     this.switch_tab(position, window, cx);
                                 }
                             })),
                     )
-                    .child(
-                        gpui_base::Button::new(("pane-close-tab", tab.id))
+                    .children(super::tab_groups::underline(tab, p))
+                    .when(!active && tab.worth_a_peek(self.scope.as_deref()), |d| d.tooltip(self.tab_peek(tab, p)))
+                    .when(!tab.pinned, |d| d.child(
+                        super::tabs::close_place(active).child(gpui_base::Button::new(("pane-close-tab", tab.id))
                             .accessibility_label(format!("Close tab {}", position + 1))
-                            .flex_shrink_0()
-                            .size(px(24.))
+                            .size(px(20.))
+                            .rounded(px(6.))
+                            .hover(move |d| d.bg(p.text.opacity(0.12)))
                             .child(Icon::new(gpui_component::IconName::Close).size(px(12.)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.focus_pane(pane, window, cx) {
                                     this.close_tab(position, window, cx);
                                 }
-                            })),
-                    ),
+                            }))),
+                    )),
                 drag,
                 pane,
                 position,
@@ -1637,9 +1627,9 @@ impl Seek {
                 .accessibility_label("New tab in this pane")
                 .flex_shrink_0()
                 .size(px(28.))
-                .rounded(px(6.))
-                .bg(p.text.opacity(0.04))
-                .hover(move |d| d.bg(p.hover))
+                .rounded(super::tabs::TAB_RADIUS)
+                .text_color(p.muted)
+                .hover(move |d| d.bg(p.text.opacity(0.08)).text_color(p.text))
                 .child(Icon::new(gpui_component::IconName::Plus).size(px(14.)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.focus_pane(pane, window, cx) {
@@ -1657,8 +1647,6 @@ impl Seek {
             .px_2()
             .border_b_1()
             .border_color(p.line)
-            .rounded_t(crate::tokens::RADIUS_CARD - px(1.))
-            .bg(p.chrome)
             .child(tabs)
             .children(self.zoom_button(pane, p, cx))
             .into_any_element()

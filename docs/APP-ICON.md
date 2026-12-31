@@ -1,4 +1,20 @@
-# Supplied app icon
+# App icon
+
+Since 1.4.0 the icon is Seek's folded S with its search handle on a dark glass
+tile. The drawings are `app/assets/seek-icon.svg` and, for the 16, 24 and 32 px
+frames, `app/assets/seek-icon-small.svg`: brighter, a little larger, with a
+thicker handle. `seek-icon-source.png` and `seek-icon-small-source.png` are their
+1024 px renders. To rebuild `app/assets/seek.ico`:
+
+```powershell
+python scripts/make-app-icon.py app/assets/seek-icon-source.png --small app/assets/seek-icon-small-source.png
+```
+
+The name and the icon are not covered by the license; see the README.
+
+The rest of this page records the first icon, from October 2026.
+
+## First icon
 
 2026-10-18. Task 1 only: the supplied transparent artwork is preserved as
 `app/assets/seek-icon-source.png`. Aspect-fit square padding, premultiplied-alpha

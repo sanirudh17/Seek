@@ -10,7 +10,7 @@ use gpui_component::switch::Switch;
 impl Seek {
     /// What sits between the desktop and the content on dark glass: the
     /// picture (by its scope), its edge fade, and a soft lift at the top.
-    /// Nothing on light themes or with glass off.
+    /// Nothing with glass off.
     pub(super) fn glass_layers(&self, p: Palette, cx: &App) -> Vec<AnyElement> {
         let prefs = &self.preferences;
         if !crate::appearance::glass_enabled(prefs, p.text.l > 0.5) {
@@ -57,30 +57,26 @@ impl Seek {
                 );
             }
         }
-        // A soft lift where light would catch the top of the window, in the
-        // palette's own hue, so the palette reads even over a grey desktop.
-        let hue = p.accent.h;
+        // The theme's own light, falling across the frost from the top left
+        // and fading out before the far corner.
+        let k = prefs.palette_intensity.min(100) as f32 / 100.;
+        let dark = p.text.l > 0.5;
         let glow = if p.accent.s < 0.08 {
-            hsla(0., 0., 1., 0.035)
+            hsla(0., 0., 1., if dark { 0.05 } else { 0.35 })
+        } else if dark {
+            hsla(p.accent.h, p.accent.s.min(0.7), 0.55, 0.05 + 0.13 * k)
         } else {
-            hsla(
-                hue,
-                0.7,
-                0.55,
-                0.09 * prefs.palette_intensity.min(100) as f32 / 100.,
-            )
+            hsla(p.accent.h, p.accent.s.min(0.85), 0.66, 0.08 + 0.26 * k)
         };
+        let glow = glow.opacity(0.35 + 0.65 * p.glass.strength);
         layers.push(
             div()
                 .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(240.))
+                .inset_0()
                 .bg(linear_gradient(
-                    180.,
+                    135.,
                     linear_color_stop(glow, 0.),
-                    linear_color_stop(Hsla { a: 0., ..glow }, 1.),
+                    linear_color_stop(glow.opacity(0.18), 1.),
                 ))
                 .into_any_element(),
         );
@@ -193,9 +189,7 @@ impl Seek {
                     .flex()
                     .child(
                         div()
-                            .w(px(120.))
-                            .h_full()
-                            .bg(p.sidebar)
+                            .w(px(112.))
                             .p_3()
                             .flex()
                             .flex_col()
@@ -209,8 +203,11 @@ impl Seek {
                         div()
                             .relative()
                             .flex_1()
-                            .h_full()
-                            .bg(p.pane)
+                            .my(px(6.))
+                            .mr(px(6.))
+                            .map(|d| crate::liquid::card(d, p))
+                            .rounded(px(8.))
+                            .overflow_hidden()
                             .children(picture)
                             .child(
                                 div()
@@ -314,16 +311,6 @@ impl Seek {
                 this.preferences.grain = *checked;
                 this.save_preferences(window, cx);
             }));
-        let rows = |children: Vec<AnyElement>| div().w_full().flex().flex_col().gap_3().children(children);
-        let tint = rows(vec![
-            self.slider_row("Hue", "Hue", p, cx),
-            self.slider_row("Saturation", "Saturation", p, cx),
-            self.slider_row("Darkness", "Darkness", p, cx),
-        ]);
-        let opacity = rows(vec![
-            self.slider_row("Window opacity", "Window", p, cx),
-            self.slider_row("Sidebar opacity", "Sidebar", p, cx),
-        ]);
 
         let effect_index = Effect::ALL
             .iter()
@@ -413,20 +400,20 @@ impl Seek {
             .child(self.glass_preview(p))
             .child(card(
                 "Style",
-                "Clear shows the most of the desktop; Solid turns glass off. Dark themes only: light themes stay opaque, as do Windows high contrast and transparency off.",
+                "Clear shows the most of the desktop; Solid turns glass off, as do Windows high contrast and transparency off.",
                 presets,
                 p,
             ))
             .child(card(
-                "Tint",
-                "The colour of the glass. Darkness 0 is black; the presets keep the palette's hue.",
-                tint,
+                "Glass effect",
+                "How visible the glass is. Lower is calmer and more solid.",
+                self.opacity_choice("Glass effect", p, cx),
                 p,
             ))
             .child(card(
                 "Opacity",
-                "How much of the tint covers the desktop, and the extra tint behind the sidebar. Together they never cover more than 92%.",
-                opacity,
+                "How solid the window is over the desktop.",
+                self.opacity_choice("Window opacity", p, cx),
                 p,
             ))
             .child(card(
@@ -450,7 +437,7 @@ impl Seek {
             .child(subheading("Background", false))
             .child(card(
                 "Picture",
-                "A local PNG, JPEG, WebP, GIF or BMP, up to 16 MiB and 16 million pixels. Your file is never changed. Dark glass only.",
+                "A local PNG, JPEG, WebP, GIF or BMP, up to 16 MiB and 16 million pixels. Your file is never changed. Shown with glass on.",
                 picture,
                 p,
             ))
@@ -481,38 +468,17 @@ impl Seek {
     /// in the current theme (sidebar, file list, a selected row in the
     /// accent), with the name below.
     pub(super) fn palette_picker(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mut grid = div().w_full().grid().grid_cols(4).gap_3();
         let dark = p.text.l > 0.5;
+        let mut preview = self.preferences.clone();
+        let mut families = div().w_full().flex().flex_col().gap_4();
+        let mut grid = div().w_full().grid().grid_cols(4).gap_3();
         for (index, named) in PALETTES.iter().enumerate() {
-            let (sidebar, pane, text, accent) = if dark {
-                let surface = Hsla::from(rgb(named.dark_surface));
-                (
-                    surface,
-                    Hsla {
-                        l: surface.l + 0.035,
-                        ..surface
-                    },
-                    named.dark_text,
-                    named.dark_accent,
-                )
-            } else {
-                let surface = Hsla::from(rgb(named.light_sidebar));
-                (
-                    Hsla {
-                        l: surface.l - 0.03,
-                        s: (surface.s * 1.6).min(1.),
-                        ..surface
-                    },
-                    Hsla {
-                        l: surface.l + (1. - surface.l) * 0.75,
-                        ..surface
-                    },
-                    named.light_text,
-                    named.light_accent,
-                )
-            };
-            let text = Hsla::from(rgb(text));
-            let accent = Hsla::from(rgb(accent));
+            // The palette's own surfaces at the chosen intensity: what is
+            // shown here is what the window becomes.
+            crate::appearance::apply_palette(&mut preview, named.id);
+            let look = crate::appearance::surfaces(&preview, dark, false);
+            let (sidebar, pane, text, accent) = (look.sidebar, look.pane, look.text, look.accent);
+            let kinds = crate::appearance::kind_colors(named.id, dark);
             let chosen = self.preferences.palette == named.id;
             let id = named.id;
             let line = |width: f32, alpha: f32| {
@@ -523,7 +489,7 @@ impl Seek {
                     .bg(text.opacity(alpha))
             };
             let window = div()
-                .h(px(72.))
+                .h(px(82.))
                 .w_full()
                 .flex()
                 .overflow_hidden()
@@ -564,7 +530,18 @@ impl Seek {
                                 .items_center()
                                 .child(line(0.6, 0.7)),
                         )
-                        .child(line(0.55, 0.3)),
+                        .child(line(0.55, 0.3))
+                        .child(div().flex_1())
+                        .child(
+                            // Storage's largest kinds, in this palette's own colours.
+                            div().h(px(7.)).w_full().flex().gap(px(2.)).children(
+                                [(1, 5.), (0, 4.), (5, 4.), (4, 3.), (3, 2.)].map(|(kind, share)| {
+                                    let mut part = div().h_full().rounded(px(2.)).bg(kinds[kind]);
+                                    part.style().flex_grow = Some(share);
+                                    part
+                                }),
+                            ),
+                        ),
                 );
             grid = grid.child(
                 div()
@@ -623,7 +600,24 @@ impl Seek {
                         this.save_preferences(window, cx);
                     })),
             );
+            if index % 4 == 3 {
+                let four = std::mem::replace(&mut grid, div().w_full().grid().grid_cols(4).gap_3());
+                families = families.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_1()
+                                .text_size(crate::tokens::TEXT_SMALL)
+                                .text_color(p.muted)
+                                .child(crate::appearance::FAMILIES[index / 4]),
+                        )
+                        .child(four),
+                );
+            }
         }
-        grid.into_any_element()
+        families.into_any_element()
     }
 }

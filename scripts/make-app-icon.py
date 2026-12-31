@@ -7,16 +7,23 @@ from PIL import Image, ImageFilter, ImageOps
 
 parser = argparse.ArgumentParser()
 parser.add_argument("source", type=Path)
+parser.add_argument("--small", type=Path, help="simpler artwork for the 16, 24 and 32 px frames")
 parser.add_argument("--output", type=Path, default=Path("app/assets/seek.ico"))
 parser.add_argument("--proof", type=Path, default=Path(".references/app-icon-proof.png"))
 args = parser.parse_args()
-source = Image.open(args.source).convert("RGBA")
-square = Image.new("RGBA", (max(source.size),) * 2)
-square.alpha_composite(source, ((square.width-source.width)//2, (square.height-source.height)//2))
+
+def fit(path):
+    source = Image.open(path).convert("RGBA")
+    square = Image.new("RGBA", (max(source.size),) * 2)
+    square.alpha_composite(source, ((square.width-source.width)//2, (square.height-source.height)//2))
+    return square
+
+large = fit(args.source)
+small = fit(args.small) if args.small else large
 frames = []
 for size in (16, 24, 32, 48, 64, 128, 256):
     # Premultiplied resizing avoids dark halos in partially transparent pixels.
-    frame = square.convert("RGBa").resize((size, size), Image.Resampling.LANCZOS).convert("RGBA")
+    frame = (small if size <= 32 else large).convert("RGBa").resize((size, size), Image.Resampling.LANCZOS).convert("RGBA")
     if size <= 48:
         alpha = frame.getchannel("A")
         frame = frame.filter(ImageFilter.UnsharpMask(radius=0.55, percent=65, threshold=3))

@@ -4,7 +4,7 @@
 use super::*;
 use crate::icon_view::{IconView, Labels};
 use crate::pane_layout::PaneId;
-use gpui_component::{ActiveTheme, checkbox::Checkbox, slider::Slider};
+use gpui_component::{checkbox::Checkbox, slider::Slider};
 
 impl Seek {
     pub(super) fn icon_view_for(&self, pane: PaneId) -> IconView {
@@ -121,7 +121,7 @@ impl Seek {
                           flip: fn(&mut IconView),
                           cx: &mut Context<Self>| {
             div()
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .flex()
                 .items_center()
                 .gap_2()
@@ -172,10 +172,10 @@ impl Seek {
             .flex_col()
             .gap_3()
             .rounded(RADIUS_CARD)
-            .bg(cx.theme().popover)
+            .bg(crate::appearance::modal_surface(p))
             .border_1()
-            .border_color(p.line)
-            .shadow_lg()
+            .border_color(crate::appearance::float_edge(p))
+            .shadow(crate::liquid::float_shadow(p))
             .text_color(p.text)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.icon_options_open = false;

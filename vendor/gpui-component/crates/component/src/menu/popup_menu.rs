@@ -1436,6 +1436,7 @@ impl PopupMenu {
             .rounded(radius)
             .items_center()
             .selected(selected)
+            .when(selected && clickable, |this| this.shadow(crate::finish::row(cx.theme().foreground)))
             .on_hover(cx.listener(move |this, hovered, window, cx| {
                 // A disabled row is not an interaction target: selecting it
                 // would open its submenu and let the arrow keys enter it.

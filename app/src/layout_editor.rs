@@ -22,7 +22,7 @@ impl Render for LayoutDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::ActiveTheme;
         div()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_3()
             .flex()
             .items_center()

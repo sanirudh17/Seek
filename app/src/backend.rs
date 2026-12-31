@@ -93,6 +93,8 @@ pub enum Command {
     Open(PathBuf, bool),
     /// The launch thread finished opening (or revealing) a file.
     OpenFinished(PathBuf, bool, Result<(), String>),
+    /// Free idle search scratch pools when the window is hidden/minimized.
+    TrimCache,
     Stop,
     HelperStatus,
     HelperAction(bool),
@@ -323,7 +325,7 @@ pub fn start_with_initial_scope(
             let mut helper=HelperState::default();
             let mut request = Request::default();
             let mut first_cached_search = true;
-            let mut needs_cache_trim = false;
+            let mut last_search_at: Option<Instant> = None;
             let mut last_settled = false;
             let mut shown_ready = false;
             let mut recent_files = Vec::<Row>::new();
@@ -348,12 +350,19 @@ pub fn start_with_initial_scope(
             browse.prime(&startup_locations);
 
             loop {
-                let first = if needs_cache_trim {
-                    match rx.recv_timeout(SEARCH_CACHE_IDLE_TRIM) {
+                if let Some(at) = last_search_at
+                    && at.elapsed() >= SEARCH_CACHE_IDLE_TRIM
+                {
+                    engine.trim_search_cache(std::time::Duration::from_secs(25));
+                    last_search_at = None;
+                }
+                let first = if let Some(at) = last_search_at {
+                    let wait = SEARCH_CACHE_IDLE_TRIM.saturating_sub(at.elapsed());
+                    match rx.recv_timeout(wait) {
                         Ok(cmd) => cmd,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             engine.trim_search_cache(std::time::Duration::from_secs(25));
-                            needs_cache_trim = false;
+                            last_search_at = None;
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -367,12 +376,20 @@ pub fn start_with_initial_scope(
                 let mut command = Some(first);
                 let mut message = None;
                 let mut only_index_changed = true;
+                let mut only_trim = true;
                 loop {
                     let next_cmd = command.take().unwrap();
-                    if !matches!(next_cmd, Command::IndexChanged) {
+                    if !matches!(next_cmd, Command::TrimCache) {
+                        only_trim = false;
+                    }
+                    if !matches!(next_cmd, Command::IndexChanged | Command::TrimCache) {
                         only_index_changed = false;
                     }
                     match next_cmd {
+                        Command::TrimCache => {
+                            engine.trim_search_cache(std::time::Duration::ZERO);
+                            last_search_at = None;
+                        }
                         Command::Stop => {
                             return;
                         }
@@ -464,12 +481,44 @@ pub fn start_with_initial_scope(
                         Err(_) => break,
                     }
                 }
+                if only_trim {
+                    continue;
+                }
                 let status = engine.status();
                 let settled = status.ready && !status.catching_up;
-                let was_settled = std::mem::replace(&mut last_settled, settled);
                 // Nobody sees the view: the window refreshes it when shown.
                 // Until the first ready page is out, keep going (startup).
                 if only_index_changed && hidden.load(Ordering::Relaxed) && shown_ready {
+                    continue;
+                }
+                let was_settled = std::mem::replace(&mut last_settled, settled);
+                // While catching up with a cached index already on screen, avoid
+                // re-running full-drive All locations / Largest scans or re-sorting
+                // open folders every 750ms; publish progress-only status updates
+                // until catch-up finishes (or the user searches/navigates).
+                if only_index_changed
+                    && !settled
+                    && shown_ready
+                    && !request.content
+                    && request.text.trim().is_empty()
+                {
+                    let _ = result_tx.try_send(Update {
+                        all_total: None,
+                        content_failures: vec![],
+                        rows: vec![],
+                        status: status.clone(),
+                        generation: request.generation,
+                        view: AnsweredView::of(&request),
+                        message: None,
+                        started: None,
+                        native_input: false,
+                        favorites: favorites.clone(),
+                        roots: roots.clone(),
+                        helper: helper.clone(),
+                        children: Default::default(),
+                        cache_epoch,
+                        progress_only: true,
+                    });
                     continue;
                 }
                 shown_ready |= status.ready;
@@ -501,7 +550,7 @@ pub fn start_with_initial_scope(
                     let got_ms=probe.elapsed().as_secs_f64()*1000.;
                     match files {
                         Some(Ok(files))=>{
-                            message=Some(if files.is_empty(){"This folder has no visible items.".into()}else{"Folder contents".into()});
+                            message=Some(if files.is_empty(){crate::browse::nothing_in(folder).into()}else{"Folder contents".into()});
                             // The cache's own rows, shared: nothing is built again.
                             let mut built=files;built.sort_unstable_by(|a,b|b.file.mtime.cmp(&a.file.mtime).then_with(|| a.file.path.as_os_str().cmp(b.file.path.as_os_str())));
                             let sorted_ms=probe.elapsed().as_secs_f64()*1000.;
@@ -631,7 +680,7 @@ pub fn start_with_initial_scope(
                                 })
                             });
                             match search.unwrap_or_else(|| {
-                                needs_cache_trim = true;
+                                last_search_at = Some(Instant::now());
                                 engine.search(&query)
                             }) {
                                 Ok(files) => {

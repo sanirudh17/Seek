@@ -306,7 +306,9 @@ impl RenderOnce for Checkbox {
         } else {
             unchecked_border.opacity(0.5)
         };
-        let radius = cx.theme().radius.min(px(4.));
+        // Seek: a soft square; checked, it is a lit pane of the palette's colour.
+        let radius = cx.theme().radius.min(px(5.));
+        let ink = cx.theme().foreground;
         // The fill springs with the tick, so the box changes rather than swaps.
         let fill = spring(
             (self.id.clone(), "fill"),
@@ -370,20 +372,22 @@ impl RenderOnce for Checkbox {
                     .rounded(radius)
                     // Seek: the fill fades in over the field, so the box changes rather than swaps.
                     .bg(input_background)
+                    .when(!filled, |this| this.shadow(crate::finish::groove(ink)))
                     .when(!self.disabled, |this| {
                         this.border_color(if fill > 0.5 {
                             checked_color
                         } else {
-                            unchecked_border
+                            unchecked_border.opacity(0.75)
                         })
                     })
                     .when(fill > 0. && !self.disabled, |this| {
                         this.child(
-                            gpui::div().absolute().inset_0().rounded(radius).bg(cx
+                            gpui::div().absolute().inset_0().rounded(radius - px(1.)).bg(cx
                                 .theme()
                                 .tokens
                                 .primary
-                                .opacity(fill)),
+                                .opacity(fill))
+                                .shadow(crate::finish::depth()),
                         )
                     })
                     .styles(|styles| {

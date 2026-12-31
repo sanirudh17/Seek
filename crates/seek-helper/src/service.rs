@@ -93,6 +93,26 @@ pub fn dispatch(sid: String) -> io::Result<()> {
         Ok(())
     }
 }
+/// Ask Windows to release freed temporary pages (such as MFT scan catalogs)
+/// back from the helper's working set once bulk work or a client session ends.
+pub(crate) fn trim_working_set() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetProcessWorkingSetSize(
+            process: windows_sys::Win32::Foundation::HANDLE,
+            min: usize,
+            max: usize,
+        ) -> i32;
+    }
+    unsafe {
+        SetProcessWorkingSetSize(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+        );
+    }
+}
+
 pub fn serve(sid: &str, stop: Cancel) -> io::Result<()> {
     seek_engine::qos::utility();
     while !stop.cancelled() {
@@ -122,6 +142,8 @@ pub fn serve(sid: &str, stop: Cancel) -> io::Result<()> {
         }
         cancel.cancel();
         ACTIVE.lock().unwrap().take();
+        seek_engine::walk::DENIED.lock().unwrap().clear();
+        trim_working_set();
     }
     Ok(())
 }

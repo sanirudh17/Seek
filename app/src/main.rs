@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 extern crate windows_core;
+mod about;
 mod app_icon;
 mod archive;
 mod appearance;
@@ -19,7 +20,9 @@ mod dialog_jump;
 mod code_highlight;
 mod compare;
 mod liquid;
+mod agent_ask;
 mod content;
+mod screenshot_text;
 #[cfg(feature = "benchmarks")]
 mod content_audit;
 mod content_catalog;
@@ -39,6 +42,8 @@ mod highlights;
 mod icon_view;
 mod icons;
 mod image_tools;
+mod pdf_tools;
+mod table_text;
 mod image_http;
 mod inspector;
 mod instance;
@@ -53,6 +58,7 @@ mod media;
 mod metrics;
 mod motion;
 mod media_date;
+mod names;
 mod naming;
 mod native_share;
 mod ole_drag;
@@ -73,6 +79,7 @@ mod preview_cache;
 mod video_edit;
 mod preview_diagnostics;
 mod recycle_guard;
+mod reveals;
 mod rename_steps;
 mod safe_rename;
 mod saved_commands;
@@ -80,8 +87,12 @@ mod selection;
 mod settings;
 mod similar;
 mod shell;
+mod acp;
+mod network;
 mod shell_menu;
+mod shell_window;
 mod dialog_reg;
+mod drives;
 mod shortcuts;
 mod sidebar_groups;
 mod spike;
@@ -167,6 +178,8 @@ fn main() {
         return;
     }
     let open_folder = open_argument.map(PathBuf::from);
+    // Another app may be asking for an item inside that folder.
+    let mut asked = open_folder.clone().filter(|folder| folder.is_dir()).map(shell_window::listen);
     // Another app's Open or Save dialog (seek_dialog.dll): its pipe is left
     // for whichever Seek runs this profile, this one or the one running.
     let pick = argument("--pick").filter(|pipe| shell::pick::is_pick_pipe(pipe));
@@ -177,7 +190,13 @@ fn main() {
     }
     let instance = match instance::acquire(&data, open_folder.as_deref()) {
         Ok(Some(instance)) => instance,
-        Ok(None) => return,
+        Ok(None) => {
+            // The running Seek has the folder; the item follows, if any.
+            if let Some(item) = asked.take().and_then(|asked| asked.join().ok().flatten()) {
+                let _ = instance::acquire(&data, Some(&item));
+            }
+            return;
+        }
         Err(error) => {
             eprintln!("Cannot establish Seek instance: {error}");
             return;
@@ -197,7 +216,24 @@ fn main() {
     if let Some(folder) = open_folder {
         let _ = open_tx.try_send(folder);
     }
+    if let Some(asked) = asked {
+        let open = open_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(item)) = asked.join() {
+                let _ = open.try_send(item);
+            }
+        });
+    }
     let request_file = instance::request_file(&data);
+    // "Show in folder" in other apps, for the installed Seek only: a test copy
+    // must not take File Explorer windows from it.
+    if refresh_explorer_menu && !explorer_menu::is_development_build() {
+        let request_file = request_file.clone();
+        let _ = reveals::watch(explorer_menu::is_default, move |item| {
+            let _ = std::fs::write(&request_file, item.to_string_lossy().as_bytes());
+            instance::wake();
+        });
+    }
     let source = if std::env::args().any(|a| a == "--walker") {
         seek_engine::SourceMode::Walker
     } else {
@@ -339,6 +375,7 @@ fn main() {
             KeyBinding::new("shift-up", shell::PanImageUp, Some("SeekImagePreview")),
             KeyBinding::new("shift-down", shell::PanImageDown, Some("SeekImagePreview")),
             KeyBinding::new("ctrl-t", shell::NewTab, None),
+            KeyBinding::new("ctrl-shift-t", shell::ReopenTab, None),
             KeyBinding::new("ctrl-w", shell::CloseTab, None),
             KeyBinding::new("ctrl-tab", shell::NextTab, None),
             KeyBinding::new("ctrl-shift-tab", shell::PreviousTab, None),
@@ -424,6 +461,9 @@ fn main() {
                                         break;
                                     }
                                 }
+                                // Stop the index worker and close the helper pipe now so neither
+                                // continues doing work after timeout or while quitting completes.
+                                engine.abort_shutdown();
                             }
                             backend
                                 .generation

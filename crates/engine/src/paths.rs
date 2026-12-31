@@ -90,7 +90,12 @@ pub fn internal(path: &Path) -> Vec<u8> {
         }
     }
     let mut out = encode(&wide);
-    if !out.starts_with(b"/") {
+    if out.len() > 4 && out[..4].eq_ignore_ascii_case(b"UNC/") {
+        out.splice(..4, *b"//");
+    }
+    // A shared folder keeps both of its own slashes behind the leading one,
+    // which `native` takes off again: \\server\share is ///server/share.
+    if !out.starts_with(b"/") || (out.starts_with(b"//") && !out.starts_with(b"///")) {
         out.insert(0, b'/');
     }
     while out.len() > 1 && out.ends_with(b"/") {
@@ -162,6 +167,16 @@ mod tests {
     fn reversible_utf16() {
         let wide = vec![65, 0xd800, 66, 0xdc00, 0xd83d, 0xde80, 0xe9];
         assert_eq!(decode(&encode(&wide)), wide);
+    }
+    #[test]
+    fn shared_folders_keep_their_address() {
+        for path in [r"\\nas\photos", r"\\nas\photos\2026\a.jpg", r"\\wsl.localhost\Ubuntu\home"] {
+            let key = internal(Path::new(path));
+            assert_eq!(native(&key), Path::new(path));
+            let long = String::from_utf16_lossy(&extended(&key));
+            assert_eq!(long.trim_end_matches('\0'), format!(r"\\?\UNC\{}", &path[2..]));
+            assert_eq!(internal(Path::new(long.trim_end_matches('\0'))), key);
+        }
     }
     #[test]
     fn drive_and_long_paths() {

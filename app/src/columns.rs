@@ -562,13 +562,8 @@ impl Seek {
             .line_height(px(20.))
             .text_color(p.text)
             .rounded(crate::tokens::RADIUS_ROW)
-            .bg(if chosen {
-                p.accent.opacity(0.26)
-            } else if highlighted {
-                p.text.opacity(0.08)
-            } else {
-                rgba(0).into()
-            })
+            .when(chosen, |d| crate::liquid::chosen(d, p))
+            .when(highlighted && !chosen, |d| d.bg(p.text.opacity(0.08)))
             .child(
                 div()
                     .size(px(16.))

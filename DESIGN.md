@@ -305,7 +305,7 @@ Image toolbar refinement: 48px row, 32px non-shrinking +/- controls, a separate 
 
 ### Phase-two refinement
 
-Favorites and Locations occupy a 220 logical-pixel sidebar; shortcut hints and query-history blocks stay in Jump. Contextual menus group everyday item actions; the three-dot menu groups search modes and global tools. The palette contains the full command set and saved/recent management. Saved commands uses aligned labels, a compact multiline arguments editor with separate token help, one footer row and a program-window/play outline. History uses compact Undo/Redo and a short capacity/archive footer. Keyboard descriptions start after a proportional 36% key column and a 32-pixel gap.
+The window is frosted and the content floats on it. Sidebar, tabs, toolbar and window buttons have no surface of their own: they sit on `canvas` + `chrome`, with one soft fall of the accent from the top left (`glass_layers`). What is read or worked in is one card (`liquid::card`: `pane`, radius 12, an even hairline, no shadow) with an 8 px gap (`CARD_GAP`) to the window's right and bottom edges, and to the left when the sidebar is closed. The file list, info panel and footer share that card; split panes are cards of their own; Quick Look, the Settings page, Storage and Worktrees use the same card. The sidebar takes 232 px (`interface::SIDEBAR`). Its places come in groups: Favorites, This PC, Network, WSL (only with a distribution installed), Tools. Light and dark are both frosted; the Glass effect slider (`glass_strength`) scales the light in every pane and how much desktop shows through together. The selected place is a lit pane of the accent (`liquid::on`). Every bar of tools, in the toolbar, Quick Look, readers, document panes and the picture and video editors, groups its icons in 32 px glass capsules (`interface::tool_capsule`) holding 26 px buttons with a 2 px gap; the chosen tool is `liquid::on`. Shortcut hints and query-history blocks stay in Jump. Contextual menus group everyday item actions; the three-dot menu groups search modes and global tools. The palette contains the full command set and saved/recent management. Saved commands uses aligned labels, a compact multiline arguments editor with separate token help, one footer row and a program-window/play outline. History uses compact Undo/Redo and a short capacity/archive footer. Keyboard descriptions start after a proportional 36% key column and a 32-pixel gap.
 
 ## Motion
 
@@ -354,15 +354,46 @@ A 36 px row on the chrome surface under the focused tab strip. Chips share the t
 
 While dragging in the sidebar, the row under the pointer (or the whole group, for a dragged group) takes the accent wash; there is no insertion line. Files dragged onto the middle of a sidebar folder row move into it; onto its edges, or anywhere else in a group, the folder is added to that group.
 
-Group headers are 30 px rows: a 12 px chevron and the name in 12 px medium muted text, like the section headings. Naming a group replaces the header with a full-width standard-height field whose placeholder is "Group name"; Enter saves, Esc keeps the current name. An empty group shows no sentence; a blank drop row appears only while something is dragged. Items inside a group indent to 22 px. The info panel shows "Open in document pane" (panel-right glyph) beside Quick Look for any selected file.
+Group headers are 30 px rows: a 12 px chevron and the name in 12 px medium muted text, like the section headings. Naming a group replaces the header with a full-width standard-height field whose placeholder is "Group name"; Enter saves, Esc keeps the current name. An empty group shows no sentence; a blank drop row appears only while something is dragged. Items inside a group indent to 22 px. The info panel is one column: a 200 px picture frame, the name (15 px semibold) with kind and size under it, then label-and-value rows of 26 px with no headings; exact size, disk, owner and attributes fold under More. Actions are a 36 px glass tray on its bottom edge. Image and PDF tools are one small glass button beside the file's name. Two glasses: Solid Glass (`liquid::raised`, `pane`) for what is pressed, and almost clear liquid glass (`liquid::clear`) for the quiet surfaces that hold things, the preview frame and the tray. Selection anywhere in the files is `liquid::chosen`: a clear pane with a breath of the accent, softened toward grey, and one even hairline. The panel shows "Open in document pane" (panel-right glyph) beside Quick Look for any selected file.
 
 ## Organize review sheet
 
-A 520 px modal sheet (14 px radius, modal surface and border). Title "Organize <folder>" at 15 px semibold. Each group is one row: a small switch whose on colour is the text colour, the folder name at 13 px semibold with its count right-aligned, the rule in one 12 px muted line, then up to three file names "and N more". A switched-off row mutes its text. The footer holds "N files stay where they are" (muted, left), Cancel and the primary Organize N. The primary button is the inverse of the surface (text-colour fill, surface-colour label), used for the one committing action of a sheet. Keyboard: Up/Down move between rows and buttons, Space toggles, Enter organizes, Esc cancels.
+A 520 px modal sheet (14 px radius, modal surface and border). Title "Organize <folder>" at 15 px semibold. Each group is one row: a small switch whose on colour is the text colour, the folder name at 13 px semibold with its count right-aligned, the rule in one 12 px muted line, then up to three file names "and N more". A switched-off row mutes its text. The footer holds "N files stay where they are" (muted, left), Cancel and the primary Organize N. The primary button is `Pane::Main` (see Controls), used for the one committing action of a sheet. Keyboard: Up/Down move between rows and buttons, Space toggles, Enter organizes, Esc cancels.
 
-## Toast
+## Floating surfaces
 
-A 36 px, 10 px radius pill centred 40 px above the window's bottom edge on the modal surface with a soft shadow: one line of 13 px text and, when the action can be reversed, a medium-weight Undo text button. It enters with the motion entrance and leaves on its own after six seconds.
+Everything over the files (selection bar, undo pill, shelf, cleanup bar, dialogs) is `liquid::float`: the opaque modal surface, one hairline (`appearance::float_edge`) equal on all four sides, and one soft drop. No gradient body and no lit top edge, on glass or solid. They stack at the bottom centre of the file area, 10 px apart: shelf (right), undo pill (40 px, radius 12), selection bar (44 px, radius 14).
+
+Text sits at the exact centre of its rectangle. Use `button_text` or a flex centre with an explicit line height; never a hand nudge. Side padding on buttons is in `px`, not rem steps.
+
+## Controls
+
+After Solid Glass (github.com/deeplethe/solid-glass, MIT), whose recipe was redrawn for GPUI with one change: the rim is even on every side, never brighter on top.
+
+- **Buttons** (`liquid::button`, `pressable`, `dress`): one material, three densities. `Pane::Main` is the pop-up's action, a brighter pane with a trace of the accent; `Pane::Plain` is everything else; `Pane::Danger` is the pane tinted red. Bodies are opaque, a 1 px rim, a soft drop. Never a solid block of ink or accent, never an accent outline. Disabled buttons cast no shadow. Icon buttons in a bar stay bare until pointed at.
+- **On** (`liquid::lit`): an open tab, a pressed toolbar button, a chosen tool. The accent wash with one even rim.
+- **Grooves** (`gpui_component::finish`): slider and progress tracks, switches that are off, empty tick boxes, fields and segmented tracks are cut into the surface. What fills them is a pane of the accent with a rim.
+- **Knobs:** the brightest pane there is, a capsule: 24 x 16 px on sliders, 20 x 16 px in switches.
+
+## Folders
+
+Folders use one plain shape everywhere, drawn in the theme's accent (`icons::color_folders`); drives keep Windows' own icon and there is no other folder artwork. Menus, drop-downs and dialogs share one floating pane (`finish::floating`): opaque, lit from above, with the rim and light inside. The Icons view is one continuous list with no headings. The storage band gives every palette its own set of colours (`appearance::kind_colors`): Apps wears the accent, the large kinds sit near it, the small ones furthest round, and Windows, caches and Other are greys. A kind keeps its colour within a palette, whatever its size, parted from the next by a 2 px gap. Glass controls take their depth from inner light (`finish::depth`) and cast no shadow; only floating surfaces do.
+
+## Storage
+
+One band per drive (`storage_chart.rs`, 56 px, radius 14): kinds by size, blending where they meet, free space as the open track, the ticked cleanup hatched. Pointing at a kind dims the rest and makes its edges crisp. Every colour has a labelled row in the key with its size and share.
+
+## Tab groups
+
+`tab_groups.rs`. A group is a 24 px chip (28 px in the vertical list) before its first tab: its name in 12 px medium on an 18% wash of its tint, and a 2 px line in the same tint under each member. A press folds it; a folded group shows its count. Pinned tabs wear the pin glyph, take the width of their name and have no close button. The hover card is `liquid::float`, 248 px, with up to eight of the tab's items.
+
+## This PC
+
+`drives.rs`, `this_pc_view.rs`. Drives are 434 px tiles in groups that show only when they hold something: Drives, Plugged in, Network drives, Phones and cameras. A lone group has no heading. A tile is an icon, the Windows name, a bar of what is used and the free space; nothing else. A hidden window sleeps until Windows says a device came or went, so nothing is polled.
+
+## Asking an agent
+
+`agent_ask.rs`, `ask_view.rs`. Every place that can send something to an agent says what is sent, beside the button that sends it, and sends nothing before that button is pressed. Answers that would change files go to the review the feature already has (Organize, Suggest names). The dialog opens with an empty field and no suggested questions. `about.rs` gathers what a file can tell; only programs may be looked up on the web.
 
 ## Split button
 
@@ -386,7 +417,7 @@ Presentation only; every control, setting, menu entry and shortcut remains (docs
 
 - **One label, no helper line.** A control is named once. Explanations that are not needed to act live in a tooltip on the label; placeholders replace labels that repeated them. No taglines, key-hint footers or status words that say nothing ("Folder contents", "Up to date").
 - **Selection:** list rows, grid tiles and column rows share a 26% accent wash, visible with the default graphite accent in both themes.
-- **Controls:** flat 32 px buttons, 8 px radius, a 4% foreground fill and a 1 px line; no gradients. Toolbar groups use the same 4% fill with no border.
+- **Controls:** see Controls below for the finish; no gradients. Toolbar groups use the same 4% fill with no border.
 - **Switches:** the on track is the text colour (white in dark, near-black in light); off is the theme's neutral track. No On/Off text.
 - **Settings:** a 56 px row per setting, label left (13 px medium) and control right; section titles 17 px semibold; Done on the page title line.
 - **Popups:** opaque menu and popover surfaces (dark #232323, light #f7f7f7).
@@ -400,13 +431,13 @@ Presentation only; every control, setting, menu entry and shortcut remains (docs
 - **Panes:** the focused pane alone shows a 32% text-colour outline; panes share space without hard minimums at render time.
 - **Scrollbars:** overlay, 4 px soft thumb in the text colour, visible while scrolling or hovered, fading after 3 s.
 - **Settings:** each setting is a rounded card with a 10% border; Theme, Default view and Saved commands' Required selection are sliding segmented controls; descriptions live in label tooltips. Keyboard reference: a card per group, short action labels, Geist Mono key caps.
-- **Readers:** an icon toolbar (search, pencil, more; eye/document for Read/Source), a slightly darker line-number column with centred numbers, and a footer with only encoding and line endings. Preview failures show the file icon, "Can't preview this file", one plain reason and Open / Try again.
+- **Readers:** an icon toolbar (search, pencil, more; eye/document for Read/Source), a line-number strip that is part of the box (flush with its edge and in its corners, one hairline on the side of the code, centred numbers), and a footer with only encoding and line endings. Preview failures show the file icon, "Can't preview this file", one plain reason and Open / Try again.
 - **Icons:** Hugeicons throughout; Icons view, Gallery and Sort glyphs drawn in the same style (24 grid, 1.75 stroke, round caps).
 
 ## Phase 11 preview polish, secret protection & picture editing
 
-- **Syntax palette:** 8 syntax roles (`keyword`, `string`, `number`, `comment`, `function`, `type`, `constant`, `punctuation`) derive directly from `Palette.tints` and meet >= 3:1 contrast across all 8 palettes in both dark and light modes; code blocks in Markdown use the same palette highlighter.
-- **Readable previews:** Minified JSON and XML open formatted with a `Formatted` / `Raw` toggle (and an explicit undoable `Format document` action in the editor). Text, code and Markdown previews support selection and right-click `Copy` across info panel, Quick Look and Document panes, with an independent `Wrap` toggle persisted per surface.
+- **Syntax palette:** 8 syntax roles (`keyword`, `string`, `number`, `comment`, `function`, `type`, `constant`, `punctuation`) derive directly from `Palette.tints` and meet >= 3:1 contrast across all 16 palettes in both dark and light modes; code blocks in Markdown use the same palette highlighter.
+- **Readable previews:** JSON and XML packed onto a few long lines open formatted with a `Formatted` / `Raw` toggle; files already laid out have no toggle (and an explicit undoable `Format document` action in the editor). Text, code and Markdown previews support selection and right-click `Copy` across info panel, Quick Look and Document panes, with an independent `Wrap` toggle persisted per surface.
 - **Secret masking:** `.env` files mask values with deterministic BLAKE3-derived letters of independent length, offer per-value click-to-reveal and whole-file Reveal/Hide, auto re-hide on close or file change, and mask content search snippets and MCP `read_text` by default.
 - **Quiet toasts & Locations:** Brief centered 2.5 s non-stacking toasts (`motion::TOAST_QUIET`, controlled by `Show confirmations`) confirm quiet actions. Sidebar `Favorites` and `Locations` fold independently with matching 12 px chevrons; `Locations` inline `Edit` / `Done` and Settings > Locations drive toggles appear cleanly when multiple drives or hidden drives exist.
 - **Picture & video editing:** 60 FPS GPU-accelerated inline picture editor (static baked base + GPUI `PathBuilder` live vector layer) inside Quick Look and picture Document panes with 8-handle Crop (4 corners + 4 edge grab-bars + rule-of-thirds guides + aspect presets), Rotate 90°, Flip, Pen, Highlighter, Arrow, Rectangle, Ellipse, Text, permanent pixel-level Redact with forced EXIF stripping, 7 curated ink colours, `S`/`M`/`L` stroke widths, Undo/Redo, and optically-centered `Save a Copy | ▾` split pill (`Replace Original` confirms before atomic replacement, dark-glass destructive rose tint). Video files open inline in Quick Look and Document panes with real-time playback, filmstrip scrubbing, draggable trim handles, 8-handle crop, rotate 90°, mute, and `Save frame`.

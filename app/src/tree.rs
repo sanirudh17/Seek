@@ -31,7 +31,7 @@ pub fn flatten(
 ) -> (Vec<Row>, Vec<usize>) {
     let compare = |a: &Row, b: &Row| {
         let (column, direction) = sort.unwrap_or((0, ColumnSort::Ascending));
-        let order = match column {
+        let primary = match column {
             0 => seek_engine::paths::cmp_ci(&a.sort_name, &b.sort_name),
             1 => a.file.mtime.cmp(&b.file.mtime),
             2 => a.file.size.cmp(&b.file.size),
@@ -50,12 +50,18 @@ pub fn flatten(
                         .unwrap_or_else(|| std::path::Path::new("")),
                 ),
             ),
-        }
-        .then_with(|| seek_engine::paths::cmp_ci(&a.sort_name, &b.sort_name));
-        if direction == ColumnSort::Descending {
-            order.reverse()
+        };
+        let primary = if direction == ColumnSort::Descending {
+            primary.reverse()
         } else {
-            order
+            primary
+        };
+        if column == 0 {
+            primary
+        } else {
+            // Keep equal dates/sizes/types in stable A-Z name order instead of
+            // flipping ties to Z-A when descending.
+            primary.then_with(|| seek_engine::paths::cmp_ci(&a.sort_name, &b.sort_name))
         }
     };
     // Nothing expanded (the usual case): the rows themselves, sorted. Rows
@@ -192,5 +198,43 @@ mod tests {
         let (rows, depths) = flatten(&[folder], &mut children, &expanded, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(depths, [0]);
+    }
+
+    #[test]
+    fn descending_date_and_size_keep_ties_in_ascending_name_order() {
+        let mk = |name: &str, mtime: u32, size: u64| {
+            Row::new(seek_engine::Found {
+                path: format!(r"C:\Test\{name}").into(),
+                kind: seek_engine::walk::KIND_FILE,
+                size,
+                mtime,
+                score: 0,
+            })
+        };
+        let base = vec![
+            mk("charlie.png", 100, 50),
+            mk("alpha.png", 100, 50),
+            mk("bravo.png", 200, 10),
+        ];
+        let (by_date, _) = flatten(
+            &base,
+            &mut HashMap::new(),
+            &HashSet::new(),
+            Some((1, ColumnSort::Descending)),
+        );
+        assert_eq!(
+            by_date.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["bravo.png", "alpha.png", "charlie.png"]
+        );
+        let (by_size, _) = flatten(
+            &base,
+            &mut HashMap::new(),
+            &HashSet::new(),
+            Some((2, ColumnSort::Descending)),
+        );
+        assert_eq!(
+            by_size.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["alpha.png", "charlie.png", "bravo.png"]
+        );
     }
 }

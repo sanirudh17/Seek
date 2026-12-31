@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.4.0
+
+Seek has a new look and a new icon: a frosted window with your files floating on it, sixteen themes, and one set of controls everywhere. It also gains a This PC page, your network and Linux folders, PDF tools, pinned tabs and tab groups, pause and resume for copies, a much stronger batch rename, and questions about any file answered by the coding agent you already use.
+
+#### New
+
+- **Better batch rename.** Clean up takes off leftovers such as (1), copy and final_v3 and writes dates one way. Names can change case (Title Case, kebab-case, snake_case and more) and use when, where and with what a photo was taken, or a song's track, artist, title and album. Presets has ready-made ones. Places are looked up on this PC.
+- **A frosted window.** The sidebar, tabs and toolbar sit straight on frosted glass in the theme's own colour, and what you read floats on it as one rounded card. Light themes are frosted too. Quick Look, Settings, Storage and Worktrees match.
+- **Glass effect** in Settings > Glass and background sets how visible the glass is, from clear and bright down to calm and nearly solid.
+- **This PC** is a page of its own: every drive with its name and free space, USB drives and discs as soon as they are plugged in, network drives, and phones and cameras (these open in File Explorer). Click This PC in the sidebar, or press Alt+Up on a drive. Drives in the sidebar carry their Windows names, such as Windows (C:).
+- **This PC, Network and WSL** in the sidebar. Network fills itself: this PC, the computers around it, your network drives and network locations, with nothing to type in. WSL lists your Linux distributions and shows only when there are some.
+- The right-click menu starts with Cut, Copy, Rename and Delete side by side.
+- The info panel shows a picture's main colours; click one to copy it. The footer shows the free space on the drive you are in.
+- Quick Look, the text and Markdown editor, and the picture and video editors have the same glass controls as the toolbar.
+- Line numbers sit in a slim strip of glass along the edge of the code, in every preview and editor.
+- Selected files wear a muted pane of clear glass instead of a strong fill of the accent.
+- The open tab, toolbar and search bar have a clearer outline in light themes.
+- Folders have a new icon in the theme's own colour, in every view.
+- Menus and drop-downs are the same glass as the toolbar, tabs and search bar.
+- Right-click the empty part of the tab row for New tab, Reopen closed tab (also Ctrl+Shift+T), Close other tabs and Move tabs to the sidebar.
+- As the default file manager, Seek opens with the file selected when another app shows a file in its folder, even when Seek isn't running. Nothing stays in the background for it.
+- **Info panel**, redesigned: the picture, the name, a short list of facts, and the rest under More. Its actions sit in one tray at the foot, for one file or several.
+- **Actions for several files** are in the info panel, or in the footer's "N selected" menu when the panel is closed. PDF and image tools show only when every selected file fits. Escape clears the selection.
+- **Pinned tabs and tab groups.** Right-click a tab to pin it or put it in a named, coloured group that folds away. Dropping a tab between two of a group adds it. Pinned tabs stay when you close the others, and everything comes back with the session. Pointing at a tab shows the newest files in it.
+- **Pause and resume** a copy or move, in Seek's own small progress card with speed and Stop, in place of Windows' progress window.
+- **PDF tools**: join PDFs in the order you choose, split one by pages or ranges, turn pages. The results are new files.
+- **Previews** for CSV and TSV files as a table, and for what a ZIP holds.
+- **Find the words in screenshots.** Content search reads screenshots with Windows' own text recognition, on this PC.
+- **Ask about files.** With Claude Code, Codex or any other agent that speaks the Agent Client Protocol installed and signed in (Antigravity, OpenCode, Gemini CLI, Copilot, Cursor and about 25 more; choose one from the list), ask a question about any file: documents by their text, pictures and videos by what they show, programs by their maker and signature, with their project page looked up on the web. Get names from what files hold, photos and videos included (Suggest names), or describe how a folder should be grouped (Organize, "Describe it"). Nothing is sent until you press the button, each place says what is sent, and names and groups are reviewed before anything changes.
+- **Storage lists the largest files**, beside the largest folders, each with a way to its folder and to the Recycle Bin.
+
+#### Changed
+
+- **A new app icon.** Seek's folded S with its search handle is redrawn on dark glass, with a simpler drawing for small sizes so it stays sharp in the taskbar.
+- Storage shows the drive as one band, a colour of its own for each kind of file in every palette, easy to tell apart with colour blindness too; pointing at a kind picks it out, and what the ticked cleanup would free is hatched before anything is touched.
+- Cleanup is two short lists: what comes back when needed, and your own files, which go to the Recycle Bin. Only the first starts ticked; a bar shows the drive's free space now and after. Duplicates show short locations and real file icons.
+- The shelf is a tray over the files instead of a card in the sidebar, and its drop zone appears only while files are dragged. Drives in the sidebar show how full they are.
+- All locations is the first of the Favorites, on Alt+0. Ctrl+K opens the command palette.
+- **Keep running in the background** is gone: closing Seek closes it.
+- The Tint sliders and the Tinted style are gone; the glass follows the palette.
+- Eight new palettes: Slate, Stone, Sage, Cocoa, Cherry, Midnight, Glacier and Olive. All sixteen are shown in four families, each drawn as the window will look.
+- Every dialog, menu panel and pop-up shares one material with an even edge: no side is shinier than another.
+- Tabs, buttons, sliders, switches, tick boxes, fields and progress bars share one glass finish, lit from inside and with no shadow under them: the main action is a brighter pane, the rest a quieter one, and deleting is tinted red.
+- Rename, New folder, Delete permanently, What's using this? and Operation history match the newer dialogs, and Operation history says what each entry did in plain words.
+- All interface icons come from the Hugeicons free set (MIT).
+
+#### Fixed
+
+- Formatted and Raw show only for JSON and XML packed onto a few long lines, where they differ. Files already laid out just open.
+- The words in the Delete permanently buttons and in New command sit exactly in the middle.
+- Shared folders (`\\server\folder`) and Linux folders open and list what they hold, and Alt+Up goes from a shared folder to its computer.
+- Other apps no longer wait up to 20 seconds after "Show in folder" when Seek is the default file manager.
+- Fit and 100% in Quick Look slide like the other switches.
+- Rename selects the name without its extension, so typing a new name keeps the kind of file.
+- Menus in Batch rename open over its window instead of behind it, and Escape closes the menu first.
+- Enter runs the PDF and image tools. Compress to ZIP and Extract here are in the command palette (Ctrl+K).
+- The information panel stays quick with many thousands of files selected, and Select all (Ctrl+A) shows their total size.
+- The picture editor no longer opens blank until the mouse moves.
+- The video editor's trim handles sit at the clip's ends as soon as it opens.
+- Clicking a folder in the path at the bottom goes to it in Seek. It used to open a File Explorer window.
+- The right-click View menu offers Gallery, and View and Sort by use the same names as the toolbar and the columns. Everything under More has its icon.
+- The tabs in Organize stay put when you switch between them.
+- Seek exits cleanly when its window closes, including after being started for another app's Open or Save dialog.
+- **Open with… > Choose an app on your PC** no longer freezes Seek.
+- Sorting by a column keeps its direction when the folder refreshes, and files that tie on date, size, type or folder stay in A to Z order. The toolbar menu shows the active sort, with Size: smallest first among the choices, and choosing the active column again in the right-click Sort by menu turns the order around.
+
+#### Performance and memory
+
+- Drives the optional helper covers are no longer watched twice, which used to set off whole-drive rescans with high CPU and memory use.
+- Catching up with changes on disk is lighter: batches of changes are taken together, unchanged folders are skipped, and background indexing runs at Windows' background priority for CPU, disk and memory.
+- Views are no longer rescanned every 750 ms while the index catches up, and memory used by a search is given back when Seek is idle, minimized or hidden. The helper uses less memory after a scan.
+
 ## 1.3.2
 
 Seek is now licensed under the GNU General Public License, version 3 (GPL-3.0-only). It stays free and open source: anyone can use, study, change and share it, and anything they distribute that is built on Seek's code must be released under the same license with its complete source, so Seek can't be turned into a closed app. The name "Seek" and its logo and icons are not covered by the license, so a modified version must use its own name and icon. Version 1.3.1 and earlier were released under the MIT License, and those copies keep it. Third-party components keep their own licenses, listed in THIRD-PARTY-NOTICES.txt.

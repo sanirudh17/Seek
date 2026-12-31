@@ -37,6 +37,13 @@ fn dialog_dll() {
     }
     let target = std::env::var("TARGET").unwrap();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // Keep the nested target directory short (avoiding Windows MAX_PATH /
+    // LNK1104 when building inside worktrees) while staying separate from the
+    // outer Cargo lock.
+    let dialog_target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"))
+        .join("dialog-target");
     let built = std::process::Command::new(cargo)
         // Light: no whole-program LTO, two jobs, so building Seek does not
         // take over the machine.
@@ -45,12 +52,12 @@ fn dialog_dll() {
         .arg("--manifest-path")
         .arg(dialog.join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(out.join("dialog-target"))
+        .arg(&dialog_target)
         // (Seek's own flags carry over, so a release DLL gets the same
         // static CRT and path remapping as seek.exe.)
         .env_remove("CARGO_TARGET_DIR")
         .status();
-    let dll = out.join("dialog-target").join(&target).join("release").join("seek_dialog.dll");
+    let dll = dialog_target.join(&target).join("release").join("seek_dialog.dll");
     match built {
         Ok(status) if status.success() && dll.is_file() => {
             std::fs::copy(&dll, &embedded).unwrap();

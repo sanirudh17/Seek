@@ -1,4 +1,6 @@
-//! Cleanup suggestions on the Storage page (Phase 9.2). Nothing is looked
+//! Cleanup suggestions on the Storage page (Phase 9.2): one list, each line
+//! saying what happens to those files, and a bar floating over the page with
+//! the space the ticked ones give back. Nothing is looked
 //! for until Find suggestions is chosen, and nothing moves until a reviewed
 //! list is confirmed. Caches, temporary files and build folders are deleted
 //! in place (they rebuild on their own); models, unfinished downloads and old
@@ -67,7 +69,229 @@ pub(super) struct Removal {
     recycle_bin: bool,
 }
 
+/// What happens to a group's files, as its line in the list says it.
+fn outcome(suggestion: &Suggestion) -> &'static str {
+    match (suggestion.action, suggestion.title.as_str()) {
+        (Action::EmptyRecycleBin, _) => "Gone for good",
+        (Action::Recycle, _) => "To the Recycle Bin",
+        (_, "Developer caches" | "Browser caches") => "Downloads again",
+        (_, title) if title.contains("uild folders") => "Rebuilt on next build",
+        (_, "Old temporary files" | "Leftover installer files" | "Crash dumps, error reports and logs" | "App logs") => {
+            "Not needed again"
+        }
+        _ => "Rebuilds itself",
+    }
+}
+
+/// Files their apps make again come first, then the person's own, then the
+/// Recycle Bin; within each, the biggest first.
+fn arrange(suggestions: &mut [Suggestion]) {
+    let order = |action: Action| match action {
+        Action::Delete => 0,
+        Action::Recycle => 1,
+        Action::EmptyRecycleBin => 2,
+    };
+    suggestions.sort_by(|a, b| {
+        order(a.action).cmp(&order(b.action)).then_with(|| b.bytes().cmp(&a.bytes()))
+    });
+}
+
+fn on_drive(path: &std::path::Path, drive: &std::path::Path) -> bool {
+    let plain = |p: &std::path::Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+    plain(path).starts_with(&plain(drive))
+}
+
 impl Seek {
+    /// Bytes on `drive` the ticked cleanup frees the moment it runs. What
+    /// goes to the Recycle Bin frees nothing until that is emptied.
+    pub(super) fn cleanup_frees(&self, drive: &std::path::Path) -> u64 {
+        if self.cleanup.looking {
+            return 0;
+        }
+        self.suggestions()
+            .iter()
+            .filter(|s| s.action == Action::Delete && !self.cleanup.skipped_groups.contains(&s.title))
+            .flat_map(|s| &s.items)
+            .filter(|(path, _)| on_drive(path, drive) && !self.cleanup.unticked.contains(path))
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
+    /// Something went to the Recycle Bin from this page.
+    pub(super) fn cleanup_changed(&mut self, cx: &mut Context<Self>) {
+        self.cleanup.dirty_since_look = true;
+        self.refresh_recycle_bin(cx);
+    }
+
+    /// The bar over the page while anything is ticked: what the drive has
+    /// free now and would have, then the confirmation in the same place.
+    pub(super) fn cleanup_bar(
+        &self,
+        p: crate::appearance::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use super::storage_view::human;
+        use crate::tokens::*;
+        let state = &self.cleanup;
+        let busy = state.removal.as_ref().is_some_and(|r| r.running);
+        if state.looking || busy {
+            return None;
+        }
+        let page = self.storage_page.as_ref()?;
+        let (mut count, mut deleted, mut recycled) = (0usize, 0u64, 0u64);
+        for suggestion in self.suggestions() {
+            if suggestion.action == Action::EmptyRecycleBin || state.skipped_groups.contains(&suggestion.title) {
+                continue;
+            }
+            for (path, bytes) in &suggestion.items {
+                if state.unticked.contains(path) {
+                    continue;
+                }
+                count += 1;
+                if suggestion.action == Action::Delete {
+                    deleted += bytes;
+                } else {
+                    recycled += bytes;
+                }
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let frees = self.cleanup_frees(&page.drive);
+        let free = self.places.capacity.get(&page.drive).map(|c| c.free);
+        let asking = state.confirm_all;
+        let headline: AnyElement = if asking {
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!("Clear {count} {}?", if count == 1 { "item" } else { "items" }))
+                .into_any_element()
+        } else if let Some(free) = free.filter(|_| frees > 0) {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_color(p.muted).child(format!("{} free", human(free))))
+                .child(
+                    Icon::new(gpui_component_assets::IconName::ArrowRight).size(px(14.)).text_color(p.muted),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{} free", human(free.saturating_add(frees)))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!("{count} {} ticked", if count == 1 { "item" } else { "items" }))
+                .into_any_element()
+        };
+        let detail = if asking {
+            match (deleted > 0, recycled > 0) {
+                (true, true) => "Caches and logs are deleted; your own files go to the Recycle Bin. Files in use are left.",
+                (true, false) => "These are deleted, not recycled. Files in use are left.",
+                _ => "These go to the Recycle Bin. Ctrl+Z puts them back.",
+            }
+            .to_string()
+        } else if recycled > 0 && deleted > 0 {
+            format!("{} more once the Recycle Bin is emptied", human(recycled))
+        } else if recycled > 0 {
+            format!("{} frees up once the Recycle Bin is emptied", human(recycled))
+        } else if free.is_none() || frees == 0 {
+            // The headline is the count here: another drive's space.
+            format!("{} frees up right away", human(deleted))
+        } else {
+            format!("{count} {} ticked", if count == 1 { "item" } else { "items" })
+        };
+        let primary = Button::new("cleanup-clear")
+            .h(px(32.))
+            .px(px(16.))
+            .rounded(RADIUS_CONTROL)
+            .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
+            .disabled(self.files_pending != 0)
+            .child(super::interface::button_text(if asking {
+                "Clear now".to_string()
+            } else {
+                format!("Clear {}", human(deleted + recycled))
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if asking {
+                    this.clean_selected(window, cx);
+                } else {
+                    this.cleanup.confirm_all = true;
+                    cx.notify();
+                }
+            }));
+        let bar = crate::liquid::float(div(), p)
+            .id("cleanup-bar")
+            .role(Role::Status)
+            .occlude()
+            .h(px(56.))
+            .max_w_full()
+            .pl(px(18.))
+            .pr(px(12.))
+            .rounded(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(24.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .text_size(TEXT_BODY)
+                    .line_height(px(18.))
+                    .child(headline)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(TEXT_SMALL)
+                            .line_height(px(16.))
+                            .text_color(p.muted)
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .when(asking, |d| {
+                        d.child(
+                            super::settings_view::control("cleanup-clear-cancel", "Cancel", p, cx)
+                                .h(px(32.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cleanup.confirm_all = false;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(primary),
+            );
+        let bar = if self.motion_enabled {
+            bar.with_animation("cleanup-bar-in", crate::motion::enter(), |bar, t| {
+                bar.opacity(t).mt(px(8. * (1. - t)))
+            })
+            .into_any_element()
+        } else {
+            bar.into_any_element()
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(px(16.))
+                .left_0()
+                .right_0()
+                .px_4()
+                .flex()
+                .justify_center()
+                .child(bar)
+                .into_any_element(),
+        )
+    }
+
     fn find_cleanup(&mut self, cx: &mut Context<Self>) {
         let engine = crate::backend::ENGINE.get().cloned();
         if let Some(cancel) = &self.cleanup.cancel {
@@ -101,8 +325,17 @@ impl Seek {
             crate::cleanup::suggest(engine.as_ref(), &home, &repositories, &cancel, say)
         });
         self.cleanup.task = Some(cx.spawn(async move |this, cx| {
-            let report = job.await;
+            let mut report = job.await;
+            arrange(&mut report.suggestions);
             let _ = this.update(cx, |this, cx| {
+                // The person's own files are only offered: ticking them is
+                // their choice. Caches start ticked.
+                this.cleanup.skipped_groups = report
+                    .suggestions
+                    .iter()
+                    .filter(|s| s.action == Action::Recycle)
+                    .map(|s| s.title.clone())
+                    .collect();
                 this.cleanup.report = Some(report);
                 this.cleanup.checked_at = Some(chrono::Local::now());
                 this.cleanup.checked_instant = Some(Instant::now());
@@ -538,7 +771,7 @@ impl Seek {
         let state = &self.cleanup;
         let action = if state.looking {
             super::settings_view::control("stop-cleanup", "Stop", p, cx)
-                .h(BUTTON_HEIGHT)
+                .h(button_height())
                 .on_click(cx.listener(|this, _, _, cx| this.stop_cleanup(cx)))
         } else {
             super::settings_view::control(
@@ -546,12 +779,12 @@ impl Seek {
                 if state.report.is_some() {
                     "Look again"
                 } else {
-                    "Find suggestions"
+                    "Look for space"
                 },
                 p,
                 cx,
             )
-            .h(BUTTON_HEIGHT)
+            .h(button_height())
             .on_click(cx.listener(|this, _, _, cx| this.find_cleanup(cx)))
         };
         let status = if state.looking {
@@ -564,7 +797,7 @@ impl Seek {
                     .checked_at
                     .map(|t| format_checked_at(t, chrono::Local::now()))
                     .unwrap_or_default();
-                let when = format!("{when_stamp} in {:.1} s", report.elapsed.as_secs_f32());
+                let when = when_stamp;
                 let mut line = if report.suggestions.is_empty() {
                     format!("Checked {when}")
                 } else {
@@ -576,40 +809,7 @@ impl Seek {
                 line
             })
         };
-        let movable: Vec<&Suggestion> = self
-            .suggestions()
-            .iter()
-            .filter(|s| s.action != Action::EmptyRecycleBin && !state.skipped_groups.contains(&s.title))
-            .collect();
-        let all_items: usize = movable.iter().map(|s| s.items.len()).sum();
-        let all_bytes: u64 = movable.iter().map(|s| s.bytes()).sum();
-        let recycled_items: usize = movable
-            .iter()
-            .filter(|s| s.action == Action::Recycle)
-            .map(|s| s.items.len())
-            .sum();
-        let some_skipped = !state.skipped_groups.is_empty();
         let busy = state.removal.as_ref().is_some_and(|r| r.running);
-        let clean_all = (!state.looking && all_items > 0 && !busy).then(|| {
-            super::settings_view::control(
-                "cleanup-all",
-                if some_skipped { "Clean up selected" } else { "Clean up all" },
-                p,
-                cx,
-            )
-                .h(BUTTON_HEIGHT)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cleanup.confirm_all = !this.cleanup.confirm_all;
-                    cx.notify();
-                }))
-        });
-        let action = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .children(clean_all)
-            .child(action);
         let header = div()
             .flex()
             .items_center()
@@ -627,7 +827,7 @@ impl Seek {
                             .flex_shrink_0()
                             .text_size(TEXT_BODY)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Cleanup suggestions"),
+                            .child("Space you can clear"),
                     )
                     .children(status.map(|s| {
                         div()
@@ -639,31 +839,27 @@ impl Seek {
                     })),
             )
             .child(action);
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .rounded(RADIUS_CARD)
-            .overflow_hidden()
-            .border_1()
-            .border_color(p.text.opacity(0.1))
-            .bg(p.settings_card);
+        let surface = || {
+            div()
+                .flex()
+                .flex_col()
+                .rounded(RADIUS_CARD)
+                .overflow_hidden()
+                .border_1()
+                .border_color(p.text.opacity(0.1))
+                .bg(p.settings_card)
+        };
+        // What just happened, or is happening, above what is left to clear.
+        let mut card = surface();
+        let noted = state.moved.is_some() || state.removal.is_some();
         let row = |id: ElementId| {
             div()
                 .id(id)
-                .min_h(px(56.))
+                .h(px(48.))
                 .px_4()
-                .py_2()
                 .flex()
                 .items_center()
                 .gap_3()
-        };
-        let note = |text: &'static str| {
-            div()
-                .px_4()
-                .py_5()
-                .text_size(TEXT_SMALL)
-                .text_color(p.muted)
-                .child(text)
         };
         if let Some(count) = state.moved {
             card = card.child(
@@ -685,7 +881,7 @@ impl Seek {
                     .child(
                         div().flex_shrink_0().child(
                             super::settings_view::control("cleanup-undo", "Undo", p, cx)
-                                .h(BUTTON_HEIGHT)
+                                .h(button_height())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cleanup.moved = None;
                                     this.file_action(super::daily::Action::UndoRename, None, window, cx);
@@ -768,7 +964,7 @@ impl Seek {
                                 d.child(
                                     div().flex_shrink_0().child(
                                         super::settings_view::control("cleanup-stop-removal", "Stop", p, cx)
-                                            .h(BUTTON_HEIGHT)
+                                            .h(button_height())
                                             .on_click(cx.listener(|this, _, _, cx| this.stop_removal(cx))),
                                     ),
                                 )
@@ -781,332 +977,136 @@ impl Seek {
                                 .w_full()
                                 .rounded(px(3.))
                                 .overflow_hidden()
-                                .bg(p.text.opacity(0.08))
-                                .child(div().h_full().w(relative(fraction.clamp(0., 1.))).bg(p.accent)),
+                                .map(|d| crate::liquid::groove(d, p))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded(px(3.))
+                                        .w(relative(fraction.clamp(0., 1.)))
+                                        .map(|d| crate::liquid::filled(d, p.accent, p)),
+                                ),
                         )
                     }),
             );
         }
-        if state.confirm_all && all_items > 0 {
-            card = card.child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .border_b_1()
-                    .border_color(p.line)
-                    .bg(p.text.opacity(0.03))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().text_size(TEXT_BODY).font_weight(FontWeight::MEDIUM).child(format!(
-                                "Clean up {all_items} items ({})?",
-                                human(all_bytes)
-                            )))
-                            .child(
-                                div()
-                                    .text_size(TEXT_SMALL)
-                                    .text_color(p.muted)
-                                    .child(if recycled_items > 0 {
-                                        "Caches and logs are deleted (their apps rebuild them); your downloads and models go to the Recycle Bin. Files apps have open are skipped."
-                                    } else {
-                                        "These are caches and logs their apps rebuild, so they're deleted rather than recycled. Files apps have open are skipped."
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(
-                                super::settings_view::control("cleanup-all-cancel", "Cancel", p, cx)
-                                    .h(BUTTON_HEIGHT)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cleanup.confirm_all = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("cleanup-all-confirm")
-                                    .h(BUTTON_HEIGHT)
-                                    .px_3()
-                                    .rounded(RADIUS_CONTROL)
-                                    .bg(p.text)
-                                    .text_color(crate::appearance::modal_surface(p))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .disabled(self.files_pending != 0 || busy)
-                                    .child(super::interface::button_text("Clean up"))
-                                    .on_click(cx.listener(|this, _, window, cx| this.clean_selected(window, cx))),
-                            ),
-                    ),
-            );
-        }
         let list = self.suggestions();
-        if state.report.is_none() && !state.looking {
-            card = card.child(note(
-                "Seek looks through developer, app and browser caches, shader caches, crash dumps, old temporary files and installers, build folders in projects you haven't touched for months, and the Recycle Bin. Nothing is removed until you review it. Caches their apps rebuild are deleted; your own files go to the Recycle Bin.",
-            ));
-        } else if state.looking && list.is_empty() {
-            card = card.child(note("Looking…"));
-        } else if list.is_empty() {
-            card = card.child(note("Nothing worth cleaning up right now."));
+        let mut body = div().flex().flex_col().gap_3();
+        if noted {
+            body = body.child(card);
         }
-        for (index, suggestion) in list.iter().enumerate() {
-            let open = state.open == Some(index);
-            let empties = suggestion.action == Action::EmptyRecycleBin;
-            let count = suggestion.items.len();
-            let mut text = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap_2()
-                        .child(div().text_size(TEXT_BODY).child(suggestion.title.clone()))
-                        .when(count > 0, |d| {
-                            d.child(
-                                div()
-                                    .text_size(TEXT_SMALL)
-                                    .text_color(p.muted)
-                                    .child(format!(
-                                        "{count} {}",
-                                        if count == 1 { "item" } else { "items" }
-                                    )),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(TEXT_SMALL)
-                        .text_color(p.muted)
-                        .child(suggestion.detail.clone()),
-                );
-            if let Some(n) = &suggestion.note {
-                text = text.child(
-                    div()
-                        .truncate()
-                        .text_size(TEXT_SMALL)
-                        .text_color(p.muted)
-                        .child(n.clone()),
-                );
+        let quiet = if state.looking && list.is_empty() {
+            Some(("Looking for space", "Caches, old installers, leftovers and the Recycle Bin.".to_string()))
+        } else if state.report.is_none() && !state.looking {
+            Some((
+                "Find what you don't need",
+                "Caches, old installers, leftovers and the Recycle Bin. You choose what goes.".to_string(),
+            ))
+        } else if list.is_empty() {
+            Some(("Nothing to clear", "There is nothing worth clearing right now.".to_string()))
+        } else {
+            None
+        };
+        if let Some((title, text)) = quiet {
+            body = body.child(surface().child(super::storage_view::invitation("seek/clean.svg", title, text, p)));
+        }
+        // Two lists by what happens to the files: the ones apps make again,
+        // and the person's own. The Recycle Bin has a line of its own.
+        let mut lists: Vec<AnyElement> = vec![];
+        for (action, title) in [(Action::Delete, "Comes back when needed"), (Action::Recycle, "Your files, to the Recycle Bin")] {
+            let group: Vec<(usize, &Suggestion)> =
+                list.iter().enumerate().filter(|(_, s)| s.action == action).collect();
+            if group.is_empty() {
+                continue;
             }
-            let bytes = suggestion.bytes();
-            let title = suggestion.title.clone();
-            let included = !state.skipped_groups.contains(&title);
-            let mut line = row(("cleanup", index).into())
-                .when(index > 0, |d| d.border_t_1().border_color(p.line))
-                // Which groups Clean up takes.
-                .when(!empties, |d| {
-                    d.child(
-                        Checkbox::new(("cleanup-group", index))
-                            .checked(included)
-                            .accessibility_label(title.clone())
-                            .on_click(cx.listener(move |this, _: &bool, _, cx| {
-                                if !this.cleanup.skipped_groups.remove(&title) {
-                                    this.cleanup.skipped_groups.insert(title.clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(text)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(FONT_MONO)
-                        .text_size(TEXT_SMALL)
-                        .text_color(p.muted)
-                        .child(human(bytes)),
-                );
-            let emptying_bin = state
-                .removal
-                .as_ref()
-                .is_some_and(|r| r.running && r.recycle_bin);
-            line = if empties {
-                line.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .child(
-                            super::settings_view::control("open-recycle-bin", "Open", p, cx)
-                                .h(BUTTON_HEIGHT)
-                                .on_click(|_, _, cx| cx.open_url("shell:RecycleBinFolder")),
-                        )
-                        .child(
-                            super::settings_view::control(
-                                "empty-recycle-bin",
-                                if emptying_bin { "Emptying…" } else { "Empty…" },
-                                p,
-                                cx,
-                            )
-                            .h(BUTTON_HEIGHT)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.ask_empty_recycle_bin(bytes, window, cx)
-                            })),
-                        ),
-                )
-            } else {
-                line.cursor_pointer()
-                    .hover(move |s| s.bg(p.hover))
-                    .child(
-                        Icon::new(if open {
-                            gpui_component_assets::IconName::ChevronUp
-                        } else {
-                            gpui_component_assets::IconName::ChevronDown
-                        })
-                        .size(px(14.))
-                        .text_color(p.muted),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cleanup.open = if this.cleanup.open == Some(index) {
-                            None
-                        } else {
-                            Some(index)
-                        };
-                        this.cleanup.unticked.clear();
-                        cx.notify();
-                    }))
-            };
-            card = card.child(line);
-            if open && !empties {
-                let mut review = div()
-                    .id(("cleanup-review", index))
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .px_4()
+            let total: u64 = group.iter().map(|(_, s)| s.bytes()).sum();
+            let largest = group.iter().map(|(_, s)| s.bytes()).max().unwrap_or(1).max(1);
+            let mut rows = div().p(px(6.)).flex().flex_col();
+            for (index, suggestion) in group {
+                rows = rows.child(self.cleanup_row(index, suggestion, largest, busy, p, cx));
+            }
+            lists.push(
+                div()
+                    .flex_1()
+                    .min_w(px(330.))
                     .flex()
-                    .flex_col();
-                let mut chosen = 0u64;
-                let mut count = 0usize;
-                for (item, (path, bytes)) in suggestion.items.iter().enumerate() {
-                    let ticked = !state.unticked.contains(path);
-                    if ticked {
-                        chosen += bytes;
-                        count += 1;
-                    }
-                    let toggle = path.clone();
-                    review = review.child(
+                    .flex_col()
+                    .gap_1()
+                    .child(
                         div()
-                            .h(px(30.))
+                            .h(button_height())
+                            .px(px(10.))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_3()
-                            .child(
-                                Checkbox::new(("cleanup-item", index * 10_000 + item))
-                                    .checked(ticked)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.cleanup.unticked.remove(&toggle) {
-                                            this.cleanup.unticked.insert(toggle.clone());
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(div().min_w_0().truncate().text_size(TEXT_SMALL).text_color(p.muted).child(title))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(TEXT_SMALL)
-                                    .child(path.to_string_lossy().into_owned()),
-                            )
-                            .child(
-                                div()
+                                    .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .text_size(TEXT_SMALL)
                                     .text_color(p.muted)
-                                    .child(human(*bytes)),
+                                    .child(human(total)),
                             ),
-                    );
-                }
-                card = card.child(review).child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .border_t_1()
-                        .border_color(p.line)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(TEXT_SMALL)
-                                .text_color(p.muted)
-                                .child(if suggestion.action == Action::Delete {
-                                    "Deleted · the apps that made these rebuild them"
-                                } else {
-                                    "Goes to the Recycle Bin · Ctrl+Z puts it back"
-                                }),
+                    )
+                    .child(surface().child(rows))
+                    .into_any_element(),
+            );
+        }
+        if !lists.is_empty() {
+            body = body.child(div().flex().flex_wrap().items_start().gap_4().children(lists));
+        }
+        let mut slim = surface();
+        let mut slim_rows = 0;
+        let line_icon = |path: &'static str| Icon::empty().path(path).size(px(17.)).text_color(p.muted);
+        if let Some(bin) = list.iter().find(|s| s.action == Action::EmptyRecycleBin) {
+            let bytes = bin.bytes();
+            let emptying = state.removal.as_ref().is_some_and(|r| r.running && r.recycle_bin);
+            slim_rows += 1;
+            slim = slim.child(
+                row("cleanup-bin".into())
+                    .child(line_icon("icons/trash.svg"))
+                    .child(div().flex_1().min_w_0().text_size(TEXT_BODY).child("Recycle Bin"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(FONT_MONO)
+                            .text_size(TEXT_SMALL)
+                            .text_color(p.muted)
+                            .child(human(bytes)),
+                    )
+                    .child(
+                        super::settings_view::control("open-recycle-bin", "Open", p, cx)
+                            .h(button_height())
+                            .on_click(|_, _, cx| cx.open_url("shell:RecycleBinFolder")),
+                    )
+                    .child(
+                        super::settings_view::control(
+                            "empty-recycle-bin",
+                            if emptying { "Emptying…" } else { "Empty…" },
+                            p,
+                            cx,
                         )
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new(("cleanup-recycle", index))
-                                    .h(BUTTON_HEIGHT)
-                                    .px_3()
-                                    .rounded(RADIUS_CONTROL)
-                                    .bg(p.text)
-                                    .text_color(crate::appearance::modal_surface(p))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .disabled(count == 0 || self.files_pending != 0 || busy)
-                                    .child(super::interface::button_text(if suggestion.action == Action::Delete {
-                                        format!("Delete {count} · {}", human(chosen))
-                                    } else {
-                                        format!("Move {count} to Recycle Bin · {}", human(chosen))
-                                    }))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.clean_suggestion(index, window, cx)
-                                    })),
-                            ),
-                        ),
-                );
-            }
+                        .h(button_height())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask_empty_recycle_bin(bytes, window, cx))),
+                    ),
+            );
         }
         // What Windows itself can clean (needs its own permissions).
         if state.report.is_some() {
-            card = card.child(
+            slim = slim.child(
                 row("cleanup-windows".into())
-                    .border_t_1()
-                    .border_color(p.line)
+                    .when(slim_rows > 0, |d| d.border_t_1().border_color(p.line))
+                    .child(line_icon("icons/settings.svg"))
+                    .child(div().flex_1().min_w_0().text_size(TEXT_BODY).child("Windows updates and system files"))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().text_size(TEXT_BODY).child("Windows updates and system files"))
-                            .child(
-                                div()
-                                    .text_size(TEXT_SMALL)
-                                    .text_color(p.muted)
-                                    .child("Windows cleans these itself in Storage settings; Seek doesn't touch system folders"),
-                            ),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(
-                            super::settings_view::control("open-storage-sense", "Open", p, cx)
-                                .h(BUTTON_HEIGHT)
-                                .on_click(|_, _, cx| cx.open_url("ms-settings:storagepolicies")),
-                        ),
+                        super::settings_view::control("open-storage-sense", "Open Windows settings", p, cx)
+                            .h(button_height())
+                            .on_click(|_, _, cx| cx.open_url("ms-settings:storagepolicies")),
                     ),
             );
+            body = body.child(slim);
         }
         Some(
             div()
@@ -1114,15 +1114,191 @@ impl Seek {
                 .flex_col()
                 .gap_2()
                 .child(div().px_1().child(header))
-                .child(card)
+                .child(body)
                 .into_any_element(),
         )
+    }
+
+    /// One group: its tick, its name over what becomes of it, its size with a
+    /// wash showing its share of the largest, and its files when opened.
+    fn cleanup_row(
+        &self,
+        index: usize,
+        suggestion: &Suggestion,
+        largest: u64,
+        busy: bool,
+        p: crate::appearance::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::storage_view::human;
+        use crate::tokens::*;
+        let state = &self.cleanup;
+        let open = state.open == Some(index);
+        let bytes = suggestion.bytes();
+        let title = suggestion.title.clone();
+        let included = !state.skipped_groups.contains(&title);
+        let detail = SharedString::from(suggestion.detail.clone());
+        // Something to do first, such as closing a browser, comes before what
+        // becomes of the files.
+        let (second, ask) = match &suggestion.note {
+            Some(note) => (note.clone(), true),
+            None => (outcome(suggestion).to_string(), false),
+        };
+        let line = div()
+            .id(("cleanup", index))
+            .relative()
+            .h(px(48.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .rounded(RADIUS_CONTROL)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(2.))
+                    .bottom(px(2.))
+                    .w(relative((bytes as f32 / largest as f32).clamp(0., 1.)))
+                    .min_w(px(2.))
+                    .rounded(RADIUS_CONTROL)
+                    .bg(p.accent.opacity(if included { 0.10 } else { 0.04 })),
+            )
+            .child(
+                Checkbox::new(("cleanup-group", index))
+                    .checked(included)
+                    .accessibility_label(title.clone())
+                    .on_click(cx.listener({
+                        let title = title.clone();
+                        move |this, _: &bool, _, cx| {
+                            if !this.cleanup.skipped_groups.remove(&title) {
+                                this.cleanup.skipped_groups.insert(title.clone());
+                            }
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().text_size(TEXT_BODY).line_height(px(18.)).child(title))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(TEXT_CAPTION)
+                            .line_height(px(15.))
+                            .text_color(if ask { p.tints.orange } else { p.muted })
+                            .child(second),
+                    ),
+            )
+            .child(div().flex_shrink_0().font_family(FONT_MONO).text_size(TEXT_SMALL).child(human(bytes)))
+            .child(
+                Icon::new(if open {
+                    gpui_component_assets::IconName::ChevronUp
+                } else {
+                    gpui_component_assets::IconName::ChevronDown
+                })
+                .size(px(13.))
+                .text_color(p.muted),
+            )
+            .when(!detail.is_empty(), |d| {
+                d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(detail.clone()).build(window, cx))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.cleanup.open = if this.cleanup.open == Some(index) { None } else { Some(index) };
+                cx.notify();
+            }));
+        if !open {
+            return line.into_any_element();
+        }
+        let mut review = div()
+            .id(("cleanup-review", index))
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .px(px(10.))
+            .flex()
+            .flex_col();
+        let (mut chosen, mut count) = (0u64, 0usize);
+        for (item, (path, bytes)) in suggestion.items.iter().enumerate() {
+            let ticked = !state.unticked.contains(path);
+            if ticked {
+                chosen += bytes;
+                count += 1;
+            }
+            let toggle = path.clone();
+            let whole = SharedString::from(path.to_string_lossy().into_owned());
+            review = review.child(
+                div()
+                    .id(("cleanup-item-row", item))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .child(
+                        Checkbox::new(("cleanup-item", index * 10_000 + item))
+                            .checked(ticked)
+                            .accessibility_label(whole.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.cleanup.unticked.remove(&toggle) {
+                                    this.cleanup.unticked.insert(toggle.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TEXT_SMALL)
+                            .child(super::storage_view::trail(path)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(FONT_MONO)
+                            .text_size(TEXT_SMALL)
+                            .text_color(p.muted)
+                            .child(human(*bytes)),
+                    )
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(whole.clone()).build(window, cx)),
+            );
+        }
+        let delete = suggestion.action == Action::Delete;
+        div()
+            .flex()
+            .flex_col()
+            .child(line)
+            .child(review)
+            .child(
+                div().px(px(10.)).py(px(8.)).flex().justify_end().child(
+                    Button::new(("cleanup-recycle", index))
+                        .h(button_height())
+                        .px_3()
+                        .rounded(RADIUS_CONTROL)
+                        .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
+                        .disabled(count == 0 || self.files_pending != 0 || busy)
+                        .child(super::interface::button_text(if delete {
+                            format!("Delete {count} · {}", human(chosen))
+                        } else {
+                            format!("Recycle {count} · {}", human(chosen))
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.clean_suggestion(index, window, cx))),
+                ),
+            )
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_checked_at;
+    use super::{Action, Suggestion, arrange, format_checked_at, on_drive, outcome};
     use chrono::{Local, TimeZone};
 
     #[test]
@@ -1135,5 +1311,46 @@ mod tests {
         assert_eq!(format_checked_at(today, now), "today at 13:15");
         assert_eq!(format_checked_at(yesterday, now), "yesterday at 21:05");
         assert_eq!(format_checked_at(earlier, now), "Nov 20 at 09:30");
+    }
+
+    fn group(title: &str, action: Action, bytes: u64) -> Suggestion {
+        Suggestion {
+            title: title.into(),
+            detail: String::new(),
+            note: None,
+            action,
+            items: vec![],
+            total: Some(bytes),
+        }
+    }
+
+    #[test]
+    fn what_rebuilds_itself_comes_before_the_persons_own_files() {
+        let mut all = vec![
+            group("Recycle Bin", Action::EmptyRecycleBin, 900),
+            group("Old installers in Downloads", Action::Recycle, 800),
+            group("App caches", Action::Delete, 10),
+            group("Developer caches", Action::Delete, 50),
+        ];
+        arrange(&mut all);
+        let titles: Vec<_> = all.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Developer caches", "App caches", "Old installers in Downloads", "Recycle Bin"]);
+    }
+
+    #[test]
+    fn each_line_says_what_happens() {
+        let says = |title, action| outcome(&group(title, action, 1));
+        assert_eq!(says("Developer caches", Action::Delete), "Downloads again");
+        assert_eq!(says("Build folders in old projects", Action::Delete), "Rebuilt on next build");
+        assert_eq!(says("App caches", Action::Delete), "Rebuilds itself");
+        assert_eq!(says("Downloaded AI models", Action::Recycle), "To the Recycle Bin");
+        assert_eq!(says("Recycle Bin", Action::EmptyRecycleBin), "Gone for good");
+    }
+
+    #[test]
+    fn a_path_is_matched_to_its_drive_however_it_is_spelled() {
+        use std::path::Path;
+        assert!(on_drive(Path::new(r"\\?\c:\Users\a"), Path::new(r"C:\")));
+        assert!(!on_drive(Path::new(r"D:\a"), Path::new(r"C:\")));
     }
 }

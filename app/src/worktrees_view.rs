@@ -182,6 +182,7 @@ impl Seek {
     }
 
     pub(super) fn close_worktrees(&mut self) {
+        self.this_pc = None;
         if let Some(page) = self.worktrees_page.take() {
             page.cancel.store(true, Ordering::Relaxed);
         }
@@ -510,7 +511,7 @@ impl Seek {
                     .gap_2()
                     .child(
                         super::settings_view::control("worktrees-add", "Add repository…", p, cx)
-                            .h(BUTTON_HEIGHT)
+                            .h(button_height())
                             .on_click(cx.listener(|this, _, window, cx| this.add_worktree_repo(window, cx))),
                     )
                     .child(
@@ -520,7 +521,7 @@ impl Seek {
                             p,
                             cx,
                         )
-                            .h(BUTTON_HEIGHT)
+                            .h(button_height())
                             .disabled(page.scanning)
                             .on_click(cx.listener(|this, _, _, cx| this.scan_worktrees(cx))),
                     ),
@@ -569,7 +570,6 @@ impl Seek {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .bg(p.pane)
             .child(
                 div()
                     .w_full()
@@ -591,14 +591,7 @@ impl Seek {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .border_1()
-                            .border_color(rgba(0))
-                            .text_color(p.muted)
-                            .hover(move |s| {
-                                s.bg(p.accent.opacity(0.16))
-                                    .border_color(p.accent.opacity(0.40))
-                                    .text_color(p.text)
-                            })
+                            .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Plain, p))
                             .tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(return_tip.clone())
                                     .build(window, cx)
@@ -667,7 +660,7 @@ impl Seek {
             .when(registered, |d| {
                 d.child(
                     super::settings_view::control(("worktrees-forget", ri), "Forget", p, cx)
-                        .h(BUTTON_HEIGHT)
+                        .h(button_height())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.forget_worktree_repo(common.clone(), window, cx)
                         })),
@@ -1041,7 +1034,7 @@ impl Seek {
                             .gap_2()
                             .child(
                                 super::settings_view::control("worktree-cancel-perm", "Cancel", p, cx)
-                                    .h(BUTTON_HEIGHT)
+                                    .h(button_height())
                                     .disabled(review.busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(review) = this
@@ -1059,20 +1052,15 @@ impl Seek {
                                     .id("worktree-confirm-permanent")
                                     .role(Role::Button)
                                     .aria_label("Delete permanently")
-                                    .h(BUTTON_HEIGHT)
+                                    .h(button_height())
                                     .px_3()
                                     .rounded(RADIUS_CONTROL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(rgba(0xE11D4838))
-                                    .border_1()
-                                    .border_color(danger_border)
                                     .text_size(TEXT_SMALL)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_text)
-                                    .hover(|s| s.bg(rgba(0xE11D4855)))
+                                    .map(|d| crate::liquid::pressable(d, crate::liquid::Pane::Danger, p))
                                     .when(review.busy, |d| d.opacity(0.5).cursor_default())
                                     .child(super::interface::button_text(if review.busy {
                                         "Deleting…"
@@ -1106,7 +1094,7 @@ impl Seek {
                             .id("worktree-confirm")
                             .role(Role::Button)
                             .aria_label("Delete permanently")
-                            .h(BUTTON_HEIGHT)
+                            .h(button_height())
                             .px_3()
                             .rounded(RADIUS_CONTROL)
                             .flex()

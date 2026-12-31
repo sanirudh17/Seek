@@ -383,6 +383,9 @@ pub fn session(mut pipe: Pipe, sid: &str) -> io::Result<()> {
             scan_profiles,
         },
     )?;
+    if scan {
+        crate::service::trim_working_set();
+    }
     let cancel = pipe.cancel.clone();
     let writer = Arc::new(Mutex::new(Pipe {
         handle: pipe.handle.clone(),

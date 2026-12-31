@@ -149,14 +149,14 @@ pub struct Reply {
     pub refresh: Vec<PathBuf>,
     pub removed: Vec<PathBuf>,
     pub finished: bool,
-    pub progress: Option<(u32, u32)>,
+    pub progress: Option<crate::file_progress::Progress>,
     pub history: Option<Result<crate::operation_journal::Snapshot, String>>,
 }
 #[derive(Clone)]
 pub struct Worker {
     tx: Option<std::sync::mpsc::SyncSender<(Operation, usize, crate::operation_control::Token)>>,
     thread: u32,
-    tokens: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>>,
+    tokens: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<crate::operation_control::Control>>>>,
 }
 const FILE_OPERATION_MESSAGE: u32 = 0x8000 + 37;
 type History =
@@ -482,7 +482,7 @@ impl Worker {
         if touches_archive(&operation) {
             return Err(READ_ONLY_ARCHIVE.into());
         }
-        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = crate::operation_control::Token::default();
         if let Ok(mut tokens) = self.tokens.lock() {
             tokens.retain(|token| token.strong_count() != 0);
             tokens.push(std::sync::Arc::downgrade(&token));
@@ -503,7 +503,7 @@ impl Worker {
             )
         } == 0
         {
-            token.store(true, std::sync::atomic::Ordering::Relaxed);
+            token.cancel();
             return Err("Windows file operation worker is unavailable.".into());
         }
         Ok(())
@@ -511,7 +511,15 @@ impl Worker {
     pub fn cancel(&self) {
         if let Ok(tokens) = self.tokens.lock() {
             for token in tokens.iter().filter_map(std::sync::Weak::upgrade) {
-                token.store(true, std::sync::atomic::Ordering::Relaxed);
+                token.cancel();
+            }
+        }
+    }
+    /// Pauses or resumes the running operation (and any queued behind it).
+    pub fn pause(&self, paused: bool) {
+        if let Ok(tokens) = self.tokens.lock() {
+            for token in tokens.iter().filter_map(std::sync::Weak::upgrade) {
+                token.pause(paused);
             }
         }
     }
@@ -1420,7 +1428,13 @@ fn execute_recorded(
                         } else {
                             SEE_MASK_CLASSNAME
                         },
-                    hwnd: HWND(owner as _),
+                    // Keep "Open with…" non-modal so OpenWith.exe never disables
+                    // Seek's main window; Properties stays modeless over Seek.
+                    hwnd: if properties {
+                        HWND(owner as _)
+                    } else {
+                        HWND::default()
+                    },
                     lpVerb: if properties {
                         w!("properties")
                     } else {
@@ -1448,6 +1462,11 @@ fn execute_recorded(
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             files.SetOwnerWindow(HWND(owner as _))?;
             if let Some(updates) = updates {
+                // Seek shows the progress itself, with Pause and Stop; the
+                // Shell still owns its conflict, access and error dialogs.
+                let dialog: IOperationsProgressDialog =
+                    crate::file_progress::TransferProgress::new(updates.clone()).into();
+                files.SetProgressDialog(&dialog)?;
                 let targets = match &op {
                     Operation::Recycle { paths } | Operation::DeletePermanently { paths } => {
                         paths.clone()
@@ -1478,7 +1497,7 @@ fn execute_recorded(
                 .into();
                 files.Advise(&sink)?;
             }
-            // The Shell owns its progress, error, access and cancellation dialogs.
+            // The Shell owns its error, access and conflict dialogs.
             // Do not hide failures or turn one denied item into a silent abort.
             // Permanent deletion is reached only after the separate GPUI confirmation.
             let flags = if matches!(&op, Operation::DeletePermanently { .. }) {
@@ -1781,6 +1800,77 @@ mod tests {
         assert!(into.join("moved.txt").exists());
         assert_eq!(removed, vec![file]);
         assert!(stays.exists());
+    }
+
+    /// Writes about 1 GB to the temporary folder: run it on its own.
+    #[test]
+    #[ignore = "Copies a large file through the Shell"]
+    fn a_copy_pauses_resumes_and_stops() {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("large.bin");
+        {
+            use std::io::Write;
+            let mut out = std::fs::File::create(&source).unwrap();
+            let block: Vec<u8> = (0..1u32 << 20).map(|i| (i ^ (i >> 7)) as u8).collect();
+            for n in 0..500u32 {
+                out.write_all(&n.to_le_bytes()).unwrap();
+                out.write_all(&block).unwrap();
+            }
+        }
+        let (worker, rx) = Worker::start_with_history(temp.path().join("operations.jsonl"));
+        // The bytes the last report gave, or how the operation ended.
+        let next = |wait: Duration| -> Option<Result<u64, Result<(), String>>> {
+            let until = Instant::now() + wait;
+            while Instant::now() < until {
+                match rx.try_recv() {
+                    Ok(reply) if reply.finished => return Some(Err(reply.result)),
+                    Ok(reply) => {
+                        if let Some(crate::file_progress::Progress::Transfer(t)) = reply.progress
+                            && t.bytes.0 > 0
+                        {
+                            return Some(Ok(t.bytes.0));
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            None
+        };
+        for stop in [false, true] {
+            let folder = temp.path().join(if stop { "stopped" } else { "resumed" });
+            std::fs::create_dir(&folder).unwrap();
+            worker.send(Operation::Copy { paths: vec![source.clone()], folder: folder.clone() }, 0).unwrap();
+            assert!(matches!(next(Duration::from_secs(30)), Some(Ok(_))), "no progress was reported");
+            worker.pause(true);
+            // One chunk may still be under way; after it, silence.
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(600) {
+                assert!(!matches!(next(Duration::from_millis(50)), Some(Err(_))), "ended while paused");
+            }
+            assert!(next(Duration::from_millis(1500)).is_none(), "still moving while paused");
+            if stop {
+                worker.cancel();
+            } else {
+                worker.pause(false);
+            }
+            let ended = loop {
+                match next(Duration::from_secs(30)).expect("Operation timed out") {
+                    Ok(_) => {}
+                    Err(result) => break result,
+                }
+            };
+            let copy = folder.join("large.bin");
+            if stop {
+                assert!(ended.is_err());
+                assert!(!copy.exists(), "a stopped copy left part of a file");
+            } else {
+                ended.unwrap();
+                assert!(std::fs::read(&copy).unwrap() == std::fs::read(&source).unwrap());
+                std::fs::remove_file(copy).unwrap();
+            }
+            assert!(source.exists());
+        }
     }
 
     #[test]
@@ -3323,7 +3413,7 @@ mod journal_tests {
         let original = root.join("original.txt");
         std::fs::write(&original, b"unchanged").unwrap();
         let (worker, rx) = Worker::start_with_history(root.join("history.jsonl"));
-        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = crate::operation_control::Token::default();
         worker
             .tokens
             .lock()

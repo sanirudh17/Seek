@@ -1,4 +1,23 @@
 use super::*;
+/// "3 items", and what was skipped only when something was.
+fn item_counts(completed: usize, skipped: usize) -> String {
+    let items = format!("{completed} {}", if completed == 1 { "item" } else { "items" });
+    if skipped == 0 { items } else { format!("{items}, {skipped} skipped or failed") }
+}
+/// The history file's word for a step, as a person would say it.
+fn action_word(action: &str) -> &str {
+    match action {
+        "new_folder" => "New folder",
+        "new_file" => "New file",
+        "move" => "Moved",
+        "copy" => "Copied",
+        "rename" => "Renamed",
+        "delete" => "Removed",
+        "restore" => "Put back",
+        other => other,
+    }
+}
+
 impl Seek {
     fn archive_operation_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_pending != 0
@@ -238,7 +257,7 @@ impl Seek {
                             .count();
                         let skipped=job.outcomes.iter().filter(|event|matches!(event,crate::operation_journal::Event::After{hresult,..} if !crate::operation_journal::item_completed(*hresult))).count();
                         let status = if !job.finished {
-                            "Interrupted - review files before retrying"
+                            "Interrupted, review files before retrying"
                         } else if job.error.is_some() && completed == 0 {
                             if job.label == "Rename" {
                                 "Not renamed"
@@ -257,7 +276,7 @@ impl Seek {
                         let mut row = div()
                             .id(("operation-job", job.id as usize))
                             .role(Role::Group)
-                            .aria_label(format!("{}: {status}. {completed} completed item results, {skipped} other results",job.label))
+                            .aria_label(format!("{}: {status}. {}",job.label,item_counts(completed,skipped)))
                             .py_3()
                             .border_b_1()
                             .border_color(p.line)
@@ -269,12 +288,10 @@ impl Seek {
                                     .id(("operation-job-title",job.id as usize))
                                     .font_weight(FontWeight::MEDIUM)
                                     .role(Role::Label)
-                                    .aria_label(format!("{} - {}",job.label,status))
-                                    .child(format!("{} - {}", job.label, status)),
+                                    .aria_label(format!("{}: {}",job.label,status))
+                                    .child(format!("{} · {}", job.label, status)),
                             )
-                            .child(div().text_size(px(12.)).text_color(p.muted).child(format!(
-                                "{completed} completed item results, {skipped} other results"
-                            )));
+                            .child(div().text_size(px(12.)).text_color(p.muted).child(item_counts(completed, skipped)));
                         if let Some(error) = &job.error {
                             row = row.child(div().text_size(px(12.)).child(error.clone()));
                         }
@@ -333,7 +350,7 @@ impl Seek {
                                 };
                                 let paths = match (source, target) {
                                     (Some(from), Some(to)) => {
-                                        format!("{} -> {}", display(from), display(to))
+                                        format!("{} → {}", display(from), display(to))
                                     }
                                     (Some(from), None) => display(from),
                                     (None, Some(to)) => display(to),
@@ -341,7 +358,8 @@ impl Seek {
                                 };
                                 row = row.child(
                                     div().text_size(px(12.)).text_color(p.muted).child(format!(
-                                        "{action}: {paths}{}",
+                                        "{}: {paths}{}",
+                                        action_word(action),
                                         if crate::operation_journal::item_completed(*hresult) {
                                             String::new()
                                         } else {
@@ -358,7 +376,7 @@ impl Seek {
         }
         let compact = |id: &'static str, label: &'static str| {
             super::settings_view::control(id, label, p, cx)
-                .h(px(28.))
+                .h(crate::tokens::button_height())
                 .with_size(px(28.))
                 .px_2()
                 .text_size(px(12.))
@@ -382,7 +400,7 @@ impl Seek {
         div().id("operation-history-overlay").absolute().inset_0().occlude().flex().items_center().justify_center().p_6().bg(rgba(0x00000055))
             .child(div().id("operation-history").role(Role::Dialog).aria_label("Operation history").track_focus(&self.history_focus)
                 .w(px(760.)).max_w(relative(1.)).h(px(480.)).max_h(relative(0.88)).rounded(px(12.))
-                .bg(crate::appearance::modal_surface(p)).border_1().border_color(crate::appearance::modal_border(p)).flex().flex_col().overflow_hidden()
+                .bg(crate::appearance::modal_surface(p)).border_1().border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p)).flex().flex_col().overflow_hidden()
                 .child(div().px_4().py_3().flex().items_center().gap_2().border_b_1().border_color(p.line)
                     .child(div().flex_1().min_w_0().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("Operation history"))
                     .child(compact("undo-history-rename", "Undo").tooltip("Undo the latest eligible operation").disabled(!self.can_reverse_rename(false))

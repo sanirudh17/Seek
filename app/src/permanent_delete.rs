@@ -104,10 +104,6 @@ impl Seek {
             return div().into_any_element();
         };
         let p = crate::appearance::palette(&self.preferences, cx);
-        let mut surface = p.sheet;
-        // Let the window's acrylic show through, just like the app's menus.
-        // Keep an opaque surface when the user has disabled glass.
-        surface.a = if self.preferences.glass { 0.8 } else { 1. };
         let (names, more) = selection_names(&confirm.paths);
         let selection = format!(
             "{} {} ({}{})",
@@ -157,33 +153,25 @@ impl Seek {
             .accessibility_label("Cancel")
             .track_focus(&confirm.cancel)
             .tab_index(0)
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_3()
+            .text_size(crate::tokens::TEXT_BODY)
             .rounded(px(8.))
-            .border_1()
-            .border_color(if cancel_focused { p.muted } else { p.line })
-            .bg(p.control)
-            .text_color(p.text)
-            .hover(|s| s.bg(p.control_hover))
-            .child(interface::button_text("Cancel"))
+            .map(|b| crate::liquid::pressable(b, crate::liquid::Pane::Plain, p))
+            .when(cancel_focused, |b| b.border_color(p.muted))
+            .child(interface::centred_text("Cancel", crate::tokens::TEXT_BODY))
             .on_click(cx.listener(|this, _, window, cx| this.cancel_permanent_delete(window, cx)));
         let delete = gpui_base::Button::new("permanent-delete-accept")
             .accessibility_label(accept)
             .track_focus(&confirm.delete)
             .tab_index(1)
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_3()
+            .text_size(crate::tokens::TEXT_BODY)
             .rounded(px(8.))
-            .border_1()
-            .border_color(if delete_focused {
-                p.text
-            } else {
-                rgb(0xb42318).into()
-            })
-            .bg(rgb(0xb42318))
-            .text_color(rgb(0xffffff))
-            .hover(|s| s.bg(rgb(0xc73325)))
-            .child(interface::button_text(accept))
+            .map(|b| crate::liquid::pressable(b, crate::liquid::Pane::Danger, p))
+            .when(delete_focused, |b| b.border_color(p.text))
+            .child(interface::centred_text(accept, crate::tokens::TEXT_BODY))
             .on_click(cx.listener(|this, _, window, cx| this.accept_permanent_delete(window, cx)));
         let panel = div()
             .id("permanent-delete-surface")
@@ -193,18 +181,18 @@ impl Seek {
             .w(px(448.))
             .max_w((window.viewport_size().width - px(40.)).max(px(0.)))
             .max_h((window.viewport_size().height - px(40.)).max(px(0.)))
-            .p_4()
+            .p_5()
             .flex()
             .flex_col()
-            .gap_2()
-            .rounded(px(14.))
+            .gap_3()
+            .rounded(crate::tokens::RADIUS_CARD)
             .border_1()
-            .border_color(crate::appearance::modal_border(p))
-            .bg(surface)
+            .border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p))
+            .bg(crate::appearance::modal_surface(p))
             .text_color(p.text)
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(crate::tokens::TEXT_TITLE)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )

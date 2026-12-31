@@ -17,8 +17,8 @@ use gpui::{
 
 /// Offset that centers the 1rem thumb across the 0.375rem bar.
 const THUMB_CROSS_OFFSET: Rems = rems(-0.3125);
-/// Offset that centers the 1rem thumb on its value along the bar.
-const THUMB_MAIN_OFFSET: Rems = rems(-0.5);
+/// Seek: the thumb is a capsule, 1.5rem along the bar and 1rem across it.
+const THUMB_MAIN_OFFSET: Rems = rems(-0.75);
 /// Width of the translucent ring that grows outside a hovered thumb.
 const THUMB_RING_WIDTH: Pixels = px(3.);
 /// Opacity of the fully grown thumb ring.
@@ -106,6 +106,7 @@ pub struct Slider {
     disabled: bool,
     accessibility_label: Option<SharedString>,
     reverse: bool,
+    bare: bool,
     tab_stop: bool,
     tab_index: isize,
 }
@@ -120,6 +121,7 @@ impl Slider {
             disabled: false,
             accessibility_label: None,
             reverse: false,
+            bare: false,
             tab_stop: true,
             tab_index: 0,
         }
@@ -158,6 +160,12 @@ impl Slider {
     /// Set the tab index for the slider, default is 0.
     pub fn tab_index(mut self, tab_index: isize) -> Self {
         self.tab_index = tab_index;
+        self
+    }
+
+    /// Seek: only the thumb, over a track the caller draws (a run of colours).
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -201,13 +209,15 @@ impl RenderOnce for Slider {
             .background
             .clone()
             .and_then(|bg| bg.color())
-            .unwrap_or(cx.theme().tokens.slider_bar.into());
+            // Seek: filled with the palette's colour, like a switch.
+            .unwrap_or(cx.theme().tokens.primary.into());
         let thumb_bg: Background = self
             .style
             .text
             .color
             .map(Into::into)
-            .unwrap_or_else(|| cx.theme().tokens.slider_thumb.into());
+            .unwrap_or_else(|| crate::finish::knob_color().into());
+        let ink = cx.theme().foreground;
         let corner_radii = self.style.corner_radii.clone();
         // The track is a pill by default, and square when the theme squares its
         // corners. A caller's own corner radii still win.
@@ -266,9 +276,8 @@ impl RenderOnce for Slider {
                 .justify_center()
                 .flex_shrink_0()
                 .rounded_full_style(cx)
-                .bg(bar_color.opacity(0.5))
-                .size_4()
-                .p(px(1.))
+                .when(axis.is_horizontal(), |this| this.w_6().h_4())
+                .when(axis.is_vertical(), |this| this.w_4().h_6())
                 // A disabled thumb stands on its value and keeps its look; only
                 // the pointer state that the hover ring and the drag need is
                 // dropped.
@@ -310,7 +319,8 @@ impl RenderOnce for Slider {
                         .flex_shrink_0()
                         .size_full()
                         .rounded_full_style(cx)
-                        .bg(thumb_bg),
+                        .bg(thumb_bg)
+                        .shadow(crate::finish::knob()),
                 )
         };
 
@@ -355,8 +365,11 @@ impl RenderOnce for Slider {
                             .relative()
                             .when(axis.is_horizontal(), |this| this.w_full().h_1p5())
                             .when(axis.is_vertical(), |this| this.h_full().w_1p5())
-                            .bg(bar_color.opacity(0.2))
-                            .active(|this| this.bg(bar_color.opacity(0.4)))
+                            .when(!self.bare, |this| {
+                                this.bg(ink.opacity(0.09))
+                                    .active(move |this| this.bg(ink.opacity(0.14)))
+                                    .shadow(crate::finish::groove(ink))
+                            })
                             .corner_radii(radius)
                             .child(
                                 div()
@@ -368,7 +381,9 @@ impl RenderOnce for Slider {
                                     .when(axis.is_vertical(), |this| {
                                         this.w_full().bottom(bar_start).top(bar_end)
                                     })
-                                    .bg(bar_color)
+                                    .when(!self.bare, |this| {
+                                        this.bg(bar_color).shadow(crate::finish::rim(ink))
+                                    })
                                     .rounded_full_style(cx),
                             )
                             .when_some(start_ring, |this, ring| {

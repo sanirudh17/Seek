@@ -14,6 +14,8 @@ use windows_sys::Win32::{
 pub enum Change {
     Directories(Vec<Vec<u8>>),
     Overflow(Vec<u8>),
+    /// Explicit user-requested full reconciliation of a root.
+    Rebuild(Vec<u8>),
     Error(Vec<u8>, u32),
     Stop,
     Checkpoint(Sender<Result<(), String>>),

@@ -200,7 +200,8 @@ impl RenderOnce for Switch {
         // would let the track show through the thumb. Fading the track alone
         // lands on the pixels a grouped fade would: the thumb is `background`.
         let disabled_bg = if checked { checked_bg } else { unchecked_bg }.opacity(0.5);
-        let toggle_bg: Background = cx.theme().tokens.switch_thumb.into();
+        let toggle_bg: Background = crate::finish::knob_color().into();
+        let ink = cx.theme().foreground;
         let disabled_label_color = cx.theme().muted_foreground;
 
         let (bg_width, bg_height) = match self.size {
@@ -213,6 +214,8 @@ impl RenderOnce for Switch {
             Size::Large => px(20.),
             _ => px(16.),
         };
+        // Seek: the thumb is a capsule, like a slider's.
+        let thumb_width = bar_width * 1.25;
         let inset = px(2.);
         let radius = if cx.theme().radius >= px(4.) {
             bg_height
@@ -228,7 +231,7 @@ impl RenderOnce for Switch {
         let thumb_x = spring(
             (self.id.clone(), "thumb"),
             if checked {
-                bg_width - bar_width - inset * 2
+                bg_width - thumb_width - inset * 2
             } else {
                 px(0.)
             },
@@ -294,6 +297,11 @@ impl RenderOnce for Switch {
                         .border_1()
                         .border_color(cx.theme().transparent)
                         .p(inset - px(1.))
+                        .shadow(if checked {
+                            crate::finish::rim(ink)
+                        } else {
+                            crate::finish::groove(ink)
+                        })
                         .when(!checked, |this| this.bg(unchecked_bg))
                         .styles(|styles| {
                             styles
@@ -309,9 +317,11 @@ impl RenderOnce for Switch {
                             // Switch Toggle
                             SwitchThumb::new(checked)
                                 .rounded(radius)
-                                .size(bar_width)
+                                .w(thumb_width)
+                                .h(bar_width)
                                 .inset_s(thumb_x, cx)
                                 .bg(toggle_bg)
+                                .shadow(crate::finish::knob())
                                 .when(cfg!(test), |this| {
                                     this.child(
                                         div().size_full().debug_selector(|| "switch-thumb".into()),

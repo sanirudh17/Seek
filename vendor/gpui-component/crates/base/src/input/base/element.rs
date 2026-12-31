@@ -5210,25 +5210,63 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             let gutter_bg = editor_style
                 .editor_gutter_background
                 .unwrap_or(editor_background);
-            window.paint_quad(fill(gutter_bounds, gutter_bg));
+            // Seek: the numbers' own pane, part of the box the editor is in:
+            // from its edge to the end of the numbers' column, in its
+            // corners, with one line on the side of the code.
+            let pane_bounds = self.line_number_renderer.gutter_pane().map(|pane| {
+                let folding = self.state.read(cx).mode.is_folding();
+                let (x, width) =
+                    gutter_column(&prepaint.last_layout, folding, GutterColumn::LineNumbers);
+                let left = input_bounds.origin.x + x;
+                let is_left = prepaint.last_layout.gutter_side.is_left();
+                let (from, to) = if is_left {
+                    (gutter_bounds.left(), left + width)
+                } else {
+                    (left, gutter_bounds.right())
+                };
+                let bounds = Bounds::from_corners(
+                    point(from, gutter_bounds.top()),
+                    point(to, gutter_bounds.bottom()),
+                );
+                let radii = if is_left {
+                    Corners { top_left: pane.radius, bottom_left: pane.radius, ..Default::default() }
+                } else {
+                    Corners { top_right: pane.radius, bottom_right: pane.radius, ..Default::default() }
+                };
+                window.paint_quad(fill(bounds, pane.body).corner_radii(radii));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(if is_left { to - px(1.) } else { from }, bounds.top()),
+                        size(px(1.), bounds.size.height),
+                    ),
+                    pane.rim,
+                ));
+                bounds
+            });
+            if pane_bounds.is_none() {
+                window.paint_quad(fill(gutter_bounds, gutter_bg));
+            }
+            let row_bounds = pane_bounds.unwrap_or(gutter_bounds);
             // Seek: a crisp 1 px line between the numbers and the code.
             let separator_x = if prepaint.last_layout.gutter_side.is_left() {
                 gutter_bounds.right() - px(1.)
             } else {
                 gutter_bounds.origin.x
             };
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(separator_x, gutter_bounds.origin.y),
-                    size(px(1.), gutter_bounds.size.height),
-                ),
-                editor_style.border.opacity(0.6),
-            ));
+            if pane_bounds.is_none() {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(separator_x, gutter_bounds.origin.y),
+                        size(px(1.), gutter_bounds.size.height),
+                    ),
+                    editor_style.border.opacity(0.6),
+                ));
+            }
             for &(y, height, color) in &line_backgrounds {
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(gutter_bounds.origin.x, y),
-                        size(gutter_bounds.size.width, height),
+                        point(row_bounds.origin.x, y),
+                        size(row_bounds.size.width, height),
                     ),
                     color,
                 ));
@@ -5251,8 +5289,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     if let Some(bg_color) = active_line_color {
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(gutter_bounds.origin.x, y),
-                                size(gutter_bounds.size.width, height),
+                                point(row_bounds.origin.x, y),
+                                size(row_bounds.size.width, height),
                             ),
                             bg_color,
                         ));
@@ -5264,7 +5302,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     input_bounds.origin.x + x,
                     y + prepaint.line_number_baseline_offset,
                 );
-                _ = line_no.paint(p, line_height, TextAlign::Left, None, window, cx);
+                window.with_content_mask(pane_bounds.map(|bounds| ContentMask { bounds }), |window| {
+                    _ = line_no.paint(p, line_height, TextAlign::Left, None, window, cx);
+                });
             }
         }
 

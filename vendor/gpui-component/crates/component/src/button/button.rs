@@ -921,6 +921,8 @@ impl RenderOnce for Button {
                         .border_color(disabled_style.border)
                         .shadow_none()
                         .refine_style(&instance_style)
+                        // Seek: a faded pane would show its own shadow through.
+                        .shadow(Vec::new())
                 })
         })
         .when_some(accessibility_label, |this, label| {

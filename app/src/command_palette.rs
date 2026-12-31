@@ -22,6 +22,7 @@ enum Destination {
     /// Storage (false) or Find duplicates: identical files (Some(false)) or
     /// similar pictures (Some(true)).
     Tool(Option<bool>),
+    ThisPc,
     File(super::daily::Action),
 }
 #[derive(Clone, Copy)]
@@ -120,7 +121,7 @@ impl Entry {
             | Destination::Related
             | Destination::Pane(_)
             | Destination::Info
-            | Destination::Tool(_) => Group::Views,
+            | Destination::Tool(_) | Destination::ThisPc => Group::Views,
             Destination::History
             | Destination::Quit
             | Destination::Shelve
@@ -339,6 +340,12 @@ impl Seek {
                 enabled: true,
             });
         }
+        entries.push(Entry {
+            label: "This PC".into(),
+            keywords: vec!["my computer drives disks usb devices phone".into()],
+            destination: Destination::ThisPc,
+            enabled: !self.settings,
+        });
         for (label, keywords, tool) in [
             ("Storage", "disk space usage largest folders cleanup", None),
             ("Find duplicates", "identical copies same files storage", Some(false)),
@@ -464,6 +471,10 @@ impl Seek {
         let previewable = selected_row
             .as_ref()
             .is_some_and(|row| row.file.kind & 3 == seek_engine::walk::KIND_FILE);
+        let archive = single
+            && selected_row
+                .as_ref()
+                .is_some_and(|row| crate::archive::extractable(&row.file.path));
         let destination = self.scope.is_some()
             || selected_row
                 .as_ref()
@@ -505,6 +516,9 @@ impl Seek {
             ("Paste files", daily::Action::Paste, destination),
             ("Rename", daily::Action::Rename, single),
             ("Batch rename", daily::Action::BatchRename, selected),
+            ("Compress to ZIP", daily::Action::Compress, selected),
+            ("Extract here", daily::Action::Extract, archive),
+            ("Ask about files", daily::Action::Ask, selected),
             ("Suggest names", daily::Action::SuggestNames, selected),
             ("New folder", daily::Action::NewFolder, destination),
             (
@@ -738,6 +752,7 @@ impl Seek {
                         Destination::Quit => this.quit(window, cx),
                         Destination::Shelve => this.add_selection_to_shelf(cx),
                         Destination::Info => this.toggle_info_panel(window, cx),
+                        Destination::ThisPc => this.open_this_pc(window, cx),
                         Destination::Tool(None) => this.open_storage(None, cx),
                         Destination::Tool(Some(similar)) => this.open_find_duplicates(similar, cx),
                         Destination::File(action) => this.file_action(action, None, window, cx),
@@ -776,8 +791,8 @@ impl Seek {
                     .rounded(crate::tokens::RADIUS_CARD)
                     .bg(crate::appearance::modal_surface(p))
                     .border_1()
-                    .border_color(crate::appearance::modal_border(p))
-                    .shadow_lg()
+                    .border_color(crate::appearance::float_edge(p))
+                    .shadow(crate::liquid::float_shadow(p))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(commands);

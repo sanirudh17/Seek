@@ -20,7 +20,7 @@ pub enum Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Formatted { text: String, was_minified: bool },
+    Formatted { text: String },
     Raw { note: Option<&'static str> },
 }
 
@@ -59,22 +59,13 @@ pub fn analyze_kind(kind: Kind, input: &str) -> Outcome {
         Kind::Xml => format_xml(input),
     };
     match result {
-        // Already laid out as it would be: there is nothing to switch between.
-        Ok(formatted) if same_layout(input, &formatted) => Outcome::Raw { note: None },
-        Ok(formatted) => {
-            let was_minified = is_minified(input, &formatted);
-            Outcome::Formatted {
-                text: formatted,
-                was_minified,
-            }
-        }
+        // Only a file packed onto a few long lines reads better laid out. One
+        // laid out by hand opens as it is, with nothing to switch between:
+        // the two would look alike.
+        Ok(formatted) if is_minified(input, &formatted) => Outcome::Formatted { text: formatted },
+        Ok(_) => Outcome::Raw { note: None },
         Err(note) => Outcome::Raw { note: Some(note) },
     }
-}
-
-/// The same lines, ignoring line endings and spaces at their ends.
-fn same_layout(a: &str, b: &str) -> bool {
-    a.trim_end().lines().map(str::trim_end).eq(b.trim_end().lines().map(str::trim_end))
 }
 
 /// Explicit editor command: formats `input` or returns a clear error without
@@ -693,12 +684,11 @@ mod tests {
     #[test]
     fn json_preserves_key_order_numbers_escapes_and_is_idempotent() {
         let raw = r#"{"z":1.00,"a":"caf\u00e9\/bar","n":-0,"big":1e+10,"empty":{},"arr":[1,2,[]]}"#;
-        let Outcome::Formatted { text, was_minified } =
+        let Outcome::Formatted { text } =
             analyze(Path::new("config.json"), raw).unwrap()
         else {
             panic!("expected formatted json");
         };
-        assert!(was_minified);
         // Exact parsed data equality
         let parsed_raw: serde_json::Value = serde_json::from_str(raw).unwrap();
         let parsed_fmt: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -761,12 +751,11 @@ mod tests {
             "<pre xml:space=\"preserve\">  line 1\n    <span>  keep  </span>\n</pre>",
             r#"<empty/></root>"#
         );
-        let Outcome::Formatted { text, was_minified } =
+        let Outcome::Formatted { text } =
             analyze(Path::new("data.xml"), raw).unwrap()
         else {
             panic!("expected formatted xml");
         };
-        assert!(was_minified);
         assert!(text.contains(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
         assert!(text.contains(r#"<?app hint="1"?>"#));
         assert!(text.contains("<!-- lead comment -->"));

@@ -25,6 +25,8 @@ pub(super) struct Tab {
     pub(super) column_widths: Vec<f32>,
     pub(super) related: Vec<super::related::Related>,
     pub(super) related_visible: bool,
+    pub(super) pinned: bool,
+    pub(super) group: Option<crate::pane_layout::TabGroup>,
 }
 impl Tab {
     pub(super) fn saved(&self) -> crate::pane_layout::Tab {
@@ -88,6 +90,8 @@ impl Tab {
                 })
                 .collect(),
             related_visible: self.related_visible,
+            pinned: self.pinned,
+            group: self.group.clone(),
         }
     }
     pub(super) fn from_saved(saved: crate::pane_layout::Tab) -> Result<Self, String> {
@@ -135,6 +139,8 @@ impl Tab {
             })
             .collect();
         tab.related_visible = saved.related_visible;
+        tab.pinned = saved.pinned;
+        tab.group = saved.group;
         Ok(tab)
     }
     pub fn initial(view: View) -> Self {
@@ -159,6 +165,8 @@ impl Tab {
             column_widths: vec![],
             related: vec![],
             related_visible: false,
+            pinned: false,
+            group: None,
             created: None,
         }
     }
@@ -279,42 +287,18 @@ impl Closing {
         div()
             .id(("closing-tab", self.id))
             .min_w_0()
-            .h(px(28.))
+            .h(tab_height())
             .flex_shrink_0()
             .overflow_hidden()
             .child(
                 div()
-                    .w(px(224.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_1()
-                    .rounded(px(6.))
-                    .bg(p.text.opacity(0.04))
+                    .w(px(TAB_WIDTH))
+                    .h(tab_height())
                     .text_color(p.muted)
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .bg(p.text.opacity(0.06))
-                            .child(
-                                Icon::new(if self.folder {
-                                    gpui_component::IconName::Folder
-                                } else {
-                                    gpui_component::IconName::Search
-                                })
-                                .size(px(13.)),
-                            ),
-                    )
-                    .child(div().min_w_0().truncate().child(self.label.clone())),
+                    .child(tab_face(false, self.folder, self.label.clone(), false, p)),
             )
             .with_animation(("tab-exit", self.id), crate::motion::exit(), |slot, t| {
-                slot.w(px(224. * (1. - t))).opacity((1. - t * 3.).max(0.))
+                slot.w(px(TAB_WIDTH * (1. - t))).opacity((1. - t * 3.).max(0.))
             })
             .into_any_element()
     }
@@ -369,6 +353,8 @@ pub(super) fn folder_tab(template: &Tab, folder: PathBuf) -> Tab {
     tab.all_offset = 0;
     tab.related.clear();
     tab.related_visible = false;
+    tab.pinned = false;
+    tab.group = None;
     tab
 }
 pub(super) fn is_all_locations(
@@ -437,7 +423,7 @@ impl Seek {
             let (rows, depths) =
                 crate::tree::flatten(&base_rows, &mut empty_children, &tab.expanded, tab.sort);
             let empty_message = if base_rows.is_empty() {
-                "This folder has no visible items.".to_string()
+                crate::browse::nothing_in(&folder).to_string()
             } else {
                 "Folder contents".to_string()
             };
@@ -560,6 +546,8 @@ impl Seek {
             column_widths: self.column_widths.clone(),
             related: self.related.clone(),
             related_visible: self.related_visible,
+            pinned: self.tabs[self.active_tab].pinned,
+            group: self.tabs[self.active_tab].group.clone(),
             snapshot: {
                 let data = table.delegate();
                 let snapshot = Arc::new(Snapshot {
@@ -837,6 +825,8 @@ impl Seek {
         // A new tab starts without the current tab's related folders.
         tab.related.clear();
         tab.related_visible = false;
+        tab.pinned = false;
+        tab.group = None;
         self.next_tab_id = next_id;
         if let Some(folder) = folder {
             tab.snapshot = None;
@@ -854,7 +844,7 @@ impl Seek {
         }
         // Vertical tabs can take new ones at the top (Settings, Appearance).
         let index = if self.vertical_tabs() && self.preferences.new_tabs_on_top {
-            0
+            self.tabs.iter().take_while(|tab| tab.pinned).count()
         } else {
             self.tabs.len()
         };
@@ -867,12 +857,16 @@ impl Seek {
             return;
         }
         // Closing a pane's last tab closes the pane; with one pane left it
-        // quits the ordinary window/process.
+        // quits the ordinary window/process (cancelling any active dialog first).
         if self.tabs.len() == 1 {
+            if self.pick.as_ref().is_some_and(|s| s.tab == self.tabs[index].id) {
+                self.cancel_pick(window, cx);
+                return;
+            }
             if !self.panes.is_empty() {
                 self.close_pane(window, cx);
             } else {
-                window.remove_window();
+                self.quit(window, cx);
             }
             return;
         }
@@ -884,7 +878,14 @@ impl Seek {
             folder: !self.tabs[index].is_all_locations(),
             started: std::time::Instant::now(),
         });
-        let closed = self.tabs.remove(index).id;
+        let mut gone = self.tabs.remove(index);
+        let closed = gone.id;
+        // Only where it was, not its rows: a closed tab holds no memory.
+        gone.snapshot = None;
+        self.closed_tabs.push(gone);
+        if self.closed_tabs.len() > CLOSED_TABS {
+            self.closed_tabs.remove(0);
+        }
         self.pick_tab_closed(closed, window, cx);
         if index == self.active_tab {
             self.activate_tab(index.min(self.tabs.len() - 1), window, cx);
@@ -897,7 +898,25 @@ impl Seek {
             cx.notify();
         }
     }
-    /// Closes every tab but the one at `index`, which becomes the open one.
+    /// Opens the tab closed last again, at the end.
+    pub(super) fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() >= crate::pane_layout::MAX_TABS {
+            return;
+        }
+        let Some(next_id) = self.next_tab_id.checked_add(1) else { return };
+        let Some(mut tab) = self.closed_tabs.pop() else { return };
+        self.tabs[self.active_tab] = self.capture_tab(cx);
+        tab.id = self.next_tab_id;
+        tab.created = Some(std::time::Instant::now());
+        tab.pinned = false;
+        tab.group = None;
+        self.next_tab_id = next_id;
+        self.tabs.push(tab);
+        self.trim_tab_snapshots();
+        self.activate_tab(self.tabs.len() - 1, window, cx);
+    }
+    /// Closes every tab but the one at `index`, which becomes the open one,
+    /// and the pinned ones.
     pub(super) fn close_other_tabs(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -906,7 +925,7 @@ impl Seek {
             self.switch_tab(index, window, cx);
         }
         for other in (0..self.tabs.len()).rev() {
-            if other != self.active_tab && self.tabs.len() > 1 {
+            if other != self.active_tab && self.tabs.len() > 1 && !self.tabs[other].pinned {
                 self.close_tab(other, window, cx);
             }
         }
@@ -1092,6 +1111,12 @@ impl Seek {
                 list = list.child(closing.row_view(p));
             }
             let active = index == self.active_tab;
+            if let Some((group, count)) = super::tab_groups::starts(&self.tabs, index) {
+                list = list.child(self.tab_group_chip(pane, &group, count, true, p, cx));
+            }
+            if super::tab_groups::folded(saved, active) {
+                continue;
+            }
             let lit = active && !sliding;
             let (label, folder) = self.tab_title(index, saved, cx);
             let drag = super::panes::TabDrag {
@@ -1111,15 +1136,10 @@ impl Seek {
                 .flex()
                 .items_center()
                 .rounded(crate::tokens::RADIUS_ROW)
-                .bg(if lit { active_tab_fill(p) } else { rgba(0).into() })
-                .hover(move |d| {
-                    if active && p.glass.on {
-                        glass_tab(d, p)
-                    } else {
-                        d.bg(if active { active_tab_fill(p) } else { p.text.opacity(0.06) })
-                    }
-                })
-                .when(lit && p.glass.on, |tab| glass_tab(tab, p))
+                .border_1()
+                .border_color(rgba(0))
+                .when(!active, |tab| tab.hover(move |d| d.bg(p.text.opacity(0.06)).text_color(p.text)))
+                .when(lit, |tab| glass_tab(tab, p))
                 .text_color(if active { p.text } else { p.muted })
                 .child(
                     gpui_base::Button::new(("switch-side-tab", saved.id))
@@ -1136,11 +1156,7 @@ impl Seek {
                                 .gap_2()
                                 .min_w_0()
                                 .child(
-                                    Icon::new(if folder {
-                                        gpui_component::IconName::Folder
-                                    } else {
-                                        gpui_component::IconName::Search
-                                    })
+                                    tab_icon(saved.pinned, folder)
                                     .size(px(15.))
                                     .text_color(if active { p.accent } else { p.muted }),
                                 )
@@ -1159,7 +1175,7 @@ impl Seek {
                         .when(!active, |d| {
                             d.invisible().group_hover("side-tab", |d| d.visible())
                         })
-                        .child(
+                        .when(!saved.pinned, |d| d.child(
                             gpui_base::Button::new(("close-side-tab", saved.id))
                                 .accessibility_label(format!("Close tab {}", index + 1))
                                 .size(px(22.))
@@ -1169,15 +1185,17 @@ impl Seek {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_tab(index, window, cx)
                                 })),
-                        ),
+                        )),
                 )
                 .on_drag_move(cx.listener(
                     move |this, event: &DragMoveEvent<super::daily::FilesDrag>, window, cx| {
                         this.hover_tab_with_files(event.bounds, index, window, cx)
                     },
                 ));
-            let row = super::panes::tab_drag_source(row, drag, pane, index, true, cx);
+            let row = super::panes::tab_drag_source(row, drag, pane, index, true, cx)
+                .when(!active && saved.worth_a_peek(self.scope.as_deref()), |row| row.tooltip(self.tab_peek(saved, p)));
             let menu_owner = cx.entity().downgrade();
+            let (pinned, own, groups) = (saved.pinned, saved.group.clone(), self.tab_groups());
             let showing = active && self.related_visible;
             let row = div()
                 .id(("side-tab-menu", saved.id))
@@ -1185,8 +1203,11 @@ impl Seek {
                 .flex_shrink_0()
                 .when(!carried, |d| d.child(tab_measure(self.tab_rects.clone(), saved.id)))
                 .children(active.then(|| self.tab_pill(saved.id, crate::tokens::RADIUS_ROW, p)).flatten())
+                .when(saved.group.is_some(), |d| d.pl(px(10.)))
                 .child(row)
-                .context_menu(move |menu, window, _| tab_menu(menu, menu_owner.clone(), index, showing, window))
+                .context_menu(move |menu, window, _| {
+                    tab_menu(menu, menu_owner.clone(), index, showing, (pinned, own.clone(), groups.clone()), window)
+                })
                 .into_any_element();
             // A new tab opens its row from nothing, as in the tab strip.
             let row = if carried {
@@ -1240,14 +1261,15 @@ impl Seek {
             .items_center()
             .gap(px(2.))
             .px_2()
-            .border_b_1()
-            .border_color(p.line)
-            // Only round top corners inside a rounded split pane; full-width
-            // single-pane tab strip sits flush against the toolbar corners.
-            .when(self.split_mode(), |d| {
-                d.rounded_t(crate::tokens::RADIUS_CARD - px(1.))
-            })
-            .bg(p.chrome);
+            // In a split pane the strip is part of the card; otherwise it
+            // sits on the frost over it.
+            .map(|d| {
+                if self.split_mode() {
+                    d.border_b_1().border_color(p.line)
+                } else {
+                    d.bg(p.chrome)
+                }
+            });
         let mut tabs = div()
             .id("tab-list")
             .flex_1()
@@ -1271,6 +1293,14 @@ impl Seek {
                 tabs = tabs.child(closing.view(p));
             }
             let active = index == self.active_tab;
+            if let Some((group, count)) = super::tab_groups::starts(&self.tabs, index) {
+                tabs = tabs.child(self.tab_group_chip(pane, &group, count, false, p, cx));
+            }
+            if super::tab_groups::folded(saved, active) {
+                continue;
+            }
+            // A pinned tab is as wide as its name, with no close button.
+            let floor = if saved.pinned { 0. } else { 96. };
             let (label, folder) = self.tab_title(index, saved, cx);
             let drag = super::panes::TabDrag {
                 pane,
@@ -1283,30 +1313,21 @@ impl Seek {
             let lit = active && !self.tab_sliding();
             let tab = div()
                 .id(("tab", saved.id))
-                .h(px(28.))
-                .w(px(224.))
+                .group("tab")
+                .h(tab_height())
+                .relative()
+                .map(|tab| if saved.pinned { tab.max_w(px(170.)) } else { tab.w(px(TAB_WIDTH)) })
                 // Narrow split panes shrink tabs before scrolling them.
                 .flex_shrink_1()
-                .min_w(px(96.))
+                .min_w(px(floor))
                 .flex()
                 .items_center()
                 .overflow_hidden()
-                .rounded(px(6.))
-                .bg(if lit {
-                    active_tab_fill(p)
-                } else if active {
-                    rgba(0).into()
-                } else {
-                    p.text.opacity(0.04)
-                })
-                .hover(move |d| {
-                    if active && p.glass.on {
-                        glass_tab(d, p)
-                    } else {
-                        d.bg(if active { active_tab_fill(p) } else { p.text.opacity(0.07) })
-                    }
-                })
-                .when(lit && p.glass.on, |tab| glass_tab(tab, p))
+                .rounded(TAB_RADIUS)
+                .border_1()
+                .border_color(rgba(0))
+                .when(!active, |tab| tab.hover(move |d| d.bg(p.text.opacity(0.06)).text_color(p.text)))
+                .when(lit, |tab| glass_tab(tab, p))
                 .text_color(if active { p.text } else { p.muted })
                 .child(
                     gpui_base::Button::new(("switch-tab", saved.id))
@@ -1315,57 +1336,31 @@ impl Seek {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .px_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.))
-                                        .bg(p.text.opacity(0.06))
-                                        .child(
-                                            Icon::new(if folder {
-                                                gpui_component::IconName::Folder
-                                            } else {
-                                                gpui_component::IconName::Search
-                                            })
-                                            .size(px(13.))
-                                            .text_color(if active { p.accent } else { p.muted }),
-                                        ),
-                                )
-                                .child(
-                                    div().min_w_0().truncate().line_height(px(20.)).child(label),
-                                ),
-                        )
+                        .child(tab_face(saved.pinned, folder, label, active, p))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.switch_tab(index, window, cx)
                         })),
                 )
-                .child(
-                    gpui_base::Button::new(("close-tab", saved.id))
+                .children(super::tab_groups::underline(saved, p))
+                .when(!saved.pinned, |tab| tab.child(
+                    close_place(active).child(gpui_base::Button::new(("close-tab", saved.id))
                         .accessibility_label(format!("Close tab {}", index + 1))
-                        .flex_shrink_0()
-                        .size(px(24.))
+                        .size(px(20.))
+                        .rounded(px(6.))
+                        .hover(move |d| d.bg(p.text.opacity(0.12)))
                         .child(Icon::new(gpui_component::IconName::Close).size(px(12.)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.close_tab(index, window, cx)
-                        })),
-                );
+                        }))),
+                ));
             // Files dragged onto another tab switch to it after the delay.
             let tab = tab.on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<super::daily::FilesDrag>, window, cx| {
                     this.hover_tab_with_files(event.bounds, index, window, cx)
                 },
             ));
-            let tab = super::panes::tab_drag_source(tab, drag, pane, index, false, cx);
+            let tab = super::panes::tab_drag_source(tab, drag, pane, index, false, cx)
+                .when(!active && saved.worth_a_peek(self.scope.as_deref()), |tab| tab.tooltip(self.tab_peek(saved, p)));
             let tab = if self.motion_enabled
                 && saved
                     .created
@@ -1374,14 +1369,14 @@ impl Seek {
                 div()
                     .id(("tab-opening-slot", saved.id))
                     .min_w_0()
-                    .h(px(28.))
+                    .h(tab_height())
                     .flex_shrink_0()
                     .overflow_hidden()
                     .child(tab)
                     .with_animation(
                         ("tab-enter", saved.id),
                         crate::motion::enter(),
-                        |slot, t| slot.w(px(224. * t)),
+                        |slot, t| slot.w(px(TAB_WIDTH * t)),
                     )
                     .into_any_element()
             } else {
@@ -1390,22 +1385,23 @@ impl Seek {
             tabs = tabs.children(super::panes::tab_gaps(self, pane, index, false, p));
             let owner = cx.entity().downgrade();
             let showing = active && self.related_visible;
+            let (pinned, own, groups) = (saved.pinned, saved.group.clone(), self.tab_groups());
             let tab = div()
                 .id(("tab-body", saved.id))
                 .relative()
                 .flex()
-                .min_w(px(96.))
+                .min_w(px(floor))
                 .flex_shrink_1()
                 // (not while carried: its place closes, its size is kept)
                 .when(!carried, |d| d.child(tab_measure(self.tab_rects.clone(), saved.id)))
-                .children(active.then(|| self.tab_pill(saved.id, px(6.), p)).flatten())
+                .children(active.then(|| self.tab_pill(saved.id, TAB_RADIUS, p)).flatten())
                 .child(tab);
             // The carried tab's own place closes as it is lifted out.
             let width = self
                 .tab_rects
                 .borrow()
                 .get(&saved.id)
-                .map_or(224., |b| f32::from(b.size.width));
+                .map_or(TAB_WIDTH, |b| f32::from(b.size.width));
             let tab = if carried {
                 lifted_slot(tab, false, width, self.tab_lift, self.motion_enabled)
             } else {
@@ -1417,10 +1413,12 @@ impl Seek {
                 // The tab's own 96px floor: with 0 here a narrow pane
                 // squeezed this wrapper and its tab spilled over the next.
                 // A carried tab's place closes, so it may reach 0.
-                .min_w(px(if carried { 0. } else { 96. }))
+                .min_w(px(if carried { 0. } else { floor }))
                 .flex_shrink_1()
                 .child(tab)
-                .context_menu(move |menu, window, _| tab_menu(menu, owner.clone(), index, showing, window));
+                .context_menu(move |menu, window, _| {
+                    tab_menu(menu, owner.clone(), index, showing, (pinned, own.clone(), groups.clone()), window)
+                });
             tabs = tabs.child(tab);
         }
         tabs = tabs.children(super::panes::tab_gaps(self, pane, self.tabs.len(), false, p));
@@ -1435,11 +1433,19 @@ impl Seek {
             gpui_base::Button::new("new-tab")
                 .accessibility_label("New tab")
                 .size(px(28.))
-                .rounded(px(6.))
-                .bg(p.text.opacity(0.04))
-                .hover(move |d| d.bg(p.hover))
+                .rounded(TAB_RADIUS)
+                .text_color(p.muted)
+                .hover(move |d| d.bg(p.text.opacity(0.08)).text_color(p.text))
                 .child(Icon::new(gpui_component::IconName::Plus).size(px(14.)))
                 .on_click(cx.listener(|this, _, window, cx| this.new_tab(None, window, cx))),
+        );
+        // The empty rest of the row answers a right-click for the row itself.
+        let owner = cx.entity().downgrade();
+        let (several, closed, one_pane) = (self.tabs.len() > 1, !self.closed_tabs.is_empty(), !self.split_mode());
+        tabs = tabs.child(
+            div().id("tab-row-rest").flex_1().h_full().min_w_0().context_menu(move |menu, window, _| {
+                tab_row_menu(menu, owner.clone(), several, closed, one_pane, window)
+            }),
         );
         strip = strip
             .child(tabs)
@@ -1447,9 +1453,8 @@ impl Seek {
         strip.into_any_element()
     }
 }
-/// The open tab wears the palette's accent at the strength of the
-/// toolbar's active buttons, so tabs and toolbar read as one system in
-/// every palette.
+/// How many closed tabs a pane remembers.
+const CLOSED_TABS: usize = 10;
 /// The open tab's highlight moving between tabs (Beryl's tab pill).
 const TAB_SLIDE: std::time::Duration = std::time::Duration::from_millis(220);
 
@@ -1518,8 +1523,7 @@ impl Seek {
             .h(to.size.height)
             .w(to_w)
             .rounded(radius)
-            .bg(active_tab_fill(p))
-            .when(p.glass.on, |pill| glass_tab(pill, p));
+            .map(|pill| glass_tab(pill, p));
         Some(
             pill.with_animation(
                 ("tab-slide", self.tab_motion as usize),
@@ -1534,14 +1538,132 @@ impl Seek {
     }
 }
 
-fn active_tab_fill(p: crate::appearance::Palette) -> Hsla {
-    p.accent.opacity(0.16)
+/// A tab's width before a narrow strip squeezes it.
+const TAB_WIDTH: f32 = 208.;
+pub(super) const TAB_RADIUS: Pixels = px(9.);
+pub(super) fn tab_height() -> Pixels {
+    px(crate::tokens::even_device_height(30.))
 }
-/// With glass controls the open tab keeps its accent fill and catches a
-/// faint line of light along its top edge.
-fn glass_tab<E: Styled>(tab: E, p: crate::appearance::Palette) -> E {
-    crate::liquid::sheen(tab.bg(active_tab_fill(p)), &p.glass)
+/// The open tab is a raised pane of glass with a breath of the accent in it;
+/// the others lie flat on the bar until pointed at.
+pub(super) fn glass_tab<E: Styled>(tab: E, p: crate::appearance::Palette) -> E {
+    if !p.glass.on {
+        return tab.bg(p.accent.opacity(0.10)).border_1().border_color(p.accent.opacity(0.18));
+    }
+    crate::liquid::raised(tab, &tab_glass(p))
 }
+fn tab_glass(p: crate::appearance::Palette) -> crate::appearance::Glass {
+    let mut glass = p.glass;
+    if glass.dark {
+        let body = glass.body.blend(p.accent.opacity(0.07));
+        glass.body = Hsla { a: (body.a + 0.05).min(1.), ..body };
+        glass.rim = glass.rim.blend(p.accent.opacity(0.12));
+    } else {
+        // White on a near-white bar has no edge of its own, as light on dark
+        // does: the pane is whiter and its rim is drawn in ink.
+        glass.body.a = 0.92;
+        glass.rim = p.text.opacity(0.26).blend(p.accent.opacity(0.10));
+    }
+    glass
+}
+/// A tab's icon and name, in the middle of the whole tab: the close button
+/// has its own room at the end, and the same room is kept at the start.
+pub(super) fn tab_face(
+    pinned: bool,
+    folder: bool,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: crate::appearance::Palette,
+) -> Div {
+    div()
+        .size_full()
+        .px(px(if pinned { 12. } else { 26. }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .min_w_0()
+        .child(
+            tab_icon(pinned, folder)
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(if active { p.accent } else { p.muted }),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .child(label.into()),
+        )
+}
+/// Where a tab's close button sits; it shows on the open tab and under the
+/// pointer.
+pub(super) fn close_place(active: bool) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(4.))
+        .flex()
+        .items_center()
+        .when(!active, |d| d.invisible().group_hover("tab", |d| d.visible()))
+}
+/// A pinned tab wears its pin; the others what they show.
+pub(super) fn tab_icon(pinned: bool, folder: bool) -> Icon {
+    if pinned {
+        Icon::empty().path("seek/pin.svg")
+    } else if folder {
+        Icon::new(gpui_component::IconName::Folder)
+    } else {
+        Icon::new(gpui_component::IconName::Search)
+    }
+}
+/// The menu of the tab row's empty space: what concerns the tabs together.
+fn tab_row_menu(
+    menu: gpui_component::menu::PopupMenu,
+    owner: gpui::WeakEntity<Seek>,
+    several: bool,
+    closed: bool,
+    one_pane: bool,
+    window: &mut Window,
+) -> gpui_component::menu::PopupMenu {
+    use super::daily::{icon, keyed};
+    let on = |item: PopupMenuItem, run: fn(&mut Seek, &mut Window, &mut Context<Seek>)| {
+        let owner = owner.clone();
+        item.on_click(move |_, window, cx| {
+            let _ = owner.update(cx, |this, cx| run(this, window, cx));
+        })
+    };
+    super::daily::menu_style(menu, window)
+        .item(on(keyed("New tab", "Ctrl+T").icon(icon("menu/new-tab.svg")), |this, window, cx| {
+            this.new_tab(None, window, cx)
+        }))
+        .item(on(
+            keyed("Reopen closed tab", "Ctrl+Shift+T").icon(icon("icons/undo-2.svg")).disabled(!closed),
+            |this, window, cx| this.reopen_tab(window, cx),
+        ))
+        .separator()
+        .item(on(
+            super::daily::icon_item("Close other tabs", "menu/close-others.svg").disabled(!several),
+            |this, window, cx| this.close_other_tabs(this.active_tab, window, cx),
+        ))
+        // A split window keeps its tabs above each pane.
+        .when(one_pane, |menu| {
+            menu.separator().item(on(
+                super::daily::icon_item("Move tabs to the sidebar", "icons/panel-left.svg"),
+                |this, window, cx| {
+                    this.preferences.vertical_tabs = true;
+                    this.sidebar = true;
+                    this.save_preferences(window, cx);
+                    cx.notify();
+                },
+            ))
+        })
+}
+
 /// A tab's own menu, in the strip and in the vertical list: its related
 /// folders, a copy of it, and closing it or the others.
 fn tab_menu(
@@ -1549,6 +1671,7 @@ fn tab_menu(
     owner: gpui::WeakEntity<Seek>,
     index: usize,
     showing_related: bool,
+    (pinned, own, groups): (bool, Option<crate::pane_layout::TabGroup>, Vec<crate::pane_layout::TabGroup>),
     window: &mut Window,
 ) -> gpui_component::menu::PopupMenu {
     use super::daily::icon_item;
@@ -1558,7 +1681,8 @@ fn tab_menu(
             let _ = owner.update(cx, |this, cx| run(this, index, window, cx));
         })
     };
-    super::daily::menu_style(menu, window)
+    let menu = Seek::tab_group_items(super::daily::menu_style(menu, window), &owner, index, pinned, own, groups);
+    menu.separator()
         .item(on(
             icon_item(
                 if showing_related { "Hide related folders" } else { "Show related folders" },
@@ -1590,6 +1714,23 @@ fn tab_menu(
 #[cfg(test)]
 mod tests {
     use super::adjacent;
+    /// The open tab has an outline on every light theme, as on the dark ones.
+    #[test]
+    fn the_open_tab_is_outlined_on_every_theme() {
+        use crate::appearance::{PALETTES, apply_palette, contrast, surfaces};
+        for named in PALETTES {
+            for dark in [true, false] {
+                let mut settings = crate::settings::Settings::default();
+                apply_palette(&mut settings, named.id);
+                let mut p = surfaces(&settings, dark, false);
+                p.glass = crate::appearance::Glass::new(&settings, dark, false);
+                let glass = super::tab_glass(p);
+                let body = p.chrome.blend(glass.body);
+                let edge = contrast(body.blend(glass.rim), p.chrome);
+                assert!(edge >= if dark { 1.2 } else { 1.35 }, "{} dark {dark}: {edge:.2}", named.id);
+            }
+        }
+    }
     #[test]
     fn snapshots_share_rows_and_remove_deleted_subtrees_without_changing_other_tabs() {
         use super::*;

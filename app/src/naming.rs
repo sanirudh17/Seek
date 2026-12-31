@@ -125,9 +125,19 @@ pub fn suggest(path: &Path) -> Result<Suggestion, String> {
             let (date, source) = crate::media_date::embedded(path)
                 .ok_or("No date taken inside the file")?;
             let kind = if format == Format::Picture { "Photo" } else { "Video" };
+            // Where it was, when the photo says: "2026-03-09 14.05.07 Panjim".
+            let place = (format == Format::Picture)
+                .then(|| crate::names::details::read(path).place)
+                .flatten();
+            let stamp = date.format("%Y-%m-%d %H.%M.%S");
             Some((
-                format!("{kind} {}", date.format("%Y-%m-%d %H.%M.%S")),
-                if source == crate::media_date::Source::Taken {
+                match &place {
+                    Some(place) => format!("{stamp} {}", place.town),
+                    None => format!("{kind} {stamp}"),
+                },
+                if place.is_some() {
+                    "Date and place taken"
+                } else if source == crate::media_date::Source::Taken {
                     "Date taken"
                 } else {
                     "Date recorded"
@@ -582,6 +592,40 @@ fn zip_part(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<
 /// Word, PowerPoint and Excel files: the title in their properties, then a
 /// Title or Heading 1 paragraph, the first slide's title, or an opening line
 /// and the document's kind.
+/// A workbook's cells or a presentation's words, in order, up to `most` bytes.
+pub(crate) fn office_text(path: &Path, most: usize) -> Result<String, String> {
+    let mut text = String::new();
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pptx")) {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|_| "Not an Office file".to_string())?;
+        for number in 1..=500 {
+            let Some(slide) = zip_part(&mut archive, &format!("ppt/slides/slide{number}.xml")) else {
+                break;
+            };
+            text.push_str(&format!("Slide {number}: {}\n", runs(&slide, "a:t")));
+            if text.len() > most {
+                break;
+            }
+        }
+        return Ok(text);
+    }
+    use calamine::Reader;
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook(path).map_err(|_| "Not an Office file".to_string())?;
+    for sheet in book.sheet_names() {
+        let Ok(range) = book.worksheet_range(&sheet) else { continue };
+        text.push_str(&format!("Sheet {sheet}:\n"));
+        for row in range.rows() {
+            let cells: Vec<String> = row.iter().map(|cell| cell.to_string()).collect();
+            text.push_str(cells.join("\t").trim_end());
+            text.push('\n');
+            if text.len() > most {
+                return Ok(text);
+            }
+        }
+    }
+    Ok(text)
+}
+
 fn office(path: &Path, format: Format) -> Result<Found, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|_| "Not an Office file".to_string())?;
@@ -689,21 +733,52 @@ fn borne_out(title: &str, text: &str) -> bool {
     !words.is_empty() && words.iter().filter(|w| text.contains(w.as_str())).count() * 3 >= words.len() * 2
 }
 
-/// "Artist - Title" from an MP3's ID3v2 tag or a FLAC's Vorbis comments.
-fn music(path: &Path) -> Found {
-    let mut bytes = vec![];
-    std::fs::File::open(path)
-        .ok()?
-        .take(512 * 1024)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let (title, artist) = if bytes.starts_with(b"ID3") {
-        id3(&bytes)?
-    } else if bytes.starts_with(b"fLaC") {
-        vorbis(&bytes)?
-    } else {
-        return None;
+/// What a file calls itself.
+#[derive(Default)]
+pub struct Tags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track: String,
+}
+
+/// A song's tags, or a document's own title.
+pub fn tags(path: &Path) -> Tags {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+    let titled = |found: Result<Found, String>| match found {
+        Ok(Some((title, ..))) => Tags { title, ..Default::default() },
+        _ => Tags::default(),
     };
+    match Format::of(&extension) {
+        Some(Format::Music) => song(path),
+        Some(Format::Pdf) => match std::fs::symlink_metadata(path) {
+            Ok(meta) => titled(pdf(path, &meta)),
+            Err(_) => Tags::default(),
+        },
+        Some(format @ (Format::Word | Format::Slides | Format::Workbook)) => titled(office(path, format)),
+        _ => Tags::default(),
+    }
+}
+
+/// An MP3's ID3v2 tag or a FLAC's Vorbis comments.
+fn song(path: &Path) -> Tags {
+    let mut bytes = vec![];
+    if std::fs::File::open(path).and_then(|file| file.take(512 * 1024).read_to_end(&mut bytes)).is_err() {
+        return Tags::default();
+    }
+    let tags = if bytes.starts_with(b"ID3") {
+        id3(&bytes)
+    } else if bytes.starts_with(b"fLaC") {
+        vorbis(&bytes)
+    } else {
+        None
+    };
+    tags.unwrap_or_default()
+}
+
+/// "Artist - Title" from a song's tags.
+fn music(path: &Path) -> Found {
+    let Tags { title, artist, .. } = song(path);
     let title = title.trim();
     if title.is_empty() {
         return None;
@@ -717,7 +792,7 @@ fn music(path: &Path) -> Found {
     Some((name, "Music tags", Confidence::High))
 }
 
-fn id3(bytes: &[u8]) -> Option<(String, String)> {
+fn id3(bytes: &[u8]) -> Option<Tags> {
     let version = *bytes.get(3)?;
     let flags = *bytes.get(5)?;
     let syncsafe = |b: &[u8]| -> usize {
@@ -735,7 +810,7 @@ fn id3(bytes: &[u8]) -> Option<(String, String)> {
         at += extended;
     }
     let (id_len, header_len) = if version == 2 { (3, 6) } else { (4, 10) };
-    let (mut title, mut artist) = (String::new(), String::new());
+    let mut tags = Tags::default();
     while at + header_len <= end {
         let id = &bytes[at..at + id_len];
         if id[0] == 0 {
@@ -750,13 +825,15 @@ fn id3(bytes: &[u8]) -> Option<(String, String)> {
         };
         let body = bytes.get(at + header_len..(at + header_len + size).min(end))?;
         match id {
-            b"TIT2" | b"TT2" => title = id3_text(body),
-            b"TPE1" | b"TP1" => artist = id3_text(body),
+            b"TIT2" | b"TT2" => tags.title = id3_text(body),
+            b"TPE1" | b"TP1" => tags.artist = id3_text(body),
+            b"TALB" | b"TAL" => tags.album = id3_text(body),
+            b"TRCK" | b"TRK" => tags.track = id3_text(body),
             _ => {}
         }
         at += header_len + size;
     }
-    Some((title, artist))
+    Some(tags)
 }
 
 fn id3_text(body: &[u8]) -> String {
@@ -789,7 +866,7 @@ fn id3_text(body: &[u8]) -> String {
     decoded.split('\0').next().unwrap_or_default().to_string()
 }
 
-fn vorbis(bytes: &[u8]) -> Option<(String, String)> {
+fn vorbis(bytes: &[u8]) -> Option<Tags> {
     let mut at = 4;
     loop {
         let header = *bytes.get(at)?;
@@ -804,20 +881,22 @@ fn vorbis(bytes: &[u8]) -> Option<(String, String)> {
             let mut i = 4 + vendor;
             let count = le(body.get(i..i + 4)?);
             i += 4;
-            let (mut title, mut artist) = (String::new(), String::new());
+            let mut tags = Tags::default();
             for _ in 0..count.min(256) {
                 let len = le(body.get(i..i + 4)?);
                 let comment = String::from_utf8_lossy(body.get(i + 4..i + 4 + len)?);
                 i += 4 + len;
                 if let Some((key, value)) = comment.split_once('=') {
                     match key.to_ascii_uppercase().as_str() {
-                        "TITLE" if title.is_empty() => title = value.to_string(),
-                        "ARTIST" if artist.is_empty() => artist = value.to_string(),
+                        "TITLE" if tags.title.is_empty() => tags.title = value.to_string(),
+                        "ARTIST" if tags.artist.is_empty() => tags.artist = value.to_string(),
+                        "ALBUM" if tags.album.is_empty() => tags.album = value.to_string(),
+                        "TRACKNUMBER" if tags.track.is_empty() => tags.track = value.to_string(),
                         _ => {}
                     }
                 }
             }
-            return Some((title, artist));
+            return Some(tags);
         }
         if header & 0x80 != 0 {
             return None;
@@ -1567,6 +1646,13 @@ mod tests {
         assert!(named("Holiday.jpg", b"\xff\xd8\xff\xd9").is_err());
         // A camera name without a date inside keeps its name.
         assert!(named("IMG_0001.jpg", b"\xff\xd8\xff\xd9").is_err());
+    }
+
+    #[test]
+    fn a_photo_with_a_position_is_named_after_the_town() {
+        let photo = crate::names::details::tests::photo_at((15, 29, 56), false, (73, 49, 40), false);
+        assert_eq!(named("IMG_0042.jpg", &photo).unwrap(), "2026-03-09 14.05.07 Panjim.jpg");
+        assert!(named("Holiday.jpg", &photo).is_err(), "a chosen name stays");
     }
 
     #[test]

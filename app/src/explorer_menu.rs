@@ -217,6 +217,11 @@ pub fn refresh() {
     crate::dialog_reg::sync(default);
 }
 
+/// Whether this very Seek is a developer's test copy.
+pub fn is_development_build() -> bool {
+    std::env::current_exe().is_ok_and(|exe| development_build(&exe))
+}
+
 /// A seek.exe built by cargo and run from its `target` folder.
 fn development_build(exe: &Path) -> bool {
     exe.components()

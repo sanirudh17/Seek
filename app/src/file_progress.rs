@@ -4,6 +4,107 @@ use windows::{
     Win32::{System::Com::CoTaskMemFree, UI::Shell::*},
     core::{HRESULT, PCWSTR, Ref, Result},
 };
+/// How far an operation has come.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Progress {
+    /// The Shell's own points, for operations without a transfer view.
+    Points(u32, u32),
+    Transfer(Transfer),
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transfer {
+    pub bytes: (u64, u64),
+    pub items: (u64, u64),
+    /// The item being worked on.
+    pub name: String,
+}
+/// Stands in for the Shell's progress window: its numbers go to Seek.
+#[windows::core::implement(IOperationsProgressDialog)]
+pub struct TransferProgress {
+    updates: async_channel::Sender<crate::file_ops::Reply>,
+    state: std::sync::Mutex<(Transfer, Option<std::time::Instant>)>,
+    started: std::time::Instant,
+}
+/// A large transfer reports many times a second; the eye needs ten.
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+impl TransferProgress {
+    pub fn new(updates: async_channel::Sender<crate::file_ops::Reply>) -> Self {
+        Self { updates, state: Default::default(), started: std::time::Instant::now() }
+    }
+    fn report(&self, change: impl FnOnce(&mut Transfer)) {
+        let Ok(mut state) = self.state.lock() else { return };
+        change(&mut state.0);
+        if state.1.is_some_and(|at| at.elapsed() < REPORT_EVERY) {
+            return;
+        }
+        state.1 = Some(std::time::Instant::now());
+        let _ = self.updates.try_send(crate::file_ops::Reply {
+            result: Ok(()),
+            refresh: vec![],
+            removed: vec![],
+            finished: false,
+            progress: Some(Progress::Transfer(state.0.clone())),
+            history: None,
+        });
+    }
+}
+impl IOperationsProgressDialog_Impl for TransferProgress_Impl {
+    fn StartProgressDialog(&self, _: windows::Win32::Foundation::HWND, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn StopProgressDialog(&self) -> Result<()> {
+        Ok(())
+    }
+    fn SetOperation(&self, _: SPACTION) -> Result<()> {
+        Ok(())
+    }
+    fn SetMode(&self, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u64, _: u64, size: u64, sizes: u64, item: u64, items: u64) -> Result<()> {
+        self.report(|t| {
+            t.bytes = (size, sizes);
+            t.items = (item, items);
+        });
+        Ok(())
+    }
+    fn UpdateLocations(&self, _: Ref<IShellItem>, _: Ref<IShellItem>, item: Ref<IShellItem>) -> Result<()> {
+        if let Some(name) = display_name(item.as_ref(), SIGDN_NORMALDISPLAY) {
+            let name = String::from_utf16_lossy(&name);
+            self.report(|t| t.name = name);
+        }
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn GetMilliseconds(&self, elapsed: *mut u64, remaining: *mut u64) -> Result<()> {
+        unsafe {
+            if !elapsed.is_null() {
+                *elapsed = self.started.elapsed().as_millis() as u64;
+            }
+            if !remaining.is_null() {
+                *remaining = 0;
+            }
+        }
+        Ok(())
+    }
+    /// Asked between chunks of a file, so a pause or a stop holds even in
+    /// the middle of a large one. Pausing waits here.
+    fn GetOperationStatus(&self) -> Result<PropertiesSystem::PDOPSTATUS> {
+        Ok(if crate::operation_control::check().is_err() {
+            PropertiesSystem::PDOPS_CANCELLED
+        } else {
+            PropertiesSystem::PDOPS_RUNNING
+        })
+    }
+}
 #[windows::core::implement(IFileOperationProgressSink)]
 pub struct OperationProgress {
     pub updates: async_channel::Sender<crate::file_ops::Reply>,
@@ -418,7 +519,7 @@ impl IFileOperationProgressSink_Impl for OperationProgress_Impl {
             refresh: vec![],
             removed: vec![],
             finished: false,
-            progress: Some((done, total)),
+            progress: Some(Progress::Points(done, total)),
             history: None,
         });
         Ok(())

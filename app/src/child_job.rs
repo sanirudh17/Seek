@@ -81,6 +81,21 @@ impl Job {
         })
     }
 }
+impl Job {
+    /// A job holding `child` and whatever it starts: all end when this drops.
+    pub fn of(child: &std::process::Child) -> io::Result<Self> {
+        let job = Self::new()?;
+        let mut limits = ExtendedLimits::default();
+        limits.basic.flags = 0x2000; // KILL_ON_JOB_CLOSE, with no memory limit.
+        let raw = job._handle.as_raw_handle();
+        let size = std::mem::size_of_val(&limits) as u32;
+        let set = unsafe { SetInformationJobObject(raw, 9, (&limits as *const ExtendedLimits).cast(), size) };
+        if set == 0 || unsafe { AssignProcessToJobObject(raw, child.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
 /// Attach before reading stdin or loading the filter. The host briefly opens
 /// the parent's job, joins it, then closes its own handle. Thus only the parent
 /// keeps the job alive, including if it exits between spawn and host startup.

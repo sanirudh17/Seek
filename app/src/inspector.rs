@@ -42,6 +42,9 @@ pub fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Summary {
         ..Default::default()
     };
     // Collapse nested selected paths so a parent plus one of its descendants counts once.
+    // Each looks up its own parents; comparing every pair took minutes for a large folder.
+    let all = crate::file_changes::Removed::new(paths);
+    let mut seen = std::collections::HashSet::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     for path in paths {
         if cancel.load(Ordering::Relaxed) {
@@ -61,13 +64,9 @@ pub fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Summary {
             }
             _ => {}
         }
-        if roots
-            .iter()
-            .any(|root| crate::file_changes::under_any(path, std::slice::from_ref(root)))
-        {
+        if path.parent().is_some_and(|parent| all.covers(parent)) || !seen.insert(path) {
             continue;
         }
-        roots.retain(|root| !crate::file_changes::under_any(root, std::slice::from_ref(path)));
         roots.push(path.clone());
     }
     // Retain each ancestor's non-delete/non-write-shared handle while visiting children.
@@ -206,6 +205,18 @@ mod tests {
         assert_eq!(summary.skipped, 1);
         assert!(!summary.complete());
         std::fs::remove_dir(link).unwrap();
+    }
+    /// Select all in a large folder: this was quadratic.
+    #[test]
+    fn many_selected_files_are_counted_at_once() {
+        let paths: Vec<PathBuf> = (0..30_000)
+            .map(|n| PathBuf::from(format!("C:/seek-missing-folder/file-{n}.txt")))
+            .collect();
+        let began = std::time::Instant::now();
+        let out = scan(&paths, &AtomicBool::new(false));
+        assert_eq!(out.selected, 30_000);
+        assert_eq!(out.errors, 30_000);
+        assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
     }
     #[test]
     fn cancelled_requests_do_no_traversal() {

@@ -5,6 +5,17 @@ use gpui::{
 
 use super::{EditorMode, InputBaseState, InputModeKind, element::LINE_NUMBER_RIGHT_MARGIN};
 
+/// Seek: the line numbers in a pane of their own along the editor's edge. Its
+/// outer corners are the editor's, and its sides sit the same distance from the
+/// widest number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GutterPane {
+    pub body: gpui::Hsla,
+    pub rim: gpui::Hsla,
+    /// The corners of the box the editor fills.
+    pub radius: gpui::Pixels,
+}
+
 /// Supplies computed line-number geometry and glyphs for a single rendered frame.
 ///
 /// The element owns this renderer, never the editing state: application styling
@@ -29,6 +40,11 @@ pub trait EditorLineNumberRenderer: 'static {
         _window: &Window,
     ) -> Pixels {
         px(0.)
+    }
+
+    /// The pane behind the numbers; without one the gutter is a flat band.
+    fn gutter_pane(&self) -> Option<&GutterPane> {
+        None
     }
 
     /// Shapes one supported, one-based line number, without padding characters.

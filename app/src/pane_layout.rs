@@ -72,6 +72,19 @@ pub struct Tab {
     pub related: Vec<RelatedFolder>,
     #[serde(default)]
     pub related_visible: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<TabGroup>,
+}
+/// A named, coloured run of tabs. Each member carries it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: u64,
+    pub name: String,
+    pub tint: u8,
+    #[serde(default)]
+    pub folded: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RelatedFolder {
@@ -109,6 +122,8 @@ impl Tab {
             column_widths: vec![],
             related: vec![],
             related_visible: false,
+            pinned: false,
+            group: None,
         }
     }
     fn valid(&self) -> bool {
@@ -127,6 +142,7 @@ impl Tab {
                 .iter()
                 .chain(&self.grid_offset)
                 .all(|value| value.is_finite() && (-100_000_000. ..=0.).contains(value))
+            && self.group.as_ref().is_none_or(|group| group.name.chars().count() <= 64)
             && self.sort.is_none_or(|(column, _)| column < 5)
             && self.normal.as_ref().is_none_or(|normal| {
                 normal.query.len() <= 4096 && normal.sort.is_none_or(|(column, _)| column < 5)

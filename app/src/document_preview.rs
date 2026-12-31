@@ -27,7 +27,7 @@ pub struct Key {
 impl Key {
     pub fn new(row: &Row, page: u32) -> Option<Self> {
         (row.file.kind & 3 == seek_engine::walk::KIND_FILE
-            && matches!(extension(&row.file.path).as_str(), "pdf" | "docx" | "xlsx"))
+            && matches!(extension(&row.file.path).as_str(), "pdf" | "docx" | "xlsx" | "csv" | "tsv" | "zip"))
         .then(|| Self {
             file: media::Key::new(row, media::PREVIEW_EDGE, false),
             page,
@@ -49,6 +49,27 @@ pub struct Sheet {
     pub total_rows: usize,
     pub total_cols: usize,
 }
+/// What a ZIP file holds: its top level, folders first.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Listing {
+    pub entries: Vec<Listed>,
+    /// Top-level items beyond the ones listed.
+    pub more: usize,
+    pub files: usize,
+    pub bytes: u64,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Listed {
+    pub name: String,
+    pub folder: bool,
+    /// Files inside a folder, at any depth.
+    pub files: usize,
+    pub bytes: u64,
+}
+/// These are read in part, so their size doesn't matter.
+fn any_size(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "csv" | "tsv" | "zip")
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Wire {
     #[serde(default)]
@@ -66,6 +87,8 @@ pub struct Wire {
     pub pages: u32,
     pub text: Option<String>,
     pub sheet: Option<Sheet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<Listing>,
     /// A Word document's layout as Markdown (docx_layout), shown by the Markdown reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
@@ -85,6 +108,7 @@ impl Default for Wire {
             text: None,
             doc: None,
             sheet: None,
+            listing: None,
         }
     }
 }
@@ -263,7 +287,7 @@ pub fn load_with_timeout(
     cancelled: &(impl Fn() -> bool + ?Sized),
     timeout: Duration,
 ) -> Result<Preview, String> {
-    if key.file.size > MAX_FILE {
+    if key.file.size > MAX_FILE && !any_size(&key.file.path) {
         return Err("File exceeds the 32 MiB preview limit".into());
     }
     let start_ms = crate::preview_diagnostics::now_ms();
@@ -294,7 +318,7 @@ pub(crate) fn decode_wire(bytes: Vec<u8>) -> Result<Preview, String> {
             image::RgbaImage::from_raw(info.width, info.height, pixels.to_vec())
                 .ok_or("Invalid preview size")?,
         )])))
-    } else if info.text.is_some() || info.sheet.is_some() {
+    } else if info.text.is_some() || info.sheet.is_some() || info.listing.is_some() {
         None
     } else {
         return Err("Preview unavailable".into());
@@ -482,13 +506,19 @@ pub fn host() -> i32 {
             .clamp(256, ENLARGED_EDGE);
         let meta = std::fs::symlink_metadata(&path)?;
         anyhow::ensure!(
-            meta.is_file() && meta.len() <= MAX_FILE && !crate::content::unavailable(&path, &meta),
+            meta.is_file()
+                && (meta.len() <= MAX_FILE || any_size(&path))
+                && !crate::content::unavailable(&path, &meta),
             "Unavailable or over-limit file"
         );
         let mut bytes = Vec::new();
-        std::fs::File::open(&path)?
-            .take(MAX_FILE + 1)
-            .read_to_end(&mut bytes)?;
+        let limit = match extension(&path).as_str() {
+            // The list of a ZIP file's contents is read from the file itself.
+            "zip" => 0,
+            "csv" | "tsv" => crate::table_text::READ,
+            _ => MAX_FILE + 1,
+        };
+        std::fs::File::open(&path)?.take(limit).read_to_end(&mut bytes)?;
         anyhow::ensure!(bytes.len() as u64 <= MAX_FILE, "Input grew beyond cap");
         crate::preview_diagnostics::host_stage(
             "file_read",
@@ -510,6 +540,31 @@ pub fn host() -> i32 {
                     vec![],
                 )
             }
+            kind @ ("csv" | "tsv") => {
+                let whole = bytes.len() as u64 == meta.len();
+                if !whole {
+                    // Not half a row, nor half a character.
+                    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
+                    bytes.truncate(end + end % 2 * usize::from(bytes.starts_with(&[0xff, 0xfe])));
+                }
+                let text = crate::text_decode::decode(&bytes, false).map_err(anyhow::Error::msg)?;
+                (
+                    Wire {
+                        source: "table".into(),
+                        sheet: Some(crate::table_text::read(&text, kind == "tsv", whole)),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+            }
+            "zip" => (
+                Wire {
+                    source: "zip".into(),
+                    listing: Some(crate::archive::contents(&path).map_err(anyhow::Error::msg)?),
+                    ..Default::default()
+                },
+                vec![],
+            ),
             "docx" => {
                 check_archive(&bytes)?;
                 // Validate the package before asking a provider for artwork.
@@ -712,7 +767,7 @@ mod tests {
                 crate::icons::Kind::Powerpoint
             );
         }
-        for ext in ["pdf", "docx", "xlsx"] {
+        for ext in ["pdf", "docx", "xlsx", "csv", "TSV", "zip"] {
             let row = Row::new(seek_engine::Found {
                 path: PathBuf::from(format!(r"C:\Owned\Document.{ext}")),
                 kind: seek_engine::walk::KIND_FILE,

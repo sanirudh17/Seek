@@ -58,7 +58,7 @@ impl Report {
             return note.clone();
         }
         let mut parts = vec![
-            format!("{} matches", self.rows.len()),
+            format!("{} match{}", self.rows.len(), if self.rows.len() == 1 { "" } else { "es" }),
             if self.planning {
                 format!("Finding files: {} found", self.total)
             } else {
@@ -93,6 +93,11 @@ impl Report {
         }
         parts.join(" \u{00b7} ")
     }
+}
+/// Whether a search's status line says it is over, so there is nothing left to
+/// cancel.
+pub fn ended(status: &str) -> bool {
+    status.split(" \u{00b7} ").any(|part| matches!(part, "Complete" | "Cancelled"))
 }
 pub fn default_locations() -> Vec<PathBuf> {
     crate::backend::favorites()
@@ -149,7 +154,14 @@ pub fn secret(path: &Path) -> bool {
             .contains(&name.rsplit('.').next().unwrap_or(""))
     })
 }
+/// The largest file read for its text.
+fn limit(path: &Path) -> u64 {
+    if crate::screenshot_text::reads(path) { crate::screenshot_text::MAX } else { MAX_FILE }
+}
 fn supported(path: &Path) -> bool {
+    if crate::screenshot_text::reads(path) {
+        return true;
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -246,7 +258,7 @@ fn open_scoped(path: &Path, roots: &[PathBuf], exclusions: &[PathBuf]) -> std::i
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_FILE || unavailable(path, &meta) {
+    if !meta.is_file() || meta.len() > limit(path) || unavailable(path, &meta) {
         return Err(std::io::Error::other(
             "Reparse, cloud-only or oversized file",
         ));
@@ -362,7 +374,49 @@ pub(crate) fn docx(bytes: &[u8], cancelled: &impl Fn() -> bool) -> Result<String
     }
     Ok(text)
 }
+/// Whether a file may be told to an agent the person asks about it:
+/// protected, `.env` and cloud-only files are refused.
+pub(crate) fn shareable(path: &Path) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if secret(path) || crate::env_secrets::is_env_file(path) {
+        return Err("Seek doesn't share protected files".into());
+    }
+    if !meta.is_file() || unavailable(path, &meta) {
+        return Err("This file isn't on this PC".into());
+    }
+    Ok(meta)
+}
+/// One file's text, for a question the person asks about it: larger PDFs and
+/// any picture too.
+pub(crate) fn read_one(path: &Path, cancelled: &impl Fn() -> bool) -> Result<String, String> {
+    let meta = shareable(path)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let whole = || {
+        if meta.len() > 64 * 1024 * 1024 {
+            return Err("This file is too large to read".to_string());
+        }
+        std::fs::read(path).map_err(|e| e.to_string())
+    };
+    match ext.as_str() {
+        "pdf" => pdf_within(whole()?, cancelled, Duration::from_secs(20)),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" => crate::screenshot_text::read(&whole()?, cancelled),
+        "xlsx" | "xlsm" | "pptx" => {
+            if meta.len() > 64 * 1024 * 1024 {
+                return Err("This file is too large to read".into());
+            }
+            crate::naming::office_text(path, MAX_TEXT as usize)
+        }
+        _ if supported(path) => {
+            let parent = path.parent().ok_or("No folder")?.canonicalize().map_err(|e| e.to_string())?;
+            extract(path, &[parent], &[], cancelled)
+        }
+        _ => Err("Seek can't read text in this kind of file".into()),
+    }
+}
 pub(crate) fn pdf(bytes: Vec<u8>, cancelled: &impl Fn() -> bool) -> Result<String, String> {
+    pdf_within(bytes, cancelled, Duration::from_millis(1000))
+}
+fn pdf_within(bytes: Vec<u8>, cancelled: &impl Fn() -> bool, limit: Duration) -> Result<String, String> {
     let job = crate::child_job::Job::new().map_err(|e| e.to_string())?;
     let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .arg("--content-extract-pdf")
@@ -381,7 +435,7 @@ pub(crate) fn pdf(bytes: Vec<u8>, cancelled: &impl Fn() -> bool) -> Result<Strin
         let mut out = Vec::new();
         output.take(MAX_TEXT + 1).read_to_end(&mut out).map(|_| out)
     });
-    let deadline = Instant::now() + Duration::from_millis(1000);
+    let deadline = Instant::now() + limit;
     let result = loop {
         if cancelled() || Instant::now() >= deadline {
             let _ = child.kill();
@@ -434,8 +488,8 @@ pub(crate) fn extract(
             break;
         }
         bytes.extend_from_slice(&buffer[..n]);
-        if bytes.len() as u64 > MAX_FILE {
-            return Err("File exceeds 4 MiB".into());
+        if bytes.len() as u64 > limit(path) {
+            return Err("File is too large to search".into());
         }
     }
     let after = file.metadata().map_err(|e| e.to_string())?;
@@ -447,13 +501,15 @@ pub(crate) fn extract(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let document = matches!(ext.as_str(), "docx" | "pdf");
+    let screenshot = crate::screenshot_text::reads(path);
+    let document = screenshot || matches!(ext.as_str(), "docx" | "pdf");
     if document && let Some(text) = crate::text_cache::lookup(path, &before, &bytes) {
         return Ok(text);
     }
     let result = match ext.as_str() {
         "docx" => docx(&bytes, &cancelled),
         "pdf" => pdf(bytes.clone(), &cancelled),
+        _ if screenshot => crate::screenshot_text::read(&bytes, &cancelled),
         _ => decode(&bytes),
     };
     if document
@@ -832,17 +888,16 @@ pub(crate) fn plan(
             }
             if metadata.is_dir() {
                 pending.push(path);
-            } else if metadata.is_file() && supported(&path) && metadata.len() <= MAX_FILE {
+            } else if metadata.is_file() && supported(&path) && metadata.len() <= limit(&path) {
                 files.push((path, metadata));
             } else {
                 report.skipped += 1;
             }
         }
     }
-    files.sort_unstable_by(|(a, am), (b, bm)| {
-        bm.last_write_time()
-            .cmp(&am.last_write_time())
-            .then_with(|| a.cmp(b))
+    // Newest first, with screenshots last: reading one takes far longer.
+    files.sort_by_cached_key(|(path, meta)| {
+        (crate::screenshot_text::reads(path), std::cmp::Reverse(meta.last_write_time()), path.clone())
     });
     Plan {
         files,

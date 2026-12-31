@@ -17,6 +17,11 @@ pub(super) struct Review {
     pub cancel: FocusHandle,
     pub accept: FocusHandle,
     pub restore: Option<FocusHandle>,
+    /// Described: how to group the files, in the person's words.
+    typed: Option<Entity<InputState>>,
+    /// Set while the agent is answering; dropping it stops the agent.
+    asking: Option<crate::agent_ask::Stop>,
+    _typing: Option<Subscription>,
     _task: Task<()>,
 }
 
@@ -93,8 +98,9 @@ impl Seek {
             cx.notify();
             return;
         }
+        let described = mode == crate::organize::Mode::Described;
         let read = folder.clone();
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let task = if described { Task::ready(()) } else { cx.spawn_in(window, async move |this, cx| {
             let plan = cx
                 .background_executor()
                 .spawn(async move { crate::organize::propose_by(&read, mode) })
@@ -112,7 +118,7 @@ impl Seek {
                 window.focus(&accept, cx);
                 cx.notify();
             });
-        });
+        }) };
         let root = cx.focus_handle();
         window.focus(&root, cx);
         // Switching modes keeps the review open and where focus came from.
@@ -120,6 +126,24 @@ impl Seek {
             .organize
             .take()
             .map_or_else(|| window.focused(cx), |review| review.restore);
+        let typed = described.then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .context_menu(false)
+                    .placeholder("By client, then anything about tax on its own")
+            })
+        });
+        let typing = typed.as_ref().map(|typed| {
+            cx.subscribe_in(typed, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.describe_organize(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            })
+        });
+        if let Some(typed) = &typed {
+            typed.update(cx, |input, cx| input.focus(window, cx));
+            self.find_helpers(cx);
+        }
         self.organize = Some(Review {
             folder,
             mode,
@@ -130,7 +154,44 @@ impl Seek {
             cancel: cx.focus_handle(),
             accept: cx.focus_handle(),
             restore,
+            typed,
+            asking: None,
+            _typing: typing,
             _task: task,
+        });
+        cx.notify();
+    }
+    /// Asks the agent to group the folder as described, for the same review.
+    fn describe_organize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(helper) = self.helper().cloned() else { return };
+        let Some(review) = &mut self.organize else { return };
+        let wish = review.typed.as_ref().map(|t| t.read(cx).value().trim().to_string()).unwrap_or_default();
+        if wish.is_empty() || review.asking.is_some() {
+            return;
+        }
+        let (guard, stop) = crate::agent_ask::Stop::new();
+        let folder = review.folder.clone();
+        let receive = crate::agent_ask::start(move || crate::organize::describe(&helper, &folder, &wish, &stop));
+        review.asking = Some(guard);
+        review.plan = None;
+        review.enabled.clear();
+        review.rows.clear();
+        review._task = cx.spawn_in(window, async move |this, cx| {
+            let Ok(plan) = receive.recv().await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(review) = &mut this.organize else { return };
+                review.asking = None;
+                if let Ok(plan) = &plan {
+                    review.enabled = vec![true; plan.groups.len()];
+                    review.rows = plan.groups.iter().map(|_| cx.focus_handle()).collect();
+                    if !plan.groups.is_empty() {
+                        let accept = review.accept.clone();
+                        window.focus(&accept, cx);
+                    }
+                }
+                review.plan = Some(plan);
+                cx.notify();
+            });
         });
         cx.notify();
     }
@@ -210,6 +271,12 @@ impl Seek {
         let Some(review) = self.organize.as_ref() else {
             return;
         };
+        // Typing a description: only Escape and Tab belong to the review.
+        if review.typed.as_ref().is_some_and(|t| t.read(cx).focus_handle(cx).is_focused(window))
+            && !matches!(event.keystroke.key.as_str(), "escape" | "tab")
+        {
+            return;
+        }
         let mut order = review.rows.clone();
         order.push(review.cancel.clone());
         order.push(review.accept.clone());
@@ -345,27 +412,22 @@ impl Seek {
         let toast = self.toast.as_ref()?;
         let p = crate::appearance::palette(&self.preferences, cx);
         let undo = (toast.undo && self.can_reverse_rename(false)) || toast.unlock.is_some();
-        let pill = div()
+        let pill = crate::liquid::float(div(), p)
             .id("toast")
             .role(Role::Status)
             .aria_label(toast.text.clone())
             .occlude()
-            .h(px(36.))
+            .h(px(40.))
             // Both sides in pixels: pl_4() follows the rem size (14px
             // here), which left the words 2px left of the middle.
             .pl(px(16.))
-            .pr(px(if undo { 8. } else { 16. }))
+            .pr(px(if undo { 6. } else { 16. }))
             .flex()
             .items_center()
             .justify_center()
             .gap_3()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(crate::appearance::modal_border(p))
-            .bg(crate::appearance::modal_surface(p))
-            .shadow_lg()
+            .rounded(px(12.))
             .text_size(px(13.))
-            .text_color(p.text)
             .when(toast.undo, |d| {
                 // A finished operation: a green check beside the words.
                 d.child(
@@ -385,11 +447,9 @@ impl Seek {
                         .accessibility_label("See what's using it")
                         .h(px(26.))
                         .px_2()
-                        .rounded(px(6.))
+                        .rounded(px(7.))
                         .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .hover(|s| s.bg(p.hover))
+                        .map(|b| crate::liquid::pressable(b, crate::liquid::Pane::Plain, p))
                         .child(interface::button_text("See what's using it"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.toast = None;
@@ -403,11 +463,9 @@ impl Seek {
                         .accessibility_label("Undo")
                         .h(px(26.))
                         .px_2()
-                        .rounded(px(6.))
+                        .rounded(px(7.))
                         .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .hover(|s| s.bg(p.hover))
+                        .map(|b| crate::liquid::pressable(b, crate::liquid::Pane::Plain, p))
                         .child(interface::button_text("Undo"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toast = None;
@@ -425,17 +483,7 @@ impl Seek {
         } else {
             pill.into_any_element()
         };
-        Some(
-            div()
-                .absolute()
-                .bottom(px(40.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(pill)
-                .into_any_element(),
-        )
+        Some(pill)
     }
     pub(super) fn organize_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(review) = self.organize.as_ref() else {
@@ -452,6 +500,22 @@ impl Seek {
         );
         let count = self.organize_count();
         let body: AnyElement = match &review.plan {
+            None if review.typed.is_some() => div()
+                .px_1()
+                .py_3()
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(p.muted)
+                .child(match (self.helper(), &self.helpers, &review.asking) {
+                    (Some(helper), _, Some(_)) => format!("{} is grouping the files…", helper.name),
+                    (Some(helper), _, None) => format!(
+                        "{} is sent the names, sizes and dates in this folder, not what is inside the files. Nothing moves until you say so.",
+                        helper.name
+                    ),
+                    (None, Some(_), _) => "This uses a coding agent on this PC, such as Claude Code, Codex or Gemini CLI. Install one and sign in, then open this again.".into(),
+                    (None, None, _) => String::new(),
+                })
+                .into_any_element(),
             None => div()
                 .py_6()
                 .text_size(px(13.))
@@ -471,6 +535,7 @@ impl Seek {
                 .child(match review.mode {
                     crate::organize::Mode::Kind => "Nothing here to organize by type.",
                     crate::organize::Mode::Date => "No photos or videos here to sort by date.",
+                    crate::organize::Mode::Described => "No files here fit that description.",
                     crate::organize::Mode::Names => {
                         "No camera sequences (three or more) or versions of one name here."
                     }
@@ -534,7 +599,7 @@ impl Seek {
                                 .child(
                                     div()
                                         .flex()
-                                        .items_baseline()
+                                        .items_center()
                                         .gap_2()
                                         .child(
                                             div()
@@ -551,6 +616,7 @@ impl Seek {
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(px(12.))
+                                                .line_height(px(18.))
                                                 .text_color(p.muted)
                                                 .child(group.items.len().to_string()),
                                         ),
@@ -591,23 +657,15 @@ impl Seek {
                 .h(px(30.))
                 .px_3()
                 .rounded(px(8.))
-                .border_1()
                 .text_size(px(13.))
                 .map(|b| {
-                    if primary {
-                        b.bg(p.text)
-                            .text_color(crate::appearance::modal_surface(p))
-                            .border_color(if focused { p.accent } else { p.text })
-                            .font_weight(FontWeight::MEDIUM)
-                            .hover(|s| s.opacity(0.9))
-                    } else {
-                        b.bg(p.control)
-                            .text_color(p.text)
-                            .border_color(if focused { p.muted } else { p.line })
-                            .hover(|s| s.bg(p.control_hover))
-                    }
+                    let kind = if primary { crate::liquid::Pane::Main } else { crate::liquid::Pane::Plain };
+                    crate::liquid::pressable(b, kind, p).when(focused, |b| b.border_color(p.muted))
                 })
         };
+        // The tabs hold still: the dialog hangs from one line and only its lower
+        // edge follows the list.
+        let height = (window.viewport_size().height - px(80.)).max(px(0.)).min(px(560.));
         let panel = div()
             .id("organize-review")
             .role(Role::Dialog)
@@ -615,14 +673,14 @@ impl Seek {
             .occlude()
             .w(px(520.))
             .max_w((window.viewport_size().width - px(40.)).max(px(0.)))
-            .max_h((window.viewport_size().height - px(80.)).max(px(0.)))
+            .max_h(height)
             .p_4()
             .flex()
             .flex_col()
             .gap_3()
             .rounded(px(14.))
             .border_1()
-            .border_color(crate::appearance::modal_border(p))
+            .border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p))
             .bg(crate::appearance::modal_surface(p))
             .text_color(p.text)
             .child(
@@ -634,12 +692,12 @@ impl Seek {
             )
             .child({
                 use crate::organize::Mode;
-                const MODES: [Mode; 3] = [Mode::Kind, Mode::Date, Mode::Names];
+                const MODES: [Mode; 4] = [Mode::Kind, Mode::Date, Mode::Names, Mode::Described];
                 let folder = review.folder.clone();
                 let current = MODES.iter().position(|m| *m == review.mode).unwrap_or(0);
                 div().px_1().flex().child(super::settings_view::segmented(
                     "organize-mode",
-                    &["By type", "By date taken", "By name"],
+                    &["By type", "By date taken", "By name", "Describe it"],
                     current,
                     self.segment_motion.get("organize-mode").copied(),
                     self.motion_enabled,
@@ -653,6 +711,22 @@ impl Seek {
                     },
                 ))
             })
+            .children(review.typed.as_ref().map(|typed| {
+                let ready = self.helper().is_some() && review.asking.is_none() && !typed.read(cx).value().trim().is_empty();
+                div()
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(typed).min_h(crate::tokens::FIELD_HEIGHT)))
+                    .child(
+                        super::settings_view::control("organize-describe", "Group", p, cx)
+                            .h(crate::tokens::FIELD_HEIGHT)
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, window, cx| this.describe_organize(window, cx))),
+                    )
+            }))
+            .children(review.typed.as_ref().and_then(|_| self.helper_choice("organize-agent", p, cx)).map(|c| div().px_1().flex().child(c)))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .child(
                 div()
@@ -704,7 +778,7 @@ impl Seek {
             .close_on_backdrop_press(false)
             .on_ok(|_, _, _| false)
             .backdrop(div().absolute().inset_0().occlude().bg(rgba(0x00000066)))
-            .popup(panel)
+            .popup(div().h(height).flex().flex_col().child(panel))
             .into_any_element()
     }
 }

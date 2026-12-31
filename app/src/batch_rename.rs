@@ -466,7 +466,7 @@ mod tests {
         let result = execute_with(vec![plan(&a, &b), plan(&b, &a)], &context, |_| {
             calls += 1;
             if calls == 5 {
-                token.store(true, std::sync::atomic::Ordering::Relaxed);
+                token.cancel();
             }
             crate::operation_control::check()
         });

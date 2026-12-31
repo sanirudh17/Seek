@@ -12,6 +12,17 @@ pub(super) struct State {
     capacity_gen: u64,
     pub capacity: BTreeMap<PathBuf, Capacity>,
     pub recent: Vec<PathBuf>,
+    /// Network drives and WSL distributions, for the sidebar's groups.
+    pub found: super::network_view::Found,
+    /// Computers on the network, this PC first, and when they were looked for.
+    pub computers: Vec<(String, PathBuf)>,
+    pub looked: Option<std::time::Instant>,
+    pub look: Task<()>,
+    /// The drives here now, once looked at, and the phones and cameras.
+    pub drives: Option<Vec<crate::drives::Drive>>,
+    pub devices: Vec<crate::drives::Device>,
+    pub drives_task: Task<()>,
+    pub watching: Option<Task<()>>,
     task: Task<()>,
     capacity_task: Task<()>,
 }
@@ -23,6 +34,14 @@ impl State {
             capacity_gen: 0,
             capacity: BTreeMap::new(),
             recent: vec![],
+            found: Default::default(),
+            computers: vec![],
+            looked: None,
+            look: Task::ready(()),
+            drives: None,
+            devices: vec![],
+            drives_task: Task::ready(()),
+            watching: None,
             task: Task::ready(()),
             capacity_task: Task::ready(()),
         }
@@ -88,6 +107,8 @@ fn recent(data: &std::path::Path) -> Vec<PathBuf> {
 impl Seek {
     fn capacity_targets(&self) -> Vec<PathBuf> {
         let mut paths = self.roots.clone();
+        paths.extend(self.places.drives.iter().flatten().map(|drive| drive.path.clone()));
+        paths.dedup();
         if let Some(page) = &self.storage_page
             && !paths
                 .iter()
@@ -124,6 +145,8 @@ impl Seek {
     }
 
     pub(super) fn refresh_places(&mut self, cx: &mut Context<Self>) {
+        self.watch_drives(cx);
+        self.look_for_computers(cx);
         let targets = self.capacity_targets();
         let key = (targets.clone(), self.cache_epoch);
         let same_targets = self
@@ -147,18 +170,20 @@ impl Seek {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let found = super::network_view::find(&targets);
                     (
                         targets
                             .into_iter()
                             .filter_map(|path| capacity(&path).map(|value| (path, value)))
                             .collect(),
                         recent(&data),
+                        found,
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.places.key.as_ref() == Some(&key) {
-                    (this.places.capacity, this.places.recent) = result;
+                    (this.places.capacity, this.places.recent, this.places.found) = result;
                     cx.notify();
                 }
             });

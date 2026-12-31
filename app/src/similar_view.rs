@@ -244,7 +244,7 @@ impl Seek {
         if self.similar.running {
             return div().child(
                 super::settings_view::control("stop-similar", "Stop", p, cx)
-                    .h(BUTTON_HEIGHT)
+                    .h(button_height())
                     .on_click(cx.listener(|this, _, _, cx| this.stop_similar(cx))),
             );
         }
@@ -259,7 +259,7 @@ impl Seek {
             .when(searched && in_folder, |d| {
                 d.child(
                     super::settings_view::control("similar-again", "Search again", p, cx)
-                        .h(BUTTON_HEIGHT)
+                        .h(button_height())
                         .on_click(cx.listener(move |this, _, _, cx| this.find_similar(folder.clone(), cx))),
                 )
             })
@@ -270,12 +270,12 @@ impl Seek {
                     p,
                     cx,
                 )
-                .h(BUTTON_HEIGHT)
+                .h(button_height())
                 .on_click(cx.listener(|this, _, _, cx| this.find_similar(None, cx))),
             )
             .child(
                 super::settings_view::control("pick-similar", "In a folder…", p, cx)
-                    .h(BUTTON_HEIGHT)
+                    .h(button_height())
                     .on_click(cx.listener(|this, _, window, cx| this.pick_similar_folder(window, cx))),
             )
     }
@@ -307,7 +307,7 @@ impl Seek {
                     .child(
                         div().flex_shrink_0().child(
                             super::settings_view::control("similar-undo", "Undo", p, cx)
-                                .h(BUTTON_HEIGHT)
+                                .h(button_height())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.similar.moved = None;
                                     this.file_action(super::daily::Action::UndoRename, None, window, cx);
@@ -327,8 +327,11 @@ impl Seek {
             return card.child(note(line));
         }
         let Some(scan) = &state.scan else {
-            return card.child(note(
-                "Finds pictures that look nearly the same (resized, recompressed or lightly edited) in one folder and its subfolders, by comparing small fingerprints of each picture. These are similar, not identical: look at them side by side and tick the ones to move to the Recycle Bin. Nothing is selected for you, and one picture of each group always stays.".into(),
+            return card.child(super::storage_view::invitation(
+                "seek/image-tools.svg",
+                "Find pictures that look alike",
+                "Resized, recompressed or lightly edited copies, side by side.".into(),
+                p,
             ));
         };
         let level = state.level;
@@ -379,7 +382,7 @@ impl Seek {
                         .when(!state.ticked.is_empty(), |d| {
                             d.child(
                                 super::settings_view::control("similar-clear", "Clear", p, cx)
-                                    .h(BUTTON_HEIGHT)
+                                    .h(button_height())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.similar.ticked.clear();
                                         cx.notify();
@@ -486,7 +489,7 @@ impl Seek {
             list = list.child(
                 div().px_4().py_3().border_t_1().border_color(p.line).child(
                     super::settings_view::control("similar-more", format!("Show {} more", left.min(PAGE)), p, cx)
-                        .h(BUTTON_HEIGHT)
+                        .h(button_height())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.similar.shown += PAGE;
                             cx.notify();
@@ -516,12 +519,10 @@ impl Seek {
                 .child(
                     div().flex_shrink_0().child(
                         Button::new("similar-recycle")
-                            .h(BUTTON_HEIGHT)
+                            .h(button_height())
                             .px_3()
                             .rounded(RADIUS_CONTROL)
-                            .bg(p.text)
-                            .text_color(crate::appearance::modal_surface(p))
-                            .font_weight(FontWeight::MEDIUM)
+                            .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
                             .disabled(chosen == 0 || self.files_pending != 0 || state.checking)
                             .child(super::interface::button_text(if state.checking {
                                 "Checking…".to_string()

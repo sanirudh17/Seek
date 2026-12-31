@@ -202,9 +202,8 @@ impl Seek {
             .items_center()
             .gap_1()
             .px_2()
-            .border_b_1()
-            .border_color(p.line)
-            .bg(p.chrome)
+            .when(self.split_mode(), |d| d.border_b_1().border_color(p.line))
+            .when(!self.split_mode(), |d| d.bg(p.chrome))
             .overflow_x_scroll()
             .drag_over::<super::daily::FilesDrag>(move |style, _, _, _| {
                 style.bg(p.accent.opacity(0.08))

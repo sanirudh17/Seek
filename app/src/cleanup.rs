@@ -762,6 +762,7 @@ fn group_text(group: Group) -> (&'static str, &'static str, Option<&'static str>
 /// What a look found, and how far it got.
 pub struct Report {
     pub suggestions: Vec<Suggestion>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub elapsed: Duration,
     pub stopped: Option<String>,
 }

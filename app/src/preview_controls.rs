@@ -131,8 +131,8 @@ impl Seek {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        control("open-from-preview", "Open", p, cx)
-                                            .h(BUTTON_HEIGHT)
+                                        crate::liquid::button(control("open-from-preview", "Open", p, cx), crate::liquid::Pane::Plain, p, cx)
+                                            .h(button_height())
                                             .rounded(RADIUS_CONTROL)
                                             .child(interface::button_text("Open"))
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -140,8 +140,8 @@ impl Seek {
                                             })),
                                     )
                                     .child(
-                                        control("retry-document-preview", "Try again", p, cx)
-                                            .h(BUTTON_HEIGHT)
+                                        crate::liquid::button(control("retry-document-preview", "Try again", p, cx), crate::liquid::Pane::Plain, p, cx)
+                                            .h(button_height())
                                             .rounded(RADIUS_CONTROL)
                                             .child(interface::button_text("Try again"))
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -154,8 +154,8 @@ impl Seek {
                                     .child(
                                         Button::new("copy-preview-diagnostics")
                                             .ghost()
-                                            .h(BUTTON_HEIGHT)
-                                            .w(BUTTON_HEIGHT)
+                                            .h(button_height())
+                                            .w(button_height())
                                             .p_0()
                                             .rounded(RADIUS_CONTROL)
                                             .accessibility_label("Copy diagnostics")
@@ -189,14 +189,17 @@ impl Seek {
                 .id("pdf-page-navigation")
                 .role(Role::Group)
                 .aria_label(label.clone())
-                .h(px(40.))
+                .h(px(44.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap_2()
+                .justify_center()
+                .child(interface::tool_capsule(p)
                 .child(
                     control("pdf-previous", "Previous page", p, cx)
-                        .w(px(32.))
+                        .h(interface::CAPSULE_TOOL)
+                        .rounded(px(6.))
+                        .w(px(28.))
                         .px_0()
                         .icon(Glyph::ChevronLeft)
                         .disabled(page == 0)
@@ -206,7 +209,7 @@ impl Seek {
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .px_2()
                         .text_center()
                         .text_size(px(12.))
                         .text_color(p.muted)
@@ -214,14 +217,16 @@ impl Seek {
                 )
                 .child(
                     control("pdf-next", "Next page", p, cx)
-                        .w(px(32.))
+                        .h(interface::CAPSULE_TOOL)
+                        .rounded(px(6.))
+                        .w(px(28.))
                         .px_0()
                         .icon(Glyph::ChevronRight)
                         .disabled(page + 1 >= pages)
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.document_page(page + 1, cx)),
                         ),
-                ),
+                )),
         )
     }
     pub(super) fn all_pagination(
@@ -264,10 +269,12 @@ impl Seek {
                 .px_3()
                 .border_t_1()
                 .border_color(p.line)
+                .child(interface::tool_capsule(p)
                 .child(
                     control("all-previous-page", "Previous results page", p, cx)
-                        .w(px(30.))
-                        .h(px(28.))
+                        .w(px(28.))
+                        .h(interface::CAPSULE_TOOL)
+                        .rounded(px(6.))
                         .px_0()
                         .icon(Glyph::ChevronLeft)
                         .disabled(offset == 0 || total.is_none() || rows == 0)
@@ -275,18 +282,19 @@ impl Seek {
                             this.all_page(offset.saturating_sub(500), cx)
                         })),
                 )
-                .child(div().text_size(px(11.)).text_color(p.muted).child(label))
+                .child(div().px_2().text_size(px(11.)).text_color(p.muted).child(label))
                 .child(
                     control("all-next-page", "Next results page", p, cx)
-                        .w(px(30.))
-                        .h(px(28.))
+                        .w(px(28.))
+                        .h(interface::CAPSULE_TOOL)
+                        .rounded(px(6.))
                         .px_0()
                         .icon(Glyph::ChevronRight)
                         .disabled(total.is_none_or(|total| offset + rows >= total) || rows == 0)
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.all_page(offset + 500, cx)),
                         ),
-                ),
+                )),
         )
     }
 }

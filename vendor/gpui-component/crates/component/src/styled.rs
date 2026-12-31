@@ -59,21 +59,12 @@ pub(crate) fn popover_ring(cx: &App) -> Hsla {
 /// The ring is taken as a colour rather than read from the theme here so that an
 /// animation can hold it across frames, where no `App` is in hand.
 pub(crate) fn popover_shadow(ring: Hsla, strength: f32) -> Vec<BoxShadow> {
-    let strength = strength.clamp(0., 1.);
-    let ink = hsla(0., 0., 0., SURFACE_SHADOW_INK * strength);
-    vec![
-        // The ring, sitting in the 1px band outside the surface. No blur, so it
-        // takes the shader's crisp path rather than the gaussian one.
-        BoxShadow::new(px(0.), px(0.), ring.alpha(ring.a * strength))
-            .blur_radius(px(0.))
-            .spread_radius(px(1.)),
-        BoxShadow::new(px(0.), px(4.), ink)
-            .blur_radius(px(3.))
-            .spread_radius(px(-1.)),
-        BoxShadow::new(px(0.), px(2.), ink)
-            .blur_radius(px(2.))
-            .spread_radius(px(-2.)),
-    ]
+    // Seek: Solid Glass. The rim and the light are inside the pane, even on
+    // every side; `ring` only says what the words on it look like.
+    let ink = ring.alpha(1.);
+    let mut layers = vec![crate::finish::edge(ink, strength)];
+    layers.extend(crate::finish::floating(ink, strength));
+    layers
 }
 
 /// shadcn/ui's `shadow-lg`, the elevation it lifts a toast to, at `strength` of
@@ -189,7 +180,7 @@ impl<T: Styled + Sized> ThemeStyled for T {
         let theme = cx.theme();
         // No border: the edge is the ring inside `popover_shadow`, which is how
         // shadcn draws it and the only way the shadow can show through it.
-        self.bg(theme.popover)
+        self.bg(theme.tokens.popover)
             .text_color(theme.popover_foreground)
             .shadow(popover_shadow(popover_ring(cx), 1.))
             .rounded(theme.radius)

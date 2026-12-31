@@ -124,6 +124,28 @@ fn cursor(shared: &Shared, cursor: Cursor) {
         }
     }
 }
+pub(super) fn apply_coalesced(
+    shared: &Shared,
+    roots: &[Vec<u8>],
+    paths: std::collections::BTreeSet<Vec<u8>>,
+    cursors: Vec<Cursor>,
+    dir_count: usize,
+    batch_count: usize,
+) {
+    {
+        let mut status = shared.status.lock().unwrap();
+        status.journal_directories += dir_count;
+        status.journal_batches += batch_count;
+    }
+    for path in paths {
+        if scoped(&path, roots) {
+            relist(shared, &path, false);
+        }
+    }
+    for next in cursors {
+        cursor(shared, next);
+    }
+}
 pub(super) fn apply(shared: &Shared, roots: &[Vec<u8>], response: Response) -> Result<(), String> {
     match response {
         Response::Changes {
@@ -243,7 +265,7 @@ pub(super) fn initial(
                     shared.announce();
                     continue;
                 }
-                Change::Overflow(root) => {
+                Change::Overflow(root) | Change::Rebuild(root) => {
                     if shared.live.read().unwrap().is_some() {
                         relist(shared, &root, true);
                     }
@@ -772,5 +794,55 @@ mod tests {
         ];
         assert!(initial(&engine.shared, &roots, &mut session(messages), None).is_err());
         assert!(engine.shared.live.read().unwrap().is_none());
+    }
+    #[test]
+    fn coalesced_helper_changes_deduplicate_relists_and_shutdown_save_preserves_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        let data = temp.path().join("index");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(root.join("initial.txt"), b"ok").unwrap();
+        let roots = vec![crate::paths::internal(&root)];
+        let engine = test_engine();
+        let mut messages: Vec<_> = walk::scan(&roots[0], 1)
+            .into_iter()
+            .map(|listing| Response::Chunk {
+                root: roots[0].clone(),
+                listing,
+                last: true,
+            })
+            .collect();
+        messages.push(Response::Ready {
+            cursors: vec![cursor(100)],
+            scan_profiles: vec![],
+        });
+        initial(&engine.shared, &roots, &mut session(messages), None).unwrap();
+        std::fs::write(root.join("coalesced.txt"), b"ok").unwrap();
+        let paths = std::collections::BTreeSet::from([roots[0].clone()]);
+        apply_coalesced(&engine.shared, &roots, paths, vec![cursor(120)], 3, 2);
+        let status = engine.status();
+        assert_eq!(status.journal_directories, 3);
+        assert_eq!(status.journal_batches, 2);
+        assert_eq!(
+            engine
+                .search(&Query::parse("coalesced", "").unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        save_shutdown(&engine.shared, &data).unwrap();
+        assert_eq!(saved_usn(&data), 120);
+        // Shutdown save keeps live valid without prefaulting.
+        assert_eq!(
+            engine
+                .search(&Query::parse("coalesced", "").unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(root_drive(b"/c:/Users"), Some(b'C'));
+        assert_eq!(root_drive(b"/D:"), Some(b'D'));
+        assert_eq!(root_drive(b"//server/share"), None);
     }
 }

@@ -74,7 +74,8 @@ impl Cache {
             + value.info.doc.as_ref().map_or(0, String::len)
             + value.info.sheet.as_ref().map_or(0, |s| {
                 s.rows.iter().flatten().map(String::len).sum::<usize>()
-            });
+            })
+            + value.info.listing.as_ref().map_or(0, |l| l.entries.iter().map(|e| e.name.len() + 32).sum());
         if bytes > self.limit {
             return;
         }

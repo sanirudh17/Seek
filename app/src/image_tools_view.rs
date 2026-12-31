@@ -25,14 +25,38 @@ pub(super) struct ImageJob {
     _subscription: Subscription,
 }
 
+/// The image tools' menu, in the info panel and on the selection bar.
+pub(super) fn image_tools_items(menu: PopupMenu, owner: &WeakEntity<Seek>, window: &Window) -> PopupMenu {
+    let mut menu = super::daily::menu_style(menu, window);
+    let item = |menu: PopupMenu, icon: &'static str, label: &str, tool: Tool| {
+        let owner = owner.clone();
+        menu.item(
+            PopupMenuItem::new(label.to_string())
+                .icon(Icon::empty().path(icon).size(px(16.)))
+                .on_click(move |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.open_image_tool(tool, window, cx));
+                }),
+        )
+    };
+    for format in [Format::Png, Format::Jpeg, Format::Webp] {
+        menu = item(menu, "seek/convert.svg", &format!("Convert to {}", format.label()), Tool::Convert(format));
+    }
+    menu = menu.separator();
+    menu = item(menu, "seek/resize.svg", "Resize…", Tool::Resize(Size::Fraction(2)));
+    menu = menu.separator();
+    menu = item(menu, "seek/rotate-left.svg", "Rotate left", Tool::RotateLeft);
+    menu = item(menu, "seek/rotate-right.svg", "Rotate right", Tool::RotateRight);
+    menu = item(menu, "seek/update-circle.svg", "Rotate 180°", Tool::Rotate180);
+    menu = menu.separator();
+    menu = item(menu, "seek/edit-flip-h.svg", "Flip horizontally", Tool::FlipHorizontal);
+    item(menu, "seek/flip-vertical.svg", "Flip vertically", Tool::FlipVertical)
+}
+
 impl Seek {
     /// Selected paths that the image tools can read.
     pub(super) fn selected_pictures(&self, cx: &App) -> Vec<PathBuf> {
-        self.inspector_selection(cx)
-            .into_iter()
-            .map(|key| key.path)
-            .filter(|path| crate::image_tools::readable(path))
-            .collect()
+        let paths = self.inspector_selection(cx).into_iter().map(|key| key.path).collect();
+        super::selection_actions::all_fit(paths, crate::image_tools::readable)
     }
 
     pub(super) fn image_tools_menu(
@@ -40,40 +64,14 @@ impl Seek {
         p: crate::appearance::Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.selected_pictures(cx).is_empty() {
+        if self.count_all_fit(crate::image_tools::readable, cx) == 0 {
             return None;
         }
         let owner = cx.entity().downgrade();
-        let trigger = super::settings_view::choice_control("image-tools", "Image tools", p, cx)
-            .h(crate::tokens::BUTTON_HEIGHT)
-            .w_full();
+        let trigger = super::inspector_view::tools_button("image-tools", "seek/image-tools.svg", "Image tools", p, cx);
         Some(
             trigger
-                .dropdown_menu(move |menu, window, _| {
-                    let mut menu = super::daily::menu_style(menu, window);
-                    let item = |menu: PopupMenu, label: &str, tool: Tool| {
-                        let owner = owner.clone();
-                        menu.item(PopupMenuItem::new(label.to_string()).on_click(
-                            move |_, window, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.open_image_tool(tool, window, cx)
-                                });
-                            },
-                        ))
-                    };
-                    for format in [Format::Png, Format::Jpeg, Format::Webp] {
-                        menu = item(menu, &format!("Convert to {}", format.label()), Tool::Convert(format));
-                    }
-                    menu = menu.separator();
-                    menu = item(menu, "Resize…", Tool::Resize(Size::Fraction(2)));
-                    menu = menu.separator();
-                    menu = item(menu, "Rotate left", Tool::RotateLeft);
-                    menu = item(menu, "Rotate right", Tool::RotateRight);
-                    menu = item(menu, "Rotate 180°", Tool::Rotate180);
-                    menu = menu.separator();
-                    menu = item(menu, "Flip horizontally", Tool::FlipHorizontal);
-                    item(menu, "Flip vertically", Tool::FlipVertical)
-                })
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| image_tools_items(menu, &owner, window))
                 .into_any_element(),
         )
     }
@@ -403,15 +401,15 @@ impl Seek {
         };
         let progress_bar = job.progress.map(|(done, total)| {
             div()
-                .h(px(4.))
+                .h(px(6.))
                 .w_full()
                 .rounded_full()
-                .bg(p.text.opacity(0.1))
+                .map(|d| crate::liquid::groove(d, p))
                 .child(
                     div()
                         .h_full()
                         .rounded_full()
-                        .bg(p.accent)
+                        .map(|d| crate::liquid::filled(d, p.accent, p))
                         .w(relative(done as f32 / total.max(1) as f32)),
                 )
         });
@@ -431,6 +429,16 @@ impl Seek {
                     .role(Role::Dialog)
                     .aria_label(title.clone())
                     .track_focus(&self.image_job_focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let Some(job) = &this.image_job else { return };
+                        if event.keystroke.key == "enter"
+                            && (this.image_job_focus.is_focused(window)
+                                || job.pixels.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        {
+                            this.run_image_tool(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .w(px(560.))
                     .max_w(relative(0.94))
                     .p_5()
@@ -440,7 +448,7 @@ impl Seek {
                     .rounded(RADIUS_CARD)
                     .bg(crate::appearance::modal_surface(p))
                     .border_1()
-                    .border_color(crate::appearance::modal_border(p))
+                    .border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p))
                     .text_color(p.text)
                     .child(
                         div()
@@ -465,8 +473,8 @@ impl Seek {
                             )
                             .child(
                                 Button::new("image-tool-cancel")
-                                    .ghost()
-                                    .h(BUTTON_HEIGHT)
+                                    .map(|b| crate::liquid::button(b, crate::liquid::Pane::Plain, p, cx))
+                                    .h(button_height())
                                     .px_3()
                                     .rounded(RADIUS_CONTROL)
                                     .accessibility_label(if running { "Stop" } else { "Cancel" })
@@ -481,12 +489,10 @@ impl Seek {
                             )
                             .child(
                                 Button::new("image-tool-save")
-                                    .h(BUTTON_HEIGHT)
+                                    .h(button_height())
                                     .px_3()
                                     .rounded(RADIUS_CONTROL)
-                                    .bg(p.text)
-                                    .text_color(crate::appearance::modal_surface(p))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
                                     .accessibility_label("Save copies")
                                     .disabled(job.loading || running || ready == 0)
                                     .child(super::interface::button_text(if ready == 1 {

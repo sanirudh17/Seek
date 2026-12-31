@@ -91,6 +91,44 @@ fn is_link(entry: &zip::read::ZipFile<'_>) -> bool {
     entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000)
 }
 
+/// What a ZIP file holds, for its preview.
+pub fn contents(zip: &Path) -> Result<crate::document_preview::Listing, String> {
+    use crate::document_preview::{Listed, Listing};
+    let mut archive = open(zip)?;
+    let mut listing = Listing::default();
+    let mut top = std::collections::HashMap::<String, Listed>::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).map_err(|e| e.to_string())?;
+        let Some(name) = safe_name(entry.name()) else { continue };
+        let (first, deeper) = match name.split_once('/') {
+            Some((first, _)) => (first, true),
+            None => (name.as_str(), entry.is_dir()),
+        };
+        let file = !entry.is_dir();
+        if file {
+            listing.files += 1;
+            listing.bytes = listing.bytes.saturating_add(entry.size());
+        }
+        let row = top.entry(first.to_lowercase()).or_insert_with(|| Listed {
+            name: first.to_string(),
+            folder: deeper,
+            files: 0,
+            bytes: 0,
+        });
+        row.folder |= deeper;
+        row.files += usize::from(file);
+        row.bytes = row.bytes.saturating_add(if file { entry.size() } else { 0 });
+    }
+    let mut entries: Vec<Listed> = top.into_values().collect();
+    entries.sort_by_cached_key(|e| (!e.folder, e.name.to_lowercase()));
+    listing.more = entries.len().saturating_sub(MAX_LISTED);
+    entries.truncate(MAX_LISTED);
+    listing.entries = entries;
+    Ok(listing)
+}
+/// Rows a ZIP file's preview shows.
+const MAX_LISTED: usize = 200;
+
 /// The children of `inner` inside the archive, as rows for a folder view.
 pub fn list(zip: &Path, inner: &str) -> Result<Vec<Found>, String> {
     let mut archive = open(zip)?;

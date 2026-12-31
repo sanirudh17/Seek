@@ -86,6 +86,8 @@ pub enum Mode {
     Date,
     /// Camera sequences (IMG_, DSC_, Screenshot) and versions of one name.
     Names,
+    /// As the person describes it, sorted by the agent on this PC.
+    Described,
 }
 
 /// Items going to one subfolder of the organized folder.
@@ -161,7 +163,94 @@ pub fn propose_by(folder: &Path, mode: Mode) -> Result<Proposal, String> {
         Mode::Kind => Ok(by_kind(folder, listing)),
         Mode::Date => Ok(by_date(folder, listing)),
         Mode::Names => Ok(by_names(folder, listing)),
+        Mode::Described => Err("Describe how to group these files.".into()),
     }
+}
+
+/// The most files one description can sort.
+const DESCRIBED: usize = 800;
+
+/// Groups `folder` the way `wish` says. The agent sees names, sizes and dates,
+/// never what is inside a file; Seek checks every folder and file it names.
+pub fn describe(
+    helper: &crate::agent_ask::Helper,
+    folder: &Path,
+    wish: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Proposal, String> {
+    let listing = list(folder)?;
+    if listing.files.is_empty() {
+        return Err("There are no files here to group.".into());
+    }
+    if listing.files.len() > DESCRIBED {
+        return Err(format!("This works on folders with up to {DESCRIBED} files."));
+    }
+    let mut prompt = format!("How to group the files: {wish}\n\nFolders already here: ");
+    let mut existing: Vec<&String> = listing.existing.values().collect();
+    existing.sort();
+    prompt.push_str(&serde_json::to_string(&existing).unwrap_or_default());
+    prompt.push_str("\n\nFiles (number, name, KB, modified):\n");
+    for (index, (name, _, (size, modified))) in listing.files.iter().enumerate() {
+        // FILETIME counts 100 ns from 1601.
+        let seconds = (modified / 10_000_000) as i64 - 11_644_473_600;
+        let date = chrono::DateTime::from_timestamp(seconds, 0).map(|d| d.format("%Y-%m-%d").to_string());
+        prompt.push_str(&format!("{} {name:?} {} {}\n", index + 1, size.div_ceil(1024), date.unwrap_or_default()));
+    }
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"folders": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "why": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "integer"}}
+            },
+            "required": ["name", "why", "files"], "additionalProperties": false
+        }}},
+        "required": ["folders"], "additionalProperties": false
+    });
+    let system = format!(
+        "You sort files into folders as the person describes. Give each folder a short plain name, one level deep, reusing a folder already there when it fits; in why, say in a few words what it holds. List each file at most once by number, and leave out files the description doesn't cover. {}",
+        crate::agent_ask::DATA_ONLY
+    );
+    let answer = crate::agent_ask::ask(helper, &system, &prompt, Some(&schema), stop)?;
+    by_answer(folder, &listing, &answer)
+}
+
+fn by_answer(folder: &Path, listing: &Listing, answer: &str) -> Result<Proposal, String> {
+    let answer: serde_json::Value =
+        serde_json::from_str(answer).map_err(|_| "The answer could not be read. Try again.".to_string())?;
+    let mut placed = std::collections::HashSet::new();
+    let mut groups: Vec<Group> = vec![];
+    for wanted in answer["folders"].as_array().into_iter().flatten() {
+        let name = wanted["name"].as_str().unwrap_or_default().trim();
+        let Some(name) = listing.destination(name).filter(|name| name.chars().count() <= 80) else {
+            continue;
+        };
+        let items: Vec<Item> = wanted["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| (n.as_u64()? as usize).checked_sub(1))
+            .filter_map(|index| {
+                let (_, path, stamp) = listing.files.get(index)?;
+                placed.insert(index).then(|| Item { path: path.clone(), stamp: *stamp })
+            })
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        match groups.iter_mut().find(|group| group.name.to_lowercase() == name.to_lowercase()) {
+            Some(group) => group.items.extend(items),
+            None => groups.push(Group {
+                rule: None,
+                name,
+                detail: wanted["why"].as_str().unwrap_or_default().chars().take(160).collect(),
+                items,
+            }),
+        }
+    }
+    Ok(Proposal { folder: folder.to_path_buf(), groups, unplaced: listing.files.len() - placed.len() })
 }
 
 struct Listing {
@@ -486,6 +575,23 @@ mod tests {
         root
     }
 
+    #[test]
+    fn a_described_grouping_is_checked_against_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "Taken"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("Tax")).unwrap();
+        let listing = super::list(dir.path()).unwrap();
+        // One file twice, a number past the end, a name a file has, and a path.
+        let answer = r#"{"folders":[{"name":"tax","why":"Tax papers","files":[1,1,99]},
+            {"name":"Taken","why":"","files":[2]},{"name":"..\\out","why":"","files":[2]},
+            {"name":"TAX","why":"","files":[3]},{"name":"Empty","why":"","files":[]}]}"#;
+        let plan = super::by_answer(dir.path(), &listing, answer).unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!((plan.groups[0].name.as_str(), plan.groups[0].items.len(), plan.unplaced), ("Tax", 2, 2));
+        assert!(super::by_answer(dir.path(), &listing, "no").is_err());
+    }
     #[test]
     fn groups_by_kind_and_recognises_screenshots() {
         let root = folder();

@@ -83,10 +83,10 @@ def main():
                 visit(dep['pkg'])
 
     for key, package in packages.items():
-        if package['name'] in ('seek', 'seek-helper'):
+        if package['name'] in ('seek', 'seek-helper', 'seek-dialog'):
             visit(key)
     shipping = sorted((packages[k] for k in selected if packages[k]['name'] not in
-                       ('seek', 'seek-helper')), key=lambda p: (p['name'], p['version']))
+                       ('seek', 'seek-helper', 'seek-dialog')), key=lambda p: (p['name'], p['version']))
     texts = {}
     missing = []
     for p in shipping:

@@ -1,7 +1,6 @@
 use super::*;
 use crate::appearance::Palette;
 use gpui_component::{
-    button::ButtonCustomVariant,
     menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
 };
@@ -24,7 +23,7 @@ pub(super) const SETTINGS_PAGES: [(usize, &str, Glyph, &str); 11] = [
         1,
         "Files and search",
         Glyph::Search,
-        "default view windows menu right-click context menu keep running background content search locations document cache text default file manager win+e explorer ranking open save dialog ctrl+g upload picker file dialogs replace",
+        "default view windows menu right-click context menu content search locations document cache text default file manager win+e explorer ranking open save dialog ctrl+g upload picker file dialogs replace",
     ),
     (
         7,
@@ -83,26 +82,15 @@ pub(super) fn control(
     cx: &App,
 ) -> Button {
     let label = label.into();
-    // Pixel-identical idle, hover, active, and border recipe to Picture/Video
-    // Editor's "Save a Copy"; compact like Done, its text centred on the
-    // letters (line boxes sit a pixel high for capitals).
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(p.accent.opacity(0.16))
-                .border(p.accent.opacity(0.45))
-                .foreground(p.text)
-                .hover(p.accent.opacity(0.24))
-                .active(p.accent.opacity(0.32)),
-        )
-        .with_size(px(26.))
-        .h(px(26.))
+    // Compact like Done, its text centred on the letters (line boxes sit a
+    // pixel high for capitals).
+    crate::liquid::button(Button::new(id), crate::liquid::Pane::Plain, p, cx)
+        .with_size(px(crate::tokens::even_device_height(26.)))
+        .h(px(crate::tokens::even_device_height(26.)))
         .px(px(10.))
         .py_0()
         .line_height(px(16.))
         .rounded(crate::tokens::RADIUS_CONTROL)
-        .border_1()
-        .font_weight(FontWeight::MEDIUM)
         .when(!label.is_empty(), |b| {
             b.accessibility_label(label.clone()).child(
                 // Measured on screen at 125%: with 2 px of bottom padding
@@ -124,7 +112,7 @@ pub(super) fn control(
 
 /// Settings' Done.
 fn done_button(p: Palette, cx: &App) -> Button {
-    control("close-settings", "Done", p, cx)
+    crate::liquid::button(control("close-settings", "Done", p, cx), crate::liquid::Pane::Main, p, cx)
 }
 
 pub(super) fn choice_control(
@@ -144,16 +132,12 @@ pub(super) fn choice_control(
                 .size_full()
                 .flex()
                 .items_center()
-                .justify_start()
+                .gap_2()
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .child(label)
-                .child(
-                    Icon::new(Glyph::ChevronDown)
-                        .size(px(12.))
-                        .absolute()
-                        .right_0(),
-                ),
+                // A long label ends before the arrow, never under it.
+                .child(div().flex_auto().min_w_0().truncate().child(label))
+                .child(Icon::new(Glyph::ChevronDown).size(px(12.)).flex_shrink_0()),
         )
 }
 
@@ -172,8 +156,6 @@ pub(super) fn card(
             | "Faster indexing"
             | "Picture"
             | "Effect"
-            | "Tint"
-            | "Opacity"
             | "Glass on"
             | "Palette"
             | "Folders agents may change"
@@ -322,14 +304,10 @@ pub(super) fn segmented(
         .h_full()
         .w(relative(share))
         .rounded(px(7.))
-        .bg(if dark {
-            Hsla::from(rgba(0xffffff20))
-        } else {
-            Hsla::from(rgba(0xffffffff))
-        })
-        .border_1()
-        .border_color(p.text.opacity(if dark { 0.24 } else { 0.14 }))
-        .shadow_sm();
+        .map(|d| {
+            let kind = if dark { crate::liquid::Pane::Main } else { crate::liquid::Pane::Plain };
+            crate::liquid::dress(d, kind, p)
+        });
     let start = move |index: f32| relative(index * share);
     let indicator: AnyElement = match motion.filter(|(from, _)| motion_on && *from != selected) {
         // Nothing was selected (custom glass): the pill fades in where it lands.
@@ -408,6 +386,7 @@ pub(super) fn segmented(
         .border_1()
         .border_color(p.text.opacity(0.08))
         .bg(p.text.opacity(if dark { 0.04 } else { 0.05 }))
+        .shadow(gpui_component::finish::groove(p.text))
         .child(segments)
         .into_any_element()
 }
@@ -438,14 +417,10 @@ pub(super) fn segmented_compact(
         .h_full()
         .w(relative(share))
         .rounded(px(5.))
-        .bg(if dark {
-            Hsla::from(rgba(0xffffff22))
-        } else {
-            Hsla::from(rgba(0xffffffff))
-        })
-        .border_1()
-        .border_color(p.text.opacity(if dark { 0.14 } else { 0.1 }))
-        .shadow_sm();
+        .map(|d| {
+            let kind = if dark { crate::liquid::Pane::Main } else { crate::liquid::Pane::Plain };
+            crate::liquid::dress(d, kind, p)
+        });
     let start = move |index: f32| relative(index * share);
     let indicator: AnyElement = match motion.filter(|(from, _)| motion_on && *from != selected) {
         Some((from, generation)) if from >= count => indicator
@@ -513,7 +488,8 @@ pub(super) fn segmented_compact(
         .rounded(px(7.))
         .border_1()
         .border_color(p.text.opacity(0.09))
-        .bg(p.text.opacity(if dark { 0.045 } else { 0.05 }))
+        .bg(p.text.opacity(if dark { 0.04 } else { 0.05 }))
+        .shadow(gpui_component::finish::groove(p.text))
         .child(segments)
         .into_any_element()
 }
@@ -761,17 +737,6 @@ impl Seek {
     ) -> AnyElement {
         self.slider_line(kind, None, p, cx)
     }
-    /// One of several sliders in a card: its name, the slider and its value
-    /// on one line, lined up with the others.
-    pub(super) fn slider_row(
-        &self,
-        kind: &'static str,
-        label: &'static str,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.slider_line(kind, Some(label), p, cx)
-    }
     fn slider_line(
         &self,
         kind: &'static str,
@@ -786,7 +751,6 @@ impl Seek {
         let slider = self.opacity_sliders[index].clone();
         let value = slider.read(cx).value().end() as u16;
         let shown = match index {
-            4 => format!("{value}°"),
             7 => format!("{value} ms"),
             _ => format!("{value}%"),
         };
@@ -937,21 +901,6 @@ impl Seek {
                 themes,
                 p,
             ))
-            .child(card(
-                "Tab layout",
-                "Horizontal: a row of tabs above the files. Vertical: tabs listed at the top of the sidebar. Split panes keep their own rows.",
-                side_tabs,
-                p,
-            ))
-            .when(self.preferences.vertical_tabs, |section| {
-                section.child(card(
-                    "New tabs",
-                    "Where a new tab appears in the vertical list.",
-                    new_tabs,
-                    p,
-                ))
-            })
-            .child(self.layout_settings(p, cx))
             .child(
                 div()
                     .mt_3()
@@ -989,7 +938,22 @@ impl Seek {
                 "How strongly the palette colours the window.",
                 self.opacity_choice("Intensity", p, cx),
                 p,
-            ));
+            ))
+            .child(card(
+                "Tab layout",
+                "Horizontal: a row of tabs above the files. Vertical: tabs listed at the top of the sidebar. Split panes keep their own rows.",
+                side_tabs,
+                p,
+            ))
+            .when(self.preferences.vertical_tabs, |section| {
+                section.child(card(
+                    "New tabs",
+                    "Where a new tab appears in the vertical list.",
+                    new_tabs,
+                    p,
+                ))
+            })
+            .child(self.layout_settings(p, cx));
 
         let views = {
             let options = [View::List, View::Icons, View::Gallery, View::Columns, View::Photos];
@@ -1173,14 +1137,6 @@ impl Seek {
                 this.preferences.windows_context_menu = *on;
                 this.save_preferences(window, cx);
             }));
-        let keep_running = Switch::new("keep-running")
-            .color(p.accent)
-            .checked(self.preferences.keep_running)
-            .accessibility_label("Keep Seek running in the background")
-            .on_change(cx.listener(|this, on: &bool, window, cx| {
-                this.preferences.keep_running = *on;
-                this.save_preferences(window, cx);
-            }));
         let files = section("Files and search")
             .child(subheading("Browsing", true))
             .child(card(
@@ -1197,14 +1153,8 @@ impl Seek {
             ))
             .child(subheading("Seek and Windows", false))
             .child(card(
-                "Keep running in the background",
-                "Closing the window hides it and Seek stays ready, so it opens instantly next time. Quit Seek from the command palette (Ctrl+K) to exit fully.",
-                keep_running,
-                p,
-            ))
-            .child(card(
                 "Default file manager",
-                "Folders and drives you open, from Explorer or any app, and Win+E open in Seek. Control Panel, the Recycle Bin and other system places still open in File Explorer. Turn off to give everything back to File Explorer. Other apps\u{2019} Open and Save dialogs open in a Seek tab too, except in apps that add their own controls, run as administrator or are 32-bit; in Windows\u{2019} dialog there, Ctrl+G jumps to the folder open in Seek.",
+                "Folders and drives you open, from Explorer or any app, and Win+E open in Seek. \u{201c}Show in folder\u{201d} in other apps does too, whether or not Seek is running. Control Panel, the Recycle Bin and other system places still open in File Explorer. Turn off to give everything back to File Explorer. Other apps\u{2019} Open and Save dialogs open in a Seek tab too, except in apps that add their own controls, run as administrator or are 32-bit; in Windows\u{2019} dialog there, Ctrl+G jumps to the folder open in Seek.",
                 Switch::new("default-file-manager")
                     .color(p.accent)
                     .checked(crate::explorer_menu::is_default())
@@ -1227,7 +1177,7 @@ impl Seek {
                 ranking,
                 p,
             ))
-            .child(card("Content search locations", "Downloads and Documents by default. Separate folders with semicolons. Leave empty to disable. Text, code, Markdown, DOCX and PDFs with a text filter; protected files and links are skipped.", content_locations, p))
+            .child(card("Content search locations", "Downloads and Documents by default. Separate folders with semicolons. Leave empty to disable. Text, code, Markdown, DOCX, PDFs with a text filter and the words in screenshots; protected files and links are skipped.", content_locations, p))
             .child(card("Remember document text for faster content search", "Saved until the file changes, is removed or leaves your search locations. Limit: 128 MiB; least recently used entries are removed when full. Encrypted for your Windows account. Turning this off removes saved text.", document_text, p));
 
         let owner = cx.entity().downgrade();
@@ -1340,7 +1290,7 @@ impl Seek {
                 )
             })
             .child(div().flex().gap_2().pt_2()
-                .child(control("save-locations", "Save locations", p, cx)
+                .child(crate::liquid::button(control("save-locations", "Save locations", p, cx), crate::liquid::Pane::Main, p, cx)
                     .px_5()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let parse = |value: SharedString| value.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>();
@@ -1430,16 +1380,8 @@ impl Seek {
             .id("settings-navigation")
             .min_h_0()
             .overflow_y_scroll()
-            .w(px(224.))
-            .flex_shrink_0()
-            .h_full()
-            .p_4()
-            .rounded_l(px(16.))
-            .border_r_1()
-            .border_color(p.text.opacity(if glass_on { 0.09 } else { 0.08 }))
-            .when(glass_on, |d| {
-                d.bg(p.text.opacity(if dark { 0.02 } else { 0.04 }))
-            })
+            .size_full()
+            .p(px(10.))
             .flex()
             .flex_col();
         let query = self.settings_search.read(cx).value().to_lowercase();
@@ -1467,14 +1409,7 @@ impl Seek {
                 .right_0()
                 .h(px(36.))
                 .rounded(crate::tokens::RADIUS_CONTROL)
-                .bg(if dark {
-                    Hsla::from(rgba(0xffffff16))
-                } else {
-                    p.text.opacity(0.09)
-                })
-                .border_1()
-                .border_color(p.text.opacity(if dark { 0.20 } else { 0.12 }))
-                .shadow_xs();
+                .map(|d| crate::liquid::on(d, p));
             let stride = 40.0_f32;
             let pill_el: AnyElement = match self
                 .segment_motion
@@ -1563,7 +1498,12 @@ impl Seek {
                     })),
             );
         }
-        nav = nav.child(nav_items);
+        let nav = div()
+            .w(px(232.))
+            .flex_shrink_0()
+            .h_full()
+            .p(px(8.))
+            .child(nav.child(nav_items));
         let content = match self.settings_tab {
             1 => files.into_any_element(),
             2 => locations.into_any_element(),
@@ -1608,7 +1548,8 @@ impl Seek {
             if dark {
                 hsla(p.chrome.h, (p.chrome.s * 0.65).min(0.45), 0.14, 0.34)
             } else {
-                hsla(p.chrome.h, (p.chrome.s * 0.45).min(0.25), 0.97, 0.84)
+                // Opaque: the sheet's own shadow would grey it from behind.
+                Hsla { a: 1., ..p.canvas }.blend(p.accent.opacity(0.05))
             }
         } else {
             p.sheet
@@ -1635,23 +1576,10 @@ impl Seek {
                 p.line
             })
             .relative()
-            .when(glass_on, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(16.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(p.text.opacity(if dark { 0.055 } else { 0.22 }), 0.),
-                            linear_color_stop(rgba(0), 0.24),
-                        )),
-                )
-            })
             .child(
                 div().flex_1().min_h_0().flex().child(nav).child(
                     // Done has its own row, so pages never scroll under it.
-                    div().flex_1().min_w_0().h_full().flex().flex_col().child(header).child(
+                    div().flex_1().min_w_0().my(px(crate::liquid::CARD_GAP)).mr(px(crate::liquid::CARD_GAP)).flex().flex_col().overflow_hidden().map(|d| crate::liquid::card(d, p)).child(header).child(
                     div()
                         .id(("settings-scroll", self.settings_tab))
                         .flex_1()

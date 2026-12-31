@@ -19,7 +19,7 @@ impl Render for PlaceDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::ActiveTheme;
         div()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_2()
             .flex()
             .items_center()
@@ -321,6 +321,8 @@ impl Seek {
         let pane = PaneId(pane);
         tab.id = tab_id as usize;
         tab.created = None;
+        tab.pinned = false;
+        tab.group = None;
         let new = Node::Pane { id: pane };
         let old = Node::Pane { id: target };
         let (first, second) = if zone.first() { (new, old) } else { (old, new) };

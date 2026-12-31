@@ -209,7 +209,7 @@ impl Seek {
                     .rounded(px(12.))
                     .bg(crate::appearance::modal_surface(p))
                     .border_1()
-                    .border_color(crate::appearance::modal_border(p))
+                    .border_color(crate::appearance::float_edge(p)).shadow(crate::liquid::float_shadow(p))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -233,7 +233,7 @@ impl Seek {
                                     p,
                                     cx,
                                 )
-                                .h(px(28.))
+                                .h(crate::tokens::button_height())
                                 .with_size(px(28.))
                                 .px_2()
                                 .on_click(cx.listener(
@@ -271,7 +271,7 @@ impl Seek {
                                         p,
                                         cx,
                                     )
-                                    .h(px(28.))
+                                    .h(crate::tokens::button_height())
                                     .with_size(px(28.))
                                     .px_2()
                                     .on_click(
@@ -475,8 +475,8 @@ impl Seek {
         let icon_button = |id: ElementId, icon: &'static str, label: &'static str| {
             Button::new(id)
                 .ghost()
-                .h(BUTTON_HEIGHT)
-                .w(BUTTON_HEIGHT)
+                .h(button_height())
+                .w(button_height())
                 .p_0()
                 .rounded(RADIUS_CONTROL)
                 .accessibility_label(label)
@@ -485,15 +485,13 @@ impl Seek {
         };
         let new_button = |id: &'static str, cx: &mut Context<Self>| {
             Button::new(id)
-                .h(BUTTON_HEIGHT)
+                .h(button_height())
                 .px_3()
                 .rounded(RADIUS_CONTROL)
-                .bg(p.text)
-                .text_color(crate::appearance::modal_surface(p))
-                .font_weight(FontWeight::MEDIUM)
+                .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
                 .text_size(TEXT_BODY)
                 .accessibility_label("New command")
-                .child(super::interface::button_text("New command"))
+                .child(super::interface::centred_text("New command", TEXT_BODY))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.edit_saved_command(None, window, cx)
                 }))
@@ -758,12 +756,10 @@ impl Seek {
             },
         );
         let primary = Button::new("save-command")
-            .h(BUTTON_HEIGHT)
+            .h(button_height())
             .px_3()
             .rounded(RADIUS_CONTROL)
-            .bg(p.text)
-            .text_color(crate::appearance::modal_surface(p))
-            .font_weight(FontWeight::MEDIUM)
+            .map(|b| crate::liquid::button(b, crate::liquid::Pane::Main, p, cx))
             .text_size(TEXT_BODY)
             .accessibility_label("Save command")
             .child(super::interface::button_text(if form.id.is_some() {
@@ -773,8 +769,8 @@ impl Seek {
             }))
             .on_click(cx.listener(Self::save_command_click));
         let cancel = Button::new("cancel-command")
-            .ghost()
-            .h(BUTTON_HEIGHT)
+            .map(|b| crate::liquid::button(b, crate::liquid::Pane::Plain, p, cx))
+            .h(button_height())
             .px_3()
             .rounded(RADIUS_CONTROL)
             .text_size(TEXT_BODY)

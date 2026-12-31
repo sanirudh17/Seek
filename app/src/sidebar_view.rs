@@ -24,7 +24,7 @@ impl Render for GroupDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::ActiveTheme;
         div()
-            .h(px(28.))
+            .h(crate::tokens::button_height())
             .px_2()
             .flex()
             .items_center()
@@ -434,8 +434,7 @@ impl Seek {
         let label = item.label();
         // While Storage or Worktrees fills the window, only that tool is
         // highlighted, as "All locations" already does.
-        let selected = self.storage_page.is_none()
-            && self.worktrees_page.is_none()
+        let selected = !self.on_page()
             && item
                 .path()
                 .is_some_and(|path| self.scope.as_deref() == Some(path));
@@ -502,10 +501,11 @@ impl Seek {
             .cursor_pointer()
             .bg(if moving_into {
                 p.accent.opacity(0.22)
-            } else if selected && !use_sliding_pill && !self.vertical_tabs() {
-                p.hover
             } else {
                 rgba(0).into()
+            })
+            .when(!moving_into && selected && !use_sliding_pill && !self.vertical_tabs(), |d| {
+                if p.glass.on { crate::liquid::on(d, p) } else { d.bg(p.hover) }
             })
             .text_color(p.text)
             .when(!selected || !use_sliding_pill || self.vertical_tabs(), |d| {
@@ -519,7 +519,7 @@ impl Seek {
             .on_click(cx.listener(move |this, _, window, cx| {
                 if matches!(place, Place::Favorites) {
                     let prev = this.active_favorites_row();
-                    let next = index + 1;
+                    let next = index;
                     if let Some(from) = prev {
                         this.slide_segment("sidebar-fav", from, next);
                     } else {
@@ -696,11 +696,11 @@ impl Seek {
             return out;
         }
         let mut fav_body = div().flex().flex_col().gap(px(ROW_GAP));
-        let mut est_rows = 1 + layout.favorites.len();
+        let mut est_rows = layout.favorites.len() + 1;
         let active_fav = self.active_favorites_row();
         let mut fav_list = div().relative().flex().flex_col().gap(px(ROW_GAP));
         if let Some(active_idx) = active_fav.filter(|_| !self.vertical_tabs()) {
-            let max_idx = layout.favorites.len();
+            let max_idx = layout.favorites.len().saturating_sub(1);
             let slide = self
                 .segment_motion
                 .get("sidebar-fav")
@@ -711,10 +711,9 @@ impl Seek {
                 .left_0()
                 .right_0()
                 .h(px(ROW))
-                .rounded(crate::tokens::RADIUS_ROW)
-                .bg(p.hover);
-            // With glass controls the selected place catches a faint top light.
-            let pill = if p.glass.on { crate::liquid::sheen(pill, &p.glass) } else { pill };
+                .rounded(crate::tokens::RADIUS_ROW);
+            // With glass controls the selected place is a lit pane.
+            let pill = if p.glass.on { crate::liquid::on(pill, p) } else { pill.bg(p.hover) };
             let pill: AnyElement = match slide {
                 Some((from, generation)) if self.motion_enabled => {
                     let from_y = from as f32 * ROW_STRIDE;
@@ -732,11 +731,10 @@ impl Seek {
             };
             fav_list = fav_list.child(pill);
         }
-        fav_list = fav_list.child(self.all_locations_row(p, cx));
         for (index, item) in layout.favorites.iter().enumerate() {
             fav_list = fav_list.child(self.sidebar_item(item, Place::Favorites, index, false, p, cx));
         }
-        fav_body = fav_body.child(fav_list);
+        fav_body = fav_body.child(self.all_locations_row(p, cx)).child(fav_list);
         for (position, group) in layout.groups.iter().enumerate() {
             est_rows += 1;
             if !group.collapsed {
@@ -811,21 +809,17 @@ impl Seek {
         out
     }
 
-    /// Active row index inside the top-level Favorites list (`0` = All locations,
-    /// `1 + i` = `layout.favorites[i]`), used for the sliding active pill.
+    /// Which of the Favorites is on screen, for the sliding active pill.
     pub(super) fn active_favorites_row(&self) -> Option<usize> {
-        if self.storage_page.is_some() || self.worktrees_page.is_some() {
+        if self.on_page() {
             return None;
         }
-        if self.scope.is_none() {
-            return Some(0);
-        }
+        self.scope.as_ref()?;
         let layout = self.sidebar_layout();
         layout
             .favorites
             .iter()
             .position(|item| item.path().is_some_and(|path| self.scope.as_deref() == Some(path)))
-            .map(|i| i + 1)
     }
 
     pub(super) fn storage_row(&self, p: crate::appearance::Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -906,14 +900,17 @@ impl Seek {
             .into_any_element()
     }
 
+    /// Everything there is: the first of the favorites. Ctrl+K stays the
+    /// command palette's alone.
     fn all_locations_row(
         &self,
         p: crate::appearance::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let all = self.scope.is_none() && self.storage_page.is_none() && self.worktrees_page.is_none();
+        let all = self.scope.is_none() && !self.on_page();
         div()
             .id("all")
+            .group("all-locations")
             .role(Role::Button)
             .aria_label("All locations")
             .flex()
@@ -925,20 +922,33 @@ impl Seek {
             .rounded(crate::tokens::RADIUS_ROW)
             .cursor_pointer()
             .text_color(p.text)
-            .when(!all || self.vertical_tabs(), |d| d.hover(move |s| s.bg(p.hover)))
+            .border_1()
+            .border_color(rgba(0))
+            .when(!all, |d| d.hover(move |s| s.bg(p.hover)))
+            .when(all && !self.vertical_tabs(), |d| {
+                if p.glass.on { crate::liquid::on(d, p) } else { d.bg(p.hover) }
+            })
             .child(
                 Icon::new(Glyph::Search)
                     .size(px(16.))
                     .text_color(sidebar_icon(p, all)),
             )
             .child(div().flex_1().child("All locations"))
-            .when(all && self.vertical_tabs(), |d| d.font_weight(FontWeight::MEDIUM))
+            .when(all, |d| d.font_weight(FontWeight::MEDIUM))
+            // Its key, while the pointer is on the row.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(p.muted)
+                    .opacity(0.)
+                    .group_hover("all-locations", |s| s.opacity(1.))
+                    .child("Alt+0"),
+            )
             .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(from) = this.active_favorites_row() {
-                    this.slide_segment("sidebar-fav", from, 0);
-                } else {
-                    this.segment_motion.remove("sidebar-fav");
-                }
+                this.segment_motion.remove("sidebar-fav");
                 this.scope_to(None, window, cx);
             }))
             .into_any_element()

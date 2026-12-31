@@ -531,12 +531,12 @@ impl Seek {
                     hdr.child(
                         gpui_base::Button::new(("document-edit-picture", id.0 as usize))
                             .accessibility_label(format!("Edit picture {name}"))
-                            .h(px(28.))
+                            .h(crate::tokens::button_height())
                             .px_2()
                             .rounded(px(6.))
                             .text_size(px(12.))
-                            .hover(move |d| d.bg(p.hover))
-                            .child("Edit")
+                            .map(|b| crate::liquid::pressable(b, crate::liquid::Pane::Plain, p))
+                            .child(super::interface::button_text("Edit"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_picture_edit(
                                     picture_edit_view::EditHost::DocumentPane(id),
@@ -548,12 +548,13 @@ impl Seek {
                     )
                 },
             )
-            .child(
+            .child(super::interface::tool_capsule(p).child(
                 gpui_base::Button::new(("document-reload", id.0 as usize))
                     .accessibility_label(format!("Reload {name}"))
-                    .size(px(28.))
+                    .h(super::interface::CAPSULE_TOOL)
+                    .w(px(28.))
                     .rounded(px(6.))
-                    .hover(move |d| d.bg(p.hover))
+                    .hover(move |d| d.bg(p.accent.opacity(0.16)))
                     .child(Icon::new(Glyph::RefreshCw).size(px(14.)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.reload_document_pane(id, window, cx)
@@ -562,12 +563,13 @@ impl Seek {
             .child(
                 gpui_base::Button::new(("document-close", id.0 as usize))
                     .accessibility_label(format!("Close document pane {name}"))
-                    .size(px(28.))
+                    .h(super::interface::CAPSULE_TOOL)
+                    .w(px(28.))
                     .rounded(px(6.))
-                    .hover(move |d| d.bg(p.hover))
+                    .hover(move |d| d.bg(p.accent.opacity(0.16)))
                     .child(Icon::new(gpui_component::IconName::Close).size(px(13.)))
                     .on_click(cx.listener(move |this, _, _, cx| this.close_document_pane(id, cx))),
-            );
+            ));
         let body: AnyElement = match (kind, row) {
             (_, None) => div()
                 .p_4()

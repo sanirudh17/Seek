@@ -285,7 +285,8 @@ mod tests {
         let path = temp.path().join("data.txt");
         std::fs::write(&path, b"untouched").unwrap();
         let file = opened(&path).unwrap();
-        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let token = crate::operation_control::Token::default();
+        token.cancel();
         {
             let _scope = crate::operation_control::enter(token);
             assert!(read(&file).unwrap_err().contains("cancelled"));

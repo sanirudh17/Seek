@@ -743,7 +743,9 @@ impl RenderOnce for Input {
         let presentation = state.presentation(cx);
         state.set_editor_paddings(
             if presentation.is_multi_line() {
-                let gutter_padding = if presentation.is_code_editor() {
+                let gutter_padding = if self.gutter_style.has_pane() {
+                    px(0.)
+                } else if presentation.is_code_editor() {
                     self.size.input_px().min(px(6.))
                 } else {
                     self.size.input_px()
@@ -950,7 +952,9 @@ impl RenderOnce for Input {
                 this.bg(bg)
                     .rounded(cx.theme().radius)
                     .when(self.bordered, |this| {
-                        this.border_1().border_color(cx.theme().input)
+                        this.border_1()
+                            .border_color(cx.theme().input)
+                            .shadow(crate::finish::groove(cx.theme().foreground))
                     })
             })
             .items_center()

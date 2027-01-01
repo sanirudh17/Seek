@@ -141,6 +141,7 @@ fn main() {
     // dialog, as 1.3.0 did for it).
     if std::env::args().any(|a| a == "--refresh-integration") {
         explorer_menu::refresh();
+        app_icon::announce();
         return;
     }
     if std::env::args().any(|a| a == "--mcp") {
@@ -204,6 +205,7 @@ fn main() {
     };
     let own_profile = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Seek");
     let refresh_explorer_menu = data.as_os_str().eq_ignore_ascii_case(own_profile.as_os_str());
+    let icon_data = data.clone();
     let focus_requests = instance.focus.clone();
     let (open_tx, open_rx) = async_channel::unbounded::<PathBuf>();
     let (pick_tx, pick_rx) = async_channel::unbounded::<(String, bool)>();
@@ -321,6 +323,7 @@ fn main() {
             // Refresh Explorer context menu registration off the critical
             // startup path so registry I/O never delays first window paint.
             if refresh_explorer_menu {
+                app_icon::announce_once(&icon_data);
                 explorer_menu::refresh();
             }
             let _ = shell_atlas_tx.send_blocking(atlas.with_shell());

@@ -115,6 +115,11 @@ fn scoped(path: &[u8], roots: &[Vec<u8>]) -> bool {
             && (path.len() == root.len() || path.get(root.len()) == Some(&b'/'))
     })
 }
+/// The journal behind `cursors` reports every change to `root`.
+fn covered(root: &[u8], cursors: &[Cursor]) -> bool {
+    root_drive(root)
+        .is_some_and(|drive| cursors.iter().any(|c| c.drive.to_ascii_uppercase() == drive))
+}
 fn cursor(shared: &Shared, cursor: Cursor) {
     if let Some(state) = shared.journal.lock().unwrap().as_mut() {
         if let Some(old) = state.cursors.iter_mut().find(|c| c.drive == cursor.drive) {
@@ -201,6 +206,11 @@ pub(super) fn apply(shared: &Shared, roots: &[Vec<u8>], response: Response) -> R
     }
     Ok(())
 }
+/// `initial` stopped because the journal no longer reaches back to the saved
+/// index: a new session without a saved position reads the drive's file table,
+/// which is far quicker than walking every folder.
+pub(super) const JOURNAL_LOST: &str = "The change journal doesn't reach back to the saved index";
+
 pub(super) fn initial(
     shared: &Shared,
     roots: &[Vec<u8>],
@@ -211,6 +221,9 @@ pub(super) fn initial(
     let mut completed: HashMap<Vec<u8>, std::collections::HashSet<u32>> = HashMap::new();
     let mut deferred = Vec::new();
     let mut reconcile_all = false;
+    // Folder watchers lost track of something. The helper's journal has it for
+    // the drives it covers; only the others are read again.
+    let mut native_lost = false;
     let mut native_changes = std::collections::BTreeSet::new();
     let mut ntfs = shared
         .journal
@@ -258,14 +271,38 @@ pub(super) fn initial(
                         if native_changes.len() < 4096 {
                             native_changes.insert(path);
                         } else {
-                            reconcile_all = true;
+                            native_lost = true;
                         }
                     }
                     shared.update_status();
                     shared.announce();
                     continue;
                 }
-                Change::Overflow(root) | Change::Rebuild(root) => {
+                Change::Relist(paths, reply) => {
+                    if shared.live.read().unwrap().is_some() {
+                        for path in &paths {
+                            relist(shared, path, false);
+                        }
+                    }
+                    // Again once the helper's own snapshot is in.
+                    if native_changes.len() + paths.len() < 4096 {
+                        native_changes.extend(paths);
+                    } else {
+                        native_lost = true;
+                    }
+                    let _ = reply.send(());
+                    shared.update_status();
+                    shared.announce();
+                    continue;
+                }
+                // A burst of changes (a build, a cleanup). Reading the whole
+                // drive again here, and once more at the end, kept Seek from
+                // going live for minutes.
+                Change::Overflow(_) => {
+                    native_lost = true;
+                    continue;
+                }
+                Change::Rebuild(root) => {
                     if shared.live.read().unwrap().is_some() {
                         relist(shared, &root, true);
                     }
@@ -284,6 +321,16 @@ pub(super) fn initial(
         } else {
             session.recv()?
         };
+        // Only for a whole drive: a folder is quicker to walk.
+        let lost = match &response {
+            Response::Reset { root, .. } => root.len() == 3,
+            Response::Overflow { roots, .. } => roots.iter().any(|r| r.len() == 3),
+            _ => false,
+        };
+        if lost && controls.is_some() && scans.is_empty() && shared.journal.lock().unwrap().is_some() {
+            shared.status.lock().unwrap().journal_resets += 1;
+            return Err(JOURNAL_LOST.into());
+        }
         match response {
             Response::Chunk {
                 root,
@@ -427,6 +474,9 @@ pub(super) fn initial(
                         relist(shared, root, true);
                     }
                 } else {
+                    for root in roots.iter().filter(|root| native_lost && !covered(root, &cursors)) {
+                        relist(shared, root, true);
+                    }
                     for path in native_changes {
                         relist(shared, &path, false);
                     }
@@ -772,6 +822,75 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn a_burst_while_syncing_rereads_only_drives_without_a_journal() {
+        for (journal, reread) in [(true, false), (false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("files");
+            std::fs::create_dir(&root).unwrap();
+            let roots = vec![crate::paths::internal(&root)];
+            let engine = test_engine();
+            *engine.shared.live.write().unwrap() = Some(Live::new(Index::build(
+                graft_roots(&roots, |_| walk::scan(&roots[0], 1)),
+                0,
+                crate::query::now_secs(),
+                &[],
+            )));
+            // The journal hasn't reported this one: found only by reading.
+            std::fs::write(root.join("burst.txt"), b"new").unwrap();
+            let (frames, frame_rx) = mpsc::sync_channel(4);
+            let (controls, control_rx) = mpsc::channel();
+            let mut session = Session {
+                rx: Some(frame_rx),
+                pending: Default::default(),
+                cancel: Cancel::new().unwrap(),
+                thread: None,
+            };
+            controls.send(Change::Overflow(roots[0].clone())).unwrap();
+            frames
+                .send(vec![Response::Ready {
+                    cursors: if journal {
+                        vec![Cursor { drive: root_drive(&roots[0]).unwrap(), ..cursor(90) }]
+                    } else {
+                        vec![]
+                    },
+                    scan_profiles: vec![],
+                }])
+                .unwrap();
+            controls.send(Change::HelperAvailable).unwrap();
+            initial(&engine.shared, &roots, &mut session, Some((&control_rx, temp.path()))).unwrap();
+            let found = engine.search(&Query::parse("burst", "").unwrap()).unwrap().len() == 1;
+            assert_eq!(found, reread, "journal: {journal}");
+        }
+    }
+    #[test]
+    fn a_lost_journal_asks_for_the_file_table_instead_of_walking_the_drive() {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = b"/C:".to_vec();
+        for lost in [
+            Response::Reset { root: drive.clone(), reason: "gone".into() },
+            Response::Overflow { roots: vec![drive.clone()], cursor: cursor(5), reason: "too much".into() },
+        ] {
+            let engine = test_engine();
+            *engine.shared.journal.lock().unwrap() = Some(SavedState {
+                roots: vec![drive.clone()],
+                cursors: vec![cursor(1)],
+                ntfs_baseline: true,
+                skipped: vec![],
+            });
+            let (_controls, control_rx) = mpsc::channel();
+            let mut session = session(vec![]);
+            session.pending.push_back(lost);
+            let result = initial(
+                &engine.shared,
+                std::slice::from_ref(&drive),
+                &mut session,
+                Some((&control_rx, temp.path())),
+            );
+            assert_eq!(result, Err(JOURNAL_LOST.to_string()));
+            assert_eq!(engine.status().journal_resets, 1);
+        }
     }
     #[test]
     fn incomplete_snapshot_never_publishes_a_ready_index() {

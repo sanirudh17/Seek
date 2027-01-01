@@ -195,6 +195,16 @@ fn details(path: &Path, meta: &std::fs::Metadata) -> String {
     out
 }
 
+/// What a program calls itself, such as "Microsoft Edge".
+pub fn program_title(path: &Path) -> Option<String> {
+    let said = says_of_itself(path);
+    let line = |label: &str| said.lines().find_map(|l| l.strip_prefix(label)).map(str::to_string);
+    line("Description: ")
+        .or_else(|| line("Product: "))
+        .map(|t| t.replace(['®', '™'], ""))
+        .filter(|t| t.chars().count() <= 48)
+}
+
 /// The product, maker and version written into a program.
 fn says_of_itself(path: &Path) -> String {
     use std::os::windows::ffi::OsStrExt;
@@ -226,6 +236,8 @@ fn says_of_itself(path: &Path) -> String {
             ("Comments", "Comments"),
         ] {
             let Some(words) = find(&format!(r"\StringFileInfo\{language:04x}{page:04x}\{key}")) else { continue };
+            // Some programs give a length that runs into the next entry.
+            let words = words.split(|c| *c == 0).find(|w| !w.is_empty()).unwrap_or(&[]);
             let words = String::from_utf16_lossy(words);
             let words = words.trim_matches(|c: char| c == '\0' || c.is_whitespace());
             if !words.is_empty() {

@@ -40,8 +40,6 @@ foreach($file in $files){
  if((Test-Path -LiteralPath $destination) -and ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing to overwrite a linked file'}
  Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $destination -Force
 }
-# Explorer's menu and other apps' Open and Save dialogs move to this version now, not when Seek next starts (a fixture's are never touched).
-if(-not $test){try{Start-Process -FilePath $exe -ArgumentList '--refresh-integration' -WindowStyle Hidden -Wait -ErrorAction Stop}catch{}}
 $shell=New-Object -ComObject WScript.Shell
 foreach($link in @($startLink)+$(if($DesktopShortcut){@($desktopLink)}else{@()})){
  New-Item -ItemType Directory -Path (Split-Path $link) -Force|Out-Null
@@ -50,6 +48,9 @@ foreach($link in @($startLink)+$(if($DesktopShortcut){@($desktopLink)}else{@()})
 $ownedDesktop=$DesktopShortcut -or ((Test-Path -LiteralPath $desktopLink) -and $shell.CreateShortcut($desktopLink).TargetPath -eq $exe)
 $manifest=@{product='Seek';version=$version;install_root=$install;data_root=$data;test_root=$test;registry_id=$id;start_shortcut=$startLink;desktop_shortcut=$(if($ownedDesktop){$desktopLink}else{$null});files=$files}
 [IO.File]::WriteAllText((Join-Path $install 'install-manifest.json'),($manifest|ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
+# After the shortcuts and manifest, so Windows also reads their new icons.
+# Explorer's menu and other apps' Open and Save dialogs move to this version now, not when Seek next starts (a fixture's are never touched).
+if(-not $test){try{Start-Process -FilePath $exe -ArgumentList '--refresh-integration' -WindowStyle Hidden -Wait -ErrorAction Stop}catch{}}
 New-Item -Path $key -Force|Out-Null
 $properties=@{DisplayName=$label;DisplayVersion=$version;Publisher='Seek contributors';InstallLocation=$install;DisplayIcon=(Join-Path $install 'seek.ico');URLInfoAbout='https://github.com/sanirudh17/Seek';UninstallString=('"'+$env:SystemRoot+'\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "'+(Join-Path $install 'Uninstall.ps1')+'"')}
 foreach($name in $properties.Keys){New-ItemProperty -Path $key -Name $name -Value $properties[$name] -PropertyType String -Force|Out-Null}

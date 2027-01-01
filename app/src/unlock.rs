@@ -205,6 +205,12 @@ pub fn lockers(files: &[PathBuf]) -> Result<Vec<Locker>, String> {
     Ok(out)
 }
 
+/// What a running program is called, by its id.
+pub fn program_name(pid: u32) -> Option<String> {
+    let path = program(pid)?;
+    crate::about::program_title(&path).or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned()))
+}
+
 fn program(pid: u32) -> Option<PathBuf> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

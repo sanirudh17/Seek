@@ -4766,6 +4766,10 @@ fn index_mode(source: &str) -> (&'static str, &'static str) {
             "· Live",
             "Folders scanned, then kept current from the NTFS change journal by the Seek helper",
         ),
+        "syncing" => (
+            "· Catching up",
+            "The Seek helper is reading what changed since Seek last ran",
+        ),
         _ => (
             "· Scan",
             "Folders scanned and watched for changes. Install the Seek helper in Settings for journal updates",

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.1
+
+#### Changed
+
+- **The app icon** is the folded S on a plain black tile, without the glass shine. It is compact and centred with even space around it, and drawn for every size Windows asks for, so it stays sharp in the taskbar, its previews and Start at any display scaling.
+
+#### Fixed
+
+- **Cleanup counts only the space you get back.** A file can have several names on the drive (Cargo's build folders and shared package folders are full of them), and each name was counted, so a cleanup could promise and report twice what the drive gained. The sizes in the list, the free space before and after, and the total at the end now count each file once, and files that another folder still uses count as nothing. Sizes are the space files take on the drive, so thousands of tiny files are no longer undercounted.
+- **Cleanup no longer promises what it can't clear.** Folders an open app is using, such as a running browser's cache, are listed as in use with the app's name and left out of the total. After a cleanup, whatever stayed is still in the list with the reason, instead of "Nothing to clear", and the result says how much is free now.
+- **Storage shows a cleanup straight away.** Cleared folders and an emptied Recycle Bin no longer stay in its list until Seek catches up with the drive.
+- **Seek goes Live, and sooner.** It could stay on Scan for as long as it was open when it started while another Seek was still closing, as after an update; it now waits its turn for the Seek helper. When more changed on the drive than Windows remembers, it reads the drive's file table instead of walking every folder. Meanwhile the label under the sidebar says Catching up.
+- **The Recycle Bin's size** is measured from what is in it, instead of the sizes Windows noted when the files were deleted.
+- The taskbar and Start show Seek's new icon after an update, instead of keeping the old one.
+- The small icon in the taskbar's window preview is no longer jagged.
+
 ## 1.4.0
 
 Seek has a new look and a new icon: a frosted window with your files floating on it, sixteen themes, and one set of controls everywhere. It also gains a This PC page, your network and Linux folders, PDF tools, pinned tabs and tab groups, pause and resume for copies, a much stronger batch rename, and questions about any file answered by the coding agent you already use.

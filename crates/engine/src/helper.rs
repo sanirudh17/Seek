@@ -422,6 +422,25 @@ pub fn connect(name: &str, cancel: Cancel) -> io::Result<Pipe> {
         cancel,
     })
 }
+/// `connect`, waiting for the helper to be free: it serves one Seek at a time,
+/// and a Seek that is closing (an update, a quick restart) holds it for a few
+/// seconds. Giving up at once left the new one without it until it was closed.
+fn connect_in_turn(name: &str, cancel: Cancel, wait: std::time::Duration) -> io::Result<Pipe> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match connect(name, cancel.clone()) {
+            // Busy, or between two clients.
+            Err(e)
+                if matches!(e.raw_os_error(), Some(231 | 2))
+                    && !cancel.cancelled()
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
 pub fn service_pid(sid: &str) -> io::Result<Option<u32>> {
     let manager = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
     if manager.is_null() {
@@ -501,7 +520,7 @@ pub fn installed_connection(cancel: Cancel) -> io::Result<Option<Pipe>> {
     let Some(pid) = service_pid(&sid)? else {
         return Ok(None);
     };
-    let pipe = connect(&pipe_name(&sid), cancel)?;
+    let pipe = connect_in_turn(&pipe_name(&sid), cancel, std::time::Duration::from_secs(10))?;
     let mut actual = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe.handle.raw(), &mut actual) } == 0 {
         return Err(io::Error::last_os_error());
@@ -525,6 +544,35 @@ pub fn pipe_server_pid(pipe: &Pipe) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_second_seek_waits_for_the_helper_until_the_first_has_closed() {
+        use std::time::{Duration, Instant};
+        let sid = user_sid().unwrap();
+        let name = format!(r"\\.\pipe\seek-turn-test-{}", std::process::id());
+        let serve = || {
+            let (sid, name) = (sid.clone(), name.clone());
+            std::thread::spawn(move || listen(&sid, &name, Cancel::new().unwrap()).unwrap())
+        };
+        let first_server = serve();
+        let long = Duration::from_secs(10);
+        let first = connect_in_turn(&name, Cancel::new().unwrap(), long).unwrap();
+        let first_served = first_server.join().unwrap();
+        // Taken: giving up at once is what left Seek without it.
+        let busy = connect_in_turn(&name, Cancel::new().unwrap(), Duration::ZERO).err().unwrap();
+        assert_eq!(busy.raw_os_error(), Some(231));
+        let waiting = {
+            let name = name.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                connect_in_turn(&name, Cancel::new().unwrap(), long).map(|_| started.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(400));
+        drop((first, first_served));
+        let second_server = serve();
+        assert!(waiting.join().unwrap().unwrap() >= Duration::from_millis(300));
+        second_server.join().unwrap();
+    }
     #[test]
     fn legacy_ready_message_remains_compatible_with_optional_scan_profiles() {
         let mut wire = vec![];

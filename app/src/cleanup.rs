@@ -39,6 +39,15 @@ pub struct Suggestion {
     pub items: Vec<(PathBuf, u64)>,
     /// Size when there are no items to list (the Recycle Bin).
     pub total: Option<u64>,
+    /// What an open program is using, with its size and the program: never
+    /// part of what can be cleared.
+    pub busy: Vec<Busy>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Busy {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub program: String,
 }
 impl Suggestion {
     pub fn bytes(&self) -> u64 {
@@ -655,22 +664,111 @@ pub fn stale_build_folder(folder: &Path, now: SystemTime) -> bool {
     generated_build_folder_older_than(folder, now, STALE_REPO)
 }
 
-/// Bytes under `path` by walking it: links and junctions aren't followed,
-/// cloud placeholders count as nothing (their bytes aren't on this PC).
-pub fn disk_size(path: &Path, deadline: Instant, cancel: &AtomicBool) -> u64 {
-    use std::os::windows::fs::MetadataExt;
-    const CLOUD: u32 = 0x400000 | 0x40000 | 0x1000;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
+/// A file's bytes aren't on this PC (a cloud placeholder).
+const CLOUD: u32 = 0x400000 | 0x40000 | 0x1000;
+
+/// One file on disk: which one it is, how many names it has, the space it
+/// takes.
+struct OnDisk {
+    id: (u32, u64),
+    names: u32,
+    allocated: u64,
+}
+
+/// Looks at a file or folder through its record only: nothing is read, and no
+/// other program is kept from it.
+fn on_disk(path: &Path) -> Option<OnDisk> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let handle = file.as_raw_handle();
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut size: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandle(handle, &mut info) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&raw mut size).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            ) != 0
     };
-    if !meta.is_dir() {
-        return if meta.file_attributes() & CLOUD == 0 { meta.len() } else { 0 };
+    if !ok {
+        return None;
     }
-    let mut total = 0u64;
+    Some(OnDisk {
+        id: (
+            info.dwVolumeSerialNumber,
+            (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
+        ),
+        names: info.nNumberOfLinks,
+        allocated: size.AllocationSize.max(0) as u64,
+    })
+}
+
+/// Adds up what deleting files gives back: the disk space each takes, which
+/// is more than its length for a small file and less for a compressed one. A
+/// file can have several names (Cargo's build folders, uv's and pnpm's
+/// packages), and its space comes back only when the last of them goes.
+#[derive(Default)]
+struct Reclaimed {
+    /// Names gone so far, and the most the file was seen to have.
+    shared: std::sync::Mutex<std::collections::HashMap<(u32, u64), (u32, u32)>>,
+}
+impl Reclaimed {
+    /// The bytes that come back with this name, given the ones already
+    /// counted; `len`, the listed size, when the file couldn't be looked at.
+    fn count(&self, len: u64, file: Option<&OnDisk>) -> u64 {
+        let Some(file) = file else { return len };
+        if file.names <= 1 {
+            return file.allocated;
+        }
+        let Ok(mut shared) = self.shared.lock() else { return 0 };
+        let (gone, names) = shared.entry(file.id).or_default();
+        *gone += 1;
+        *names = (*names).max(file.names);
+        if gone == names { file.allocated } else { 0 }
+    }
+}
+
+/// What deleting something would give back.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Measured {
+    pub bytes: u64,
+    /// Everything was seen.
+    pub whole: bool,
+}
+
+/// The space deleting `paths` gives back, by walking them: links and
+/// junctions aren't followed, cloud placeholders count as nothing, and a file
+/// that also has a name elsewhere stays, so it counts as nothing too.
+pub fn measure(paths: &[PathBuf], deadline: Instant, cancel: &AtomicBool) -> Measured {
+    use rayon::prelude::*;
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE: u32 = 0x400;
+    let stop = || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline;
+    let mut found: Vec<(PathBuf, u64)> = vec![];
+    let mut stack = vec![];
+    for path in paths {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+        if meta.is_dir() {
+            if meta.file_attributes() & REPARSE == 0 {
+                stack.push(path.clone());
+            }
+        } else if meta.file_attributes() & CLOUD == 0 {
+            found.push((path.clone(), meta.len()));
+        }
+    }
     let mut seen = 0usize;
-    let mut stack = vec![path.to_path_buf()];
+    let mut whole = true;
     while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline || seen >= WALK_ENTRIES {
+        if stop() || seen >= WALK_ENTRIES {
+            whole = false;
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -678,27 +776,154 @@ pub fn disk_size(path: &Path, deadline: Instant, cancel: &AtomicBool) -> u64 {
             seen += 1;
             let Ok(meta) = entry.metadata() else { continue };
             let attributes = meta.file_attributes();
-            if attributes & 0x400 != 0 {
-                continue;
-            }
             if meta.is_dir() {
-                stack.push(entry.path());
-            } else if attributes & CLOUD == 0 {
-                total += meta.len();
+                if attributes & REPARSE == 0 {
+                    stack.push(entry.path());
+                }
+            } else if attributes & CLOUD == 0 && !meta.is_symlink() {
+                found.push((entry.path(), meta.len()));
             }
         }
     }
-    total
+    let reclaimed = Reclaimed::default();
+    let look = |(path, len): &(PathBuf, u64)| {
+        if stop() {
+            return *len;
+        }
+        reclaimed.count(*len, on_disk(path).as_ref())
+    };
+    let bytes = if found.len() < 64 {
+        found.iter().map(look).sum()
+    } else {
+        found.par_iter().map(look).sum()
+    };
+    Measured { bytes, whole: whole && !stop() }
 }
 
-/// The index's size for a folder it covers, otherwise a walk of the disk.
-fn size(engine: Option<&Engine>, path: &Path, deadline: Instant, cancel: &AtomicBool) -> u64 {
-    let indexed = engine.map_or(0, |e| e.subtree_bytes(path, deadline, cancel));
-    if indexed > 0 {
-        indexed
-    } else {
-        disk_size(path, deadline, cancel)
+/// Whether a program has something in `path` open, so that it can't go: the
+/// same question `stage` asks, by giving the folder the name it already has.
+/// Windows refuses that while anything inside is open, and otherwise changes
+/// nothing, not even a date.
+fn held(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let wide = |p: &std::ffi::OsStr| p.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    // Its name as the drive spells it, so not even the capitals change.
+    let mut entry: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let find = unsafe { FindFirstFileW(wide(path.as_os_str()).as_ptr(), &mut entry) };
+    if find == INVALID_HANDLE_VALUE {
+        return false;
     }
+    unsafe { FindClose(find) };
+    let end = entry.cFileName.iter().position(|c| *c == 0).unwrap_or(entry.cFileName.len());
+    let name = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&entry.cFileName[..end]);
+    let Some(parent) = path.parent() else { return false };
+    let same = wide(parent.join(name).as_os_str());
+    unsafe { MoveFileExW(same.as_ptr(), same.as_ptr(), 0) == 0 }
+}
+
+/// The ones of `paths` that stay held for more than a moment: a virus scan or
+/// a backup passing through doesn't count.
+fn held_for_a_while(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut busy: Vec<PathBuf> = paths.into_iter().filter(|p| held(p)).collect();
+    for _ in 0..3 {
+        if busy.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        busy.retain(|p| held(p));
+    }
+    busy
+}
+
+/// The program using something in `path`, looked for among what changed last.
+/// Windows takes some 30 ms to say it for one file, so this gives up after a
+/// moment.
+fn user(path: &Path) -> Option<u32> {
+    use rayon::prelude::*;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut inside: Vec<(SystemTime, PathBuf)> = vec![];
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&next) else { continue };
+        if meta.is_dir() && inside.len() < 20_000 {
+            stack.extend(std::fs::read_dir(&next).into_iter().flatten().flatten().map(|e| e.path()));
+        }
+        inside.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), next));
+    }
+    inside.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    inside
+        .par_iter()
+        .with_max_len(1)
+        .find_map_any(|(_, path)| (Instant::now() < deadline).then(|| process_using(path)).flatten())
+}
+
+/// A process with `path` open, other than Seek.
+fn process_using(path: &Path) -> Option<u32> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file: *mut core::ffi::c_void,
+            status: *mut [usize; 2],
+            out: *mut core::ffi::c_void,
+            len: u32,
+            class: i32,
+        ) -> i32;
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    // FileProcessIdsUsingFileInformation: a count, then the ids.
+    let mut ids = [0usize; 64];
+    let mut status = [0usize; 2];
+    let asked = unsafe {
+        NtQueryInformationFile(file.as_raw_handle(), &mut status, ids.as_mut_ptr().cast(), size_of_val(&ids) as u32, 47)
+    };
+    if asked < 0 {
+        return None;
+    }
+    let me = std::process::id();
+    let count = (ids[0] as u32 as usize).min(ids.len() - 1);
+    ids[1..=count].iter().map(|id| *id as u32).find(|id| *id != me && *id != 0)
+}
+
+/// `measure`, or the index's size when there is no time to look.
+fn size(engine: Option<&Engine>, path: &Path, deadline: Instant, cancel: &AtomicBool) -> Measured {
+    let mut found = measure(std::slice::from_ref(&path.to_path_buf()), deadline, cancel);
+    if !found.whole {
+        let grace = Instant::now() + Duration::from_secs(2);
+        let indexed = engine.map_or(0, |e| e.subtree_bytes(path, deadline.max(grace), cancel));
+        found.bytes = found.bytes.max(indexed);
+    }
+    found
+}
+
+/// What a deletion of `paths` left behind, and what is using it.
+pub fn left(paths: &[PathBuf]) -> Vec<Busy> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cancel = AtomicBool::new(false);
+    paths
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .map(|path| {
+            let found = measure(std::slice::from_ref(path), deadline, &cancel);
+            Busy {
+                path: path.clone(),
+                bytes: found.bytes,
+                program: program_name(user(path)),
+            }
+        })
+        .collect()
+}
+
+fn program_name(pid: Option<u32>) -> String {
+    pid.and_then(crate::unlock::program_name).unwrap_or_else(|| "another program".into())
 }
 
 /// Drops items inside another listed item, so nothing is counted twice.
@@ -781,6 +1006,9 @@ pub fn suggest(
     let deadline = started + DEADLINE;
     let now = SystemTime::now();
     let mut out = vec![];
+    let size = |engine: Option<&Engine>, path: &Path, deadline: Instant, cancel: &AtomicBool| {
+        size(engine, path, deadline, cancel).bytes
+    };
     // Caches apps rebuild, by group. Folders are sized in parallel; each
     // walk is independent and bounded.
     progress("Caches");
@@ -828,6 +1056,7 @@ pub fn suggest(
                 action: if group == Models { Action::Recycle } else { Action::Delete },
                 items,
                 total: None,
+                busy: vec![],
             });
         }
     }
@@ -841,7 +1070,6 @@ pub fn suggest(
                 continue;
             }
             let bytes = match std::fs::symlink_metadata(&path) {
-                Ok(m) if !m.is_dir() => m.len(),
                 Ok(_) => size(engine, &path, deadline, cancel),
                 Err(_) => 0,
             };
@@ -859,6 +1087,7 @@ pub fn suggest(
             action: Action::Delete,
             items: temp_items,
             total: None,
+                busy: vec![],
         });
     }
     // Installers and disk images in Downloads.
@@ -911,6 +1140,7 @@ pub fn suggest(
             action: Action::Recycle,
             items: unfinished,
             total: None,
+                busy: vec![],
         });
     }
     if !installers.is_empty() {
@@ -922,6 +1152,7 @@ pub fn suggest(
             action: Action::Recycle,
             items: installers,
             total: None,
+                busy: vec![],
         });
     }
     // Build folders in repositories left alone for months, plus large
@@ -978,6 +1209,7 @@ pub fn suggest(
             action: Action::Delete,
             items: without_nested(builds),
             total: None,
+                busy: vec![],
         });
     }
     if !recent_large_builds.is_empty() {
@@ -988,6 +1220,7 @@ pub fn suggest(
             action: Action::Delete,
             items: without_nested(recent_large_builds),
             total: None,
+                busy: vec![],
         });
     }
     // The Recycle Bin itself.
@@ -999,8 +1232,33 @@ pub fn suggest(
             action: Action::EmptyRecycleBin,
             items: vec![],
             total: Some(bin),
+            busy: vec![],
         });
     }
+    // What a program is using can't go: listed apart, with its name.
+    progress("What is in use");
+    let listed = |s: &&mut Suggestion| s.action != Action::EmptyRecycleBin;
+    let all = out.iter_mut().filter(listed).flat_map(|s| s.items.iter().map(|(p, _)| p.clone())).collect();
+    let busy: std::collections::HashMap<PathBuf, String> = held_for_a_while(all)
+        .into_iter()
+        .map(|path| {
+            let program = program_name(user(&path));
+            (path, program)
+        })
+        .collect();
+    for suggestion in out.iter_mut().filter(listed) {
+        for (path, bytes) in std::mem::take(&mut suggestion.items) {
+            match busy.get(&path) {
+                Some(program) if bytes >= 1 << 20 => {
+                    suggestion.busy.push(Busy { path, bytes, program: program.clone() })
+                }
+                // Too little to be worth closing anything for.
+                Some(_) => {}
+                None => suggestion.items.push((path, bytes)),
+            }
+        }
+    }
+    out.retain(|s| s.total.is_some() || !s.items.is_empty() || !s.busy.is_empty());
     out.sort_by_key(|s| std::cmp::Reverse(s.bytes()));
     let stopped = if cancel.load(Ordering::Relaxed) {
         Some("Stopped".into())
@@ -1133,14 +1391,16 @@ pub fn delete(paths: &[PathBuf], cancel: &AtomicBool, progress: &Progress) {
             })
             .unwrap_or(false)
     };
+    let reclaimed = Reclaimed::default();
     let work = || {
         files.par_iter().for_each(|(path, bytes)| {
             if cancel.load(Relaxed) {
                 return;
             }
+            let file = on_disk(path);
             if remove_file(path) {
                 progress.files.fetch_add(1, Relaxed);
-                progress.bytes.fetch_add(*bytes, Relaxed);
+                progress.bytes.fetch_add(reclaimed.count(*bytes, file.as_ref()), Relaxed);
             } else {
                 progress.skipped.fetch_add(1, Relaxed);
             }
@@ -1174,6 +1434,15 @@ pub fn delete(paths: &[PathBuf], cancel: &AtomicBool, progress: &Progress) {
         }
         let _ = std::fs::remove_dir(&dir);
     }
+}
+
+/// Reads the folders that held `paths` again, so the index knows they are gone
+/// before Storage is measured. Waits, at most a few seconds.
+pub fn tell_index(paths: &[PathBuf]) {
+    let Some(engine) = crate::backend::ENGINE.get() else { return };
+    let folders: std::collections::BTreeSet<PathBuf> =
+        paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+    engine.relist_now(&folders.into_iter().collect::<Vec<_>>(), Duration::from_secs(15));
 }
 
 /// Ensures two Recycle Bin empty calls can never collide and spawn Windows
@@ -1224,8 +1493,23 @@ fn recycle_bin_metadata_bytes() -> u64 {
     total
 }
 
-/// Bytes in the Recycle Bin on all drives.
+/// What emptying the Recycle Bin gives back, on all drives: measured from
+/// what is in it, since the sizes Windows recorded as things were deleted can
+/// be more than they take now. Those are used only where the bin can't be read.
 pub fn recycle_bin_bytes() -> Option<u64> {
+    let items = user_recycle_bin_items();
+    if !items.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let found = measure(&items, deadline, &AtomicBool::new(false));
+        if found.whole && found.bytes > 0 {
+            return Some(found.bytes);
+        }
+    }
+    recorded_recycle_bin_bytes()
+}
+
+/// The Recycle Bin's size as Windows recorded it.
+fn recorded_recycle_bin_bytes() -> Option<u64> {
     use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     let mask = unsafe { GetLogicalDrives() };
@@ -1347,6 +1631,7 @@ pub fn empty_recycle_bin_with_progress(
     let items = user_recycle_bin_items();
     if !items.is_empty() {
         delete(&items, cancel, progress);
+        tell_index(&items);
     }
     notify_recycle_bin_changed();
     if cancel.load(Ordering::Relaxed) {
@@ -1560,6 +1845,95 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
+    #[test]
+    fn a_folder_another_program_has_open_is_named_and_not_promised() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Cache");
+        std::fs::create_dir_all(folder.join("deep")).unwrap();
+        std::fs::write(folder.join("deep").join("data_1"), vec![1u8; 200_000]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = std::fs::metadata(&folder).unwrap().modified().unwrap();
+        assert!(!held(&folder));
+        // Asked in other capitals, the folder keeps its own.
+        assert!(!held(&root.path().join("cACHE")));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().flatten().next().unwrap().file_name(), "Cache");
+        assert_eq!(std::fs::metadata(&folder).unwrap().modified().unwrap(), before);
+        // Another program, with the file open as a browser holds its cache.
+        let script = format!(
+            "$f=[IO.File]::Open('{}','Open','ReadWrite','ReadWrite');'ready';[void][Console]::In.ReadLine();$f.Close()",
+            folder.join("deep").join("data_1").display()
+        );
+        let mut other = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(other.stdout.as_mut().unwrap()), &mut line).unwrap();
+        let found = (held(&folder), user(&folder));
+        let progress = Progress::default();
+        delete(std::slice::from_ref(&folder), &cancel, &progress);
+        let kept = left(std::slice::from_ref(&folder));
+        drop(other.stdin.take());
+        let id = other.id();
+        other.wait().unwrap();
+        assert_eq!(found, (true, Some(id)));
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].bytes >= 200_000 && kept[0].program.contains("PowerShell"), "{kept:?}");
+        delete(std::slice::from_ref(&folder), &cancel, &progress);
+        assert!(left(std::slice::from_ref(&folder)).is_empty());
+    }
+
+    /// Copies the folder in SEEK_MEASURE beside the temp folder, deletes the
+    /// copy, and prints what was promised, reported, and what the drive gained.
+    #[test]
+    #[ignore]
+    fn the_drive_gains_what_was_promised() {
+        let Some(from) = std::env::var_os("SEEK_MEASURE") else { return };
+        let root = tempfile::tempdir().unwrap();
+        let copy = root.path().join("copy");
+        let _ = std::process::Command::new("robocopy")
+            .arg(from).arg(&copy)
+            .args(["/E", "/XJ", "/NFL", "/NDL", "/NJH", "/NJS", "/R:0", "/MT:4"])
+            .output();
+        let free = || {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = root.path().as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut free = 0u64;
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                    wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut());
+            }
+            free
+        };
+        std::thread::sleep(Duration::from_secs(3));
+        let cancel = AtomicBool::new(false);
+        let promised = measure(std::slice::from_ref(&copy), Instant::now() + Duration::from_secs(60), &cancel);
+        let progress = Progress::default();
+        let before = free();
+        delete(std::slice::from_ref(&copy), &cancel, &progress);
+        std::thread::sleep(Duration::from_secs(1));
+        let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+        println!(
+            "{} files; promised {:.0} MB; reported {:.0} MB; drive gained {:.0} MB",
+            progress.files.load(Ordering::Relaxed), mb(promised.bytes),
+            mb(progress.bytes.load(Ordering::Relaxed)), mb(free().saturating_sub(before))
+        );
+    }
+
+    /// Read-only: what deleting the folder in SEEK_MEASURE would give back.
+    #[test]
+    #[ignore]
+    fn measure_a_folder() {
+        let Some(folder) = std::env::var_os("SEEK_MEASURE") else { return };
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(60);
+        let found = measure(&[folder.into()], deadline, &AtomicBool::new(false));
+        println!("{:.2} GB, {found:?}, {:.1} s", found.bytes as f64 / (1u64 << 30) as f64, started.elapsed().as_secs_f32());
+    }
+
     /// Read-only: prints what a look finds on this PC.
     #[test]
     #[ignore]
@@ -1573,6 +1947,9 @@ mod tests {
         println!("{} repositories; {:.1} s; stopped {:?}", repos.len(), report.elapsed.as_secs_f32(), report.stopped);
         for s in &report.suggestions {
             println!("{:>10} MB  {} ({} items)", s.bytes() >> 20, s.title, s.items.len());
+            for b in &s.busy {
+                println!("              in use by {}: {} MB", b.program, b.bytes >> 20);
+            }
             if std::env::var_os("SEEK_LIST").is_some() {
                 for (p, b) in &s.items {
                     println!("              {:>6} MB  {}", b >> 20, p.strip_prefix(&home).unwrap_or(p).display());
@@ -1609,8 +1986,36 @@ mod tests {
         assert!(!cache.exists(), "the cache folder is gone");
         assert!(outside.join("keep.txt").exists(), "a junction's target is never touched (junction made: {made})");
         assert_eq!(progress.files.load(Ordering::Relaxed), 51);
-        assert_eq!(progress.bytes.load(Ordering::Relaxed), 5001);
         assert_eq!(progress.skipped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_file_with_two_names_frees_its_space_once_and_only_when_both_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("target");
+        std::fs::create_dir_all(build.join("deps")).unwrap();
+        let mb = 1usize << 20;
+        // One name in deps and one beside it, as Cargo leaves them.
+        std::fs::write(build.join("deps").join("app-1.exe"), vec![1u8; mb]).unwrap();
+        std::fs::hard_link(build.join("deps").join("app-1.exe"), build.join("app.exe")).unwrap();
+        // A package another project still uses.
+        std::fs::write(dir.path().join("kept.lib"), vec![2u8; mb]).unwrap();
+        std::fs::hard_link(dir.path().join("kept.lib"), build.join("kept.lib")).unwrap();
+        std::fs::write(build.join("own.bin"), vec![3u8; mb]).unwrap();
+        std::fs::write(build.join("small.txt"), b"12345").unwrap();
+        let soon = Instant::now() + Duration::from_secs(20);
+        let cancel = AtomicBool::new(false);
+        let found = measure(std::slice::from_ref(&build), soon, &cancel);
+        assert!(found.whole && !held(&build), "{found:?}");
+        let expected = found.bytes;
+        // own.bin and one app.exe; small.txt sits in its own record.
+        assert!((2 * mb as u64..2 * mb as u64 + 8192).contains(&expected), "{expected}");
+        let progress = Progress::default();
+        delete(std::slice::from_ref(&build), &cancel, &progress);
+        assert_eq!(progress.files.load(Ordering::Relaxed), 5);
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), expected);
+        assert!(!build.exists());
+        assert_eq!(std::fs::metadata(dir.path().join("kept.lib")).unwrap().len(), mb as u64);
     }
 
     #[test]

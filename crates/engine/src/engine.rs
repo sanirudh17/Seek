@@ -484,6 +484,13 @@ impl Engine {
                 .send(Change::Directories(vec![crate::paths::internal(parent)]));
         }
     }
+    /// Reads `folders` again now instead of when the drive's journal gets to
+    /// them, and waits for it, at most `wait`. False when it took longer.
+    pub fn relist_now(&self, folders: &[PathBuf], wait: Duration) -> bool {
+        let (tx, rx) = mpsc::channel();
+        let paths = folders.iter().map(|p| crate::paths::internal(p)).collect();
+        self.control.tx.send(Change::Relist(paths, tx)).is_ok() && rx.recv_timeout(wait).is_ok()
+    }
     /// Direct indexed children; never scans disk or truncates to query top-k.
     /// Is a directory present in the published namespace? Missing is not empty.
     pub fn has_directory(&self, folder: &Path) -> bool {
@@ -735,6 +742,8 @@ fn run(
     shared.status.lock().unwrap().progress.connect_ms =
         connect_started.elapsed().as_secs_f64() * 1000.;
     if helper.is_some() {
+        // Neither live nor a plain scan until the helper has caught up.
+        shared.status.lock().unwrap().source = "syncing".into();
         shared.status.lock().unwrap().progress.phase = if cached {
             "Replaying journal"
         } else {
@@ -750,8 +759,33 @@ fn run(
         startup::refresh(shared, helper.is_none(), started);
         startup::retry_failures(shared);
     }
-    if let Some(session) = helper.as_mut() {
-        match helper_sync::initial(shared, &root_bytes, session, Some((&rx, &options.dir))) {
+    let mut synced = helper
+        .as_mut()
+        .map(|session| helper_sync::initial(shared, &root_bytes, session, Some((&rx, &options.dir))));
+    if synced.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e == helper_sync::JOURNAL_LOST))
+        && !shared.closing.load(std::sync::atomic::Ordering::Acquire)
+    {
+        // Ask again without a saved position. The cached index stays in use
+        // until the new one is in.
+        *shared.journal.lock().unwrap() = None;
+        drop(helper.take());
+        shared.status.lock().unwrap().progress.phase = "Reading drive metadata".into();
+        shared.announce();
+        synced = match helper_sync::Session::start(shared, &root_bytes, source, tx.clone()) {
+            Ok(session) => {
+                helper = session;
+                helper.as_mut().map(|session| {
+                    helper_sync::initial(shared, &root_bytes, session, Some((&rx, &options.dir)))
+                })
+            }
+            Err(error) => Some(Err(error)),
+        };
+        if synced.is_none() {
+            shared.status.lock().unwrap().source = "walker".into();
+        }
+    }
+    if let Some(synced) = synced {
+        match synced {
             Ok(()) => helper_initial = true,
             Err(_)
                 if shared
@@ -765,7 +799,11 @@ fn run(
             }
             Err(error) if matches!(source, SourceMode::Helper) => return Err(error),
             Err(error) => {
-                shared.status.lock().unwrap().helper_note = Some(error);
+                {
+                    let mut status = shared.status.lock().unwrap();
+                    status.helper_note = Some(error);
+                    status.source = "walker".into();
+                }
                 helper = None;
                 *shared.journal.lock().unwrap() = None;
             }
@@ -1027,6 +1065,12 @@ fn run(
             }
             Change::Opened(path) => {
                 record_open(shared, &options.dir, path)?;
+            }
+            Change::Relist(paths, reply) => {
+                for path in paths {
+                    relist(shared, &path, false);
+                }
+                let _ = reply.send(());
             }
             Change::Rebuild(root) => {
                 reconciliation = reconciliation.wrapping_add(1);

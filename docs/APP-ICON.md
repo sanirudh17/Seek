@@ -1,14 +1,19 @@
 # App icon
 
-Since 1.4.0 the icon is Seek's folded S with its search handle on a dark glass
-tile. The drawings are `app/assets/seek-icon.svg` and, for the 16, 24 and 32 px
+Since 1.4.1 the icon is Seek's folded S with its search handle on a plain black
+tile. The drawings are `app/assets/seek-icon.svg` and, for the 16 to 32 px
 frames, `app/assets/seek-icon-small.svg`: brighter, a little larger, with a
-thicker handle. `seek-icon-source.png` and `seek-icon-small-source.png` are their
+thicker handle. The S and handle keep the first icon's proportions: about 17 to 21%
+of the tile is clear on each side, and the weight sits in the middle. `seek-icon-source.png` and `seek-icon-small-source.png` are their
 1024 px renders. To rebuild `app/assets/seek.ico`:
 
 ```powershell
 python scripts/make-app-icon.py app/assets/seek-icon-source.png --small app/assets/seek-icon-small-source.png
 ```
+
+The frames match the sizes Windows asks for at 100, 125, 150, 200 and 250%
+scaling, so none is stretched. Windows and launchers keep a copy of an app's
+icon: `app_icon::announce` tells them when a new version brings a new one.
 
 The name and the icon are not covered by the license; see the README.
 

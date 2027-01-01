@@ -2599,7 +2599,17 @@ impl Seek {
         {
             self.message = None;
         }
+        // Storage opened while the index was catching up shows what was there
+        // before: measure it again now that it has.
+        let caught_up = self.status.catching_up && update.status.ready && !update.status.catching_up;
         self.status = update.status;
+        if caught_up {
+            self.storage_cache.clear();
+            if let Some(page) = &self.storage_page {
+                let scope = page.scope.clone();
+                self.measure_storage_again(scope, cx);
+            }
+        }
         // Fetch the icons of file types these rows bring, once per type, so
         // they appear with the rows instead of file by file while scrolling.
         // Looking through 100,000 rows for their types is done off this thread.

@@ -7,7 +7,7 @@
 //! installers go to the Recycle Bin through the journaled file operations, so
 //! Ctrl+Z puts them back.
 use super::*;
-use crate::cleanup::{Action, Report, Suggestion};
+use crate::cleanup::{Action, Busy, Report, Suggestion};
 use gpui_component::checkbox::Checkbox;
 use std::sync::{Mutex, atomic::AtomicBool};
 
@@ -67,6 +67,29 @@ pub(super) struct Removal {
     running: bool,
     stopped: bool,
     recycle_bin: bool,
+    /// What stayed because a program was using it: its size and a line
+    /// naming the programs.
+    left: Option<(u64, String)>,
+}
+
+/// The programs in `busy`, each once: "Microsoft Edge and Dia".
+fn users(busy: &[Busy]) -> String {
+    let mut names: Vec<&str> = vec![];
+    for b in busy {
+        if !names.contains(&b.program.as_str()) {
+            names.push(&b.program);
+        }
+    }
+    // Named ones first; "another program" says the least.
+    names.sort_by_key(|n| *n == "another program");
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [one, two] => format!("{one} and {two}"),
+        [one, two, rest @ ..] => {
+            format!("{one}, {two} and {} more", rest.len())
+        }
+    }
 }
 
 /// What happens to a group's files, as its line in the list says it.
@@ -342,6 +365,8 @@ impl Seek {
                 this.cleanup.dirty_since_look = false;
                 this.cleanup.looking = false;
                 this.cleanup.cancel = None;
+                // The bar adds to what is free now, not when the page opened.
+                this.refresh_capacity(cx);
                 cx.notify();
             });
         }));
@@ -402,9 +427,7 @@ impl Seek {
         };
         let title = suggestion.title.clone();
         self.clean(delete, recycle, window, cx);
-        if let Some(report) = &mut self.cleanup.report {
-            report.suggestions.retain(|s| s.title != title);
-        }
+        self.keep_unsent(&[title]);
         self.cleanup.open = None;
         self.cleanup.unticked.clear();
         cx.notify();
@@ -432,12 +455,49 @@ impl Seek {
             }
         }
         self.clean(delete, recycle, window, cx);
-        if let Some(report) = &mut self.cleanup.report {
-            report.suggestions.retain(|s| !done.contains(&s.title));
-        }
+        self.keep_unsent(&done);
         self.cleanup.open = None;
         self.cleanup.unticked.clear();
         cx.notify();
+    }
+
+    /// Takes what was sent off the list. What the person unticked, or a
+    /// program is using, stays on it.
+    fn keep_unsent(&mut self, titles: &[String]) {
+        let unticked = &self.cleanup.unticked;
+        if let Some(report) = &mut self.cleanup.report {
+            for suggestion in report.suggestions.iter_mut().filter(|s| titles.contains(&s.title)) {
+                suggestion.items.retain(|(path, _)| unticked.contains(path));
+                if !suggestion.items.is_empty() {
+                    // They were left out on purpose: the next Clear must not take them.
+                    self.cleanup.skipped_groups.insert(suggestion.title.clone());
+                }
+            }
+            report
+                .suggestions
+                .retain(|s| !titles.contains(&s.title) || !s.items.is_empty() || !s.busy.is_empty());
+        }
+    }
+
+    /// Puts back on the list what a deletion couldn't take.
+    fn keep_left(&mut self, from: &[Suggestion], left: Vec<Busy>) {
+        let Some(report) = &mut self.cleanup.report else { return };
+        for busy in left {
+            let Some(group) = from.iter().find(|s| s.items.iter().any(|(p, _)| *p == busy.path)) else { continue };
+            match report.suggestions.iter_mut().find(|s| s.title == group.title) {
+                Some(listed) => {
+                    if !listed.busy.iter().any(|b| b.path == busy.path) {
+                        listed.busy.push(busy);
+                    }
+                }
+                None => report.suggestions.push(Suggestion {
+                    items: vec![],
+                    busy: vec![busy],
+                    ..group.clone()
+                }),
+            }
+        }
+        arrange(&mut report.suggestions);
     }
 
     fn clean(&mut self, delete: Vec<PathBuf>, recycle: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,17 +533,28 @@ impl Seek {
             running: true,
             stopped: false,
             recycle_bin: false,
+            left: None,
         });
         let job = cx.background_executor().spawn({
             let progress = progress.clone();
-            async move { crate::cleanup::delete(&delete, &cancel, &progress) }
+            async move {
+                crate::cleanup::delete(&delete, &cancel, &progress);
+                let left = crate::cleanup::left(&delete);
+                crate::cleanup::tell_index(&delete);
+                left
+            }
         });
+        // The groups as they were, to put back what stays.
+        let groups: Vec<Suggestion> = self.suggestions().to_vec();
         cx.spawn(async move |this, cx| {
-            job.await;
+            let left = job.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(removal) = &mut this.cleanup.removal {
                     removal.running = false;
+                    removal.left = (!left.is_empty() && !removal.stopped)
+                        .then(|| (left.iter().map(|b| b.bytes).sum(), users(&left)));
                 }
+                this.keep_left(&groups, left);
                 // Storage's numbers and drive capacity include what was just freed.
                 this.refresh_capacity(cx);
                 if let Some(page) = &this.storage_page {
@@ -587,6 +658,7 @@ impl Seek {
                                 action: Action::EmptyRecycleBin,
                                 items: vec![],
                                 total: Some(bytes),
+                                busy: vec![],
                             });
                             report
                                 .suggestions
@@ -651,6 +723,7 @@ impl Seek {
                             action: Action::EmptyRecycleBin,
                             items: vec![],
                             total: Some(bytes),
+                            busy: vec![],
                         });
                         report
                             .suggestions
@@ -697,6 +770,7 @@ impl Seek {
             running: true,
             stopped: false,
             recycle_bin: true,
+            left: None,
         });
         self.cleanup.open = None;
         let job = cx.background_executor().spawn({
@@ -798,7 +872,7 @@ impl Seek {
                     .map(|t| format_checked_at(t, chrono::Local::now()))
                     .unwrap_or_default();
                 let when = when_stamp;
-                let mut line = if report.suggestions.is_empty() {
+                let mut line = if total == 0 {
                     format!("Checked {when}")
                 } else {
                     format!("{} to free · checked {when}", human(total))
@@ -940,8 +1014,18 @@ impl Seek {
                     human(bytes),
                     super::interface::thousands(files as usize)
                 );
-                if skipped > 0 {
+                if let Some((bytes, users)) = &removal.left {
+                    line.push_str(&format!(" · {} left, in use by {users}", human(*bytes)));
+                } else if skipped > 0 {
                     line.push_str(&format!(" · {} in use or protected were left", super::interface::thousands(skipped as usize)));
+                }
+                if let Some(free) = self
+                    .storage_page
+                    .as_ref()
+                    .and_then(|page| self.places.capacity.get(&page.drive))
+                    .map(|c| c.free)
+                {
+                    line.push_str(&format!(" · {} free now", human(free)));
                 }
                 line
             };
@@ -1140,9 +1224,16 @@ impl Seek {
         let detail = SharedString::from(suggestion.detail.clone());
         // Something to do first, such as closing a browser, comes before what
         // becomes of the files.
-        let (second, ask) = match &suggestion.note {
-            Some(note) => (note.clone(), true),
-            None => (outcome(suggestion).to_string(), false),
+        let held: u64 = suggestion.busy.iter().map(|b| b.bytes).sum();
+        let empty = suggestion.items.is_empty() && suggestion.total.is_none();
+        // Which programs to close is said by name; other notes still matter.
+        let note = suggestion.note.as_ref().filter(|note| !note.contains("skipped"));
+        let (second, ask) = if held > 0 {
+            (format!("{} in use by {}. Close it, then look again", human(held), users(&suggestion.busy)), true)
+        } else if let Some(note) = note {
+            (note.clone(), true)
+        } else {
+            (outcome(suggestion).to_string(), false)
         };
         let line = div()
             .id(("cleanup", index))
@@ -1168,7 +1259,8 @@ impl Seek {
             )
             .child(
                 Checkbox::new(("cleanup-group", index))
-                    .checked(included)
+                    .checked(included && !empty)
+                    .disabled(empty)
                     .accessibility_label(title.clone())
                     .on_click(cx.listener({
                         let title = title.clone();
@@ -1270,6 +1362,26 @@ impl Seek {
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(whole.clone()).build(window, cx)),
             );
         }
+        // What a program is using: shown, never offered.
+        for (item, held) in suggestion.busy.iter().enumerate() {
+            let whole = SharedString::from(held.path.to_string_lossy().into_owned());
+            review = review.child(
+                div()
+                    .id(("cleanup-busy-row", item))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .text_size(TEXT_SMALL)
+                    .text_color(p.muted)
+                    .child(Checkbox::new(("cleanup-busy", index * 10_000 + item)).checked(false).disabled(true))
+                    .child(div().flex_1().min_w_0().truncate().child(super::storage_view::trail(&held.path)))
+                    .child(div().flex_shrink_0().text_color(p.tints.orange).child(format!("In use by {}", held.program)))
+                    .child(div().flex_shrink_0().font_family(FONT_MONO).child(human(held.bytes)))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(whole.clone()).build(window, cx)),
+            );
+        }
         let delete = suggestion.action == Action::Delete;
         div()
             .flex()
@@ -1298,7 +1410,7 @@ impl Seek {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Suggestion, arrange, format_checked_at, on_drive, outcome};
+    use super::{Action, Busy, Suggestion, arrange, format_checked_at, on_drive, outcome, users};
     use chrono::{Local, TimeZone};
 
     #[test]
@@ -1321,7 +1433,16 @@ mod tests {
             action,
             items: vec![],
             total: Some(bytes),
+            busy: vec![],
         }
+    }
+
+    #[test]
+    fn the_programs_holding_files_are_named_once() {
+        let held = |program: &str| Busy { path: "x".into(), bytes: 1, program: program.into() };
+        assert_eq!(users(&[held("Microsoft Edge"), held("Microsoft Edge")]), "Microsoft Edge");
+        assert_eq!(users(&[held("another program"), held("Dia")]), "Dia and another program");
+        assert_eq!(users(&[held("Dia"), held("Slack"), held("Zed"), held("Code")]), "Dia, Slack and 2 more");
     }
 
     #[test]

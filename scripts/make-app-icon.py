@@ -7,7 +7,7 @@ from PIL import Image, ImageFilter, ImageOps
 
 parser = argparse.ArgumentParser()
 parser.add_argument("source", type=Path)
-parser.add_argument("--small", type=Path, help="simpler artwork for the 16, 24 and 32 px frames")
+parser.add_argument("--small", type=Path, help="simpler artwork for the frames up to 32 px")
 parser.add_argument("--output", type=Path, default=Path("app/assets/seek.ico"))
 parser.add_argument("--proof", type=Path, default=Path(".references/app-icon-proof.png"))
 args = parser.parse_args()
@@ -21,7 +21,7 @@ def fit(path):
 large = fit(args.source)
 small = fit(args.small) if args.small else large
 frames = []
-for size in (16, 24, 32, 48, 64, 128, 256):
+for size in (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256):
     # Premultiplied resizing avoids dark halos in partially transparent pixels.
     frame = (small if size <= 32 else large).convert("RGBa").resize((size, size), Image.Resampling.LANCZOS).convert("RGBA")
     if size <= 48:
@@ -55,7 +55,7 @@ from PIL import ImageDraw
 draw = ImageDraw.Draw(proof)
 for row, bg in enumerate(("#202020", "#f3f3f3")):
     draw.rectangle((0, row*110, 620, (row+1)*110), fill=bg)
-    for col, (size, frame, _) in enumerate(frames[:5]):
+    for col, (size, frame, _) in enumerate([f for f in frames if f[0] in (16, 20, 24, 32, 48)]):
         x, y = 22+col*118, row*110+24
         proof.paste(frame, (x, y), frame)
         draw.text((x, row*110+91), f"{size}px", fill="#bbbbbb" if row == 0 else "#333333")

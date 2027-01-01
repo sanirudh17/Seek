@@ -21,6 +21,8 @@ pub enum Change {
     Checkpoint(Sender<Result<(), String>>),
     ShutdownCheckpoint(Sender<Result<(), String>>),
     Opened(Vec<u8>),
+    /// Read these folders again whoever watches the drive, then answer.
+    Relist(Vec<Vec<u8>>, Sender<()>),
     HelperAvailable,
     /// All work queued before this reconciliation boundary has been applied.
     Reconciled(u64),
